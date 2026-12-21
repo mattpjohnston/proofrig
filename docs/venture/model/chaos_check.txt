@@ -1,0 +1,17 @@
+PROOFRIG INDEPENDENT-MUTANT INVARIANT CHECK (5 DEFECTS + 2 VALID)
+Scenario: PR01-2026-041 (Real executable spike verified separately in spike/)
+  M0 Buggy AI PR #418 (tx held + 3x)     | db=30000.0 ms | e2e=30000.0 ms | err=95.0% | pool=20/20 | dups=309 | orph= 0 | sla=False
+  M1 Half-Fix (backoff only)             | db=30000.0 ms | e2e=30000.0 ms | err=79.2% | pool=20/20 | dups= 45 | orph= 0 | sla=False
+  M2 Tx Outside (no idemp, no recon)     | db=   16.8 ms | e2e=  218.0 ms | err= 0.0% | pool= 1/20 | dups= 10 | orph=10 | sla=True 
+  M3 Idempotency Only (orphans orders!)  | db=   16.8 ms | e2e=  218.0 ms | err= 0.0% | pool= 1/20 | dups=  0 | orph=10 | sla=True 
+  M4 Recon Only (duplicate charges!)     | db=   16.8 ms | e2e=  218.0 ms | err= 0.0% | pool= 1/20 | dups= 10 | orph= 0 | sla=True 
+  V1 Safe Fix (idempotency + outbox)     | db=   16.8 ms | e2e=  218.0 ms | err= 0.0% | pool= 1/20 | dups=  0 | orph= 0 | sla=True 
+  V2 Safe Fix (idempotency + saga)       | db=   16.8 ms | e2e=  252.0 ms | err= 0.0% | pool= 1/20 | dups=  0 | orph= 0 | sla=True 
+Mutation-graded learner specification suites (deleting either invariant fails):
+  Shallow_SLA_Only           | pass=False | defects_caught=2/5 | valid_accepted=2/2 | false_approvals=['M2-tx-outside-bare', 'M3-idemp-only', 'M4-recon-only']
+  Incomplete_NoDup_Only      | pass=False | defects_caught=4/5 | valid_accepted=2/2 | false_approvals=['M3-idemp-only']
+  Incomplete_NoOrphan_Only   | pass=False | defects_caught=4/5 | valid_accepted=2/2 | false_approvals=['M4-recon-only']
+  Complete_Invariant_Spec    | pass=True  | defects_caught=5/5 | valid_accepted=2/2 | false_approvals=[]
+Static browser teaser bundle (server-side grader hides mutants; BYOP keeps LLM £0):
+  Raw JSON: 5,306 bytes | Gzipped (level=9, mtime=0): 670 bytes (0.65 KB)
+  Bottom-up Cloudflare R2+Workers @ 3,000,000 plays/mo: £3.95/mo (£0.000001/play)

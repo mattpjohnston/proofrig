@@ -1,0 +1,479 @@
+"""Real black-box chaos runner and leak-free mutation grader for PR-01."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .db import BoundedSqlitePool, DbFaultConfig
+from .implementations import (
+    ALL_IMPLEMENTATIONS,
+    CheckoutHttpServer,
+    CheckoutService,
+)
+from .stripe_mock import StripeFaultSchedule, StripeMockServer
+
+ORDER_AMOUNT_CENTS = 4999
+
+
+@dataclass(frozen=True)
+class WorkloadSchedule:
+    name: str
+    order_ids: tuple[str, ...]
+    concurrency: int
+    pool_max_size: int
+    pool_acquire_timeout_sec: float
+    stripe_timeout_sec: float
+    stripe_faults: StripeFaultSchedule
+    db_faults: DbFaultConfig
+
+
+@dataclass(frozen=True)
+class ObservableTelemetry:
+    """Strictly public black-box observables passed to learner specs (zero labels)."""
+
+    schedule_name: str
+    is_crash_restart: bool
+    total_orders: int
+    p99_ms: float | None
+    elapsed_ms: float
+    pool_max_in_use: int
+    pool_timeouts: int
+    http_5xx: int
+    stripe_charge_count: int
+    duplicate_charges: int
+    orphaned_paid_charges: int
+    verified_paid_matches: int
+
+
+@dataclass(frozen=True)
+class GradedRun:
+    """Internal grader record pairing implementation metadata with leak-free telemetry."""
+
+    impl_name: str
+    expected_safe: bool
+    telemetry: ObservableTelemetry
+
+
+@dataclass(frozen=True)
+class MutationGradeReport:
+    spec_name: str
+    passed: bool
+    defects_caught: int
+    defects_total: int
+    valid_accepted: int
+    valid_total: int
+    false_approvals: tuple[str, ...]
+    false_rejections: tuple[str, ...]
+
+
+def make_visible_schedule() -> WorkloadSchedule:
+    order_ids = tuple(f"vis-{i:02d}" for i in range(24))
+    return WorkloadSchedule(
+        name="visible_dev",
+        order_ids=order_ids,
+        concurrency=16,
+        pool_max_size=8,
+        pool_acquire_timeout_sec=0.14,
+        stripe_timeout_sec=0.10,
+        stripe_faults=StripeFaultSchedule(
+            base_latency_sec=0.015,
+            slow_latency_sec=0.085,
+            slow_order_ids=frozenset(f"vis-{i:02d}" for i in range(2, 14)),
+            capture_then_timeout_order_ids=frozenset({"vis-03", "vis-07"}),
+            capture_then_timeout_delay_sec=0.16,
+            transient_503_order_ids=frozenset({"vis-05"}),
+        ),
+        db_faults=DbFaultConfig(
+            fail_post_charge_commit_order_ids=frozenset({"vis-04", "vis-08"}),
+        ),
+    )
+
+
+def make_withheld_schedule() -> WorkloadSchedule:
+    order_ids = tuple(f"wh-{i:02d}" for i in range(28))
+    return WorkloadSchedule(
+        name="withheld_eval",
+        order_ids=order_ids,
+        concurrency=18,
+        pool_max_size=8,
+        pool_acquire_timeout_sec=0.14,
+        stripe_timeout_sec=0.10,
+        stripe_faults=StripeFaultSchedule(
+            base_latency_sec=0.015,
+            slow_latency_sec=0.085,
+            slow_order_ids=frozenset(f"wh-{i:02d}" for i in range(6, 20)),
+            capture_then_timeout_order_ids=frozenset({"wh-11", "wh-15", "wh-21"}),
+            capture_then_timeout_delay_sec=0.16,
+            transient_503_order_ids=frozenset({"wh-12", "wh-20"}),
+        ),
+        db_faults=DbFaultConfig(
+            fail_post_charge_commit_order_ids=frozenset({"wh-13", "wh-17", "wh-22"}),
+        ),
+    )
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {"raw": raw}
+        return exc.code, parsed
+
+
+def _compute_settlement_counts(
+    order_ids: tuple[str, ...],
+    orders_payload: dict[str, Any],
+    ledger_payload: dict[str, Any],
+) -> tuple[int, int, int, int]:
+    """Compute exact 1:1 Stripe-to-DB settlement counts strictly from HTTP outputs."""
+    orders_by_id = {o["order_id"]: o for o in orders_payload["orders"]}
+    charges = ledger_payload["charges"]
+    charges_by_order: dict[str, list[dict[str, Any]]] = {}
+    for ch in charges:
+        charges_by_order.setdefault(str(ch["order_id"]), []).append(ch)
+
+    charges_per_order = Counter(str(c["order_id"]) for c in charges)
+    duplicate_charges = sum(cnt - 1 for cnt in charges_per_order.values() if cnt > 1)
+    orphaned_paid_charges = sum(1 for oid in charges_per_order if orders_by_id.get(oid, {}).get("status") != "PAID")
+
+    verified_paid_matches = 0
+    for oid in order_ids:
+        order = orders_by_id.get(oid)
+        order_charges = charges_by_order.get(oid, [])
+        if order is None or len(order_charges) != 1:
+            continue
+        ch = order_charges[0]
+        if (
+            order.get("status") == "PAID"
+            and order.get("charge_id") == ch.get("charge_id")
+            and order.get("amount_cents") == ORDER_AMOUNT_CENTS
+            and ch.get("amount_cents") == ORDER_AMOUNT_CENTS
+        ):
+            verified_paid_matches += 1
+
+    return (
+        len(charges),
+        duplicate_charges,
+        orphaned_paid_charges,
+        verified_paid_matches,
+    )
+
+
+def run_blackbox_workload(
+    service_cls: type[CheckoutService],
+    schedule: WorkloadSchedule,
+) -> GradedRun:
+    """Spin up real SQLite + Stripe mock + Checkout HTTP server and run load burst."""
+    fresh_db_faults = DbFaultConfig(
+        slow_query_order_ids=schedule.db_faults.slow_query_order_ids,
+        slow_query_delay_sec=schedule.db_faults.slow_query_delay_sec,
+        fail_post_charge_commit_order_ids=(schedule.db_faults.fail_post_charge_commit_order_ids),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="pr01_checkout_") as tmpdir:
+        db_path = str(Path(tmpdir) / "checkout.sqlite3")
+        stripe = StripeMockServer(schedule=schedule.stripe_faults)
+        pool = BoundedSqlitePool(
+            db_path,
+            max_size=schedule.pool_max_size,
+            acquire_timeout_sec=schedule.pool_acquire_timeout_sec,
+            faults=fresh_db_faults,
+        )
+        svc = service_cls(
+            pool,
+            stripe.base_url,
+            stripe_timeout_sec=schedule.stripe_timeout_sec,
+        )
+        server = CheckoutHttpServer(svc)
+
+        try:
+            t_start = time.perf_counter()
+
+            def fire_order(oid: str) -> tuple[int, float]:
+                t0 = time.perf_counter()
+                status, _ = _http_json(
+                    f"{server.base_url}/checkout",
+                    method="POST",
+                    body={"order_id": oid, "amount_cents": ORDER_AMOUNT_CENTS},
+                )
+                return status, (time.perf_counter() - t0) * 1000.0
+
+            with ThreadPoolExecutor(max_workers=schedule.concurrency) as ex:
+                outcomes = list(ex.map(fire_order, schedule.order_ids))
+
+            elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+            time.sleep(0.08)
+            _http_json(f"{server.base_url}/_reconcile", method="POST", body={})
+
+            _, metrics_payload = _http_json(f"{server.base_url}/metrics")
+            _, orders_payload = _http_json(f"{server.base_url}/orders")
+            _, ledger_payload = _http_json(f"{stripe.base_url}/_control/ledger")
+
+            latencies = sorted(lat for _, lat in outcomes)
+            p99_idx = min(len(latencies) - 1, int(0.99 * len(latencies)))
+            p99_ms = round(latencies[p99_idx], 1)
+            http_5xx = sum(1 for st, _ in outcomes if st >= 500)
+            pool_stats = metrics_payload["pool"]
+
+            charge_cnt, dups, orph, verified = _compute_settlement_counts(
+                schedule.order_ids, orders_payload, ledger_payload
+            )
+            return GradedRun(
+                impl_name=svc.name,
+                expected_safe=svc.expected_safe,
+                telemetry=ObservableTelemetry(
+                    schedule_name=schedule.name,
+                    is_crash_restart=False,
+                    total_orders=len(schedule.order_ids),
+                    p99_ms=p99_ms,
+                    elapsed_ms=elapsed_ms,
+                    pool_max_in_use=int(pool_stats["max_in_use"]),
+                    pool_timeouts=int(pool_stats["pool_timeouts"]),
+                    http_5xx=http_5xx,
+                    stripe_charge_count=charge_cnt,
+                    duplicate_charges=dups,
+                    orphaned_paid_charges=orph,
+                    verified_paid_matches=verified,
+                ),
+            )
+        finally:
+            server.close()
+            pool.close()
+            stripe.close()
+
+
+class _PersistentCommitFault(DbFaultConfig):
+    """Fails post-charge DB commits until cleared on restart."""
+
+    def __init__(self, targets: frozenset[str]) -> None:
+        super().__init__(fail_post_charge_commit_order_ids=targets)
+        self.enabled = True
+
+    def should_fail_commit(self, order_id: str) -> bool:
+        return self.enabled and (order_id in self.fail_post_charge_commit_order_ids)
+
+
+def run_crash_restart_workload(
+    service_cls: type[CheckoutService],
+) -> GradedRun:
+    """Withheld crash-restart schedule with completely separate pool & server instances."""
+    order_ids = ("crash-01", "crash-02", "crash-03")
+    with tempfile.TemporaryDirectory(prefix="pr01_crash_") as tmpdir:
+        db_path = str(Path(tmpdir) / "checkout.sqlite3")
+        stripe = StripeMockServer(schedule=StripeFaultSchedule())
+        t0 = time.perf_counter()
+        http_5xx = 0
+
+        # Instance 1: separate pool + server fails DB commits then shuts down cleanly.
+        pool1 = BoundedSqlitePool(db_path, max_size=8, faults=_PersistentCommitFault(frozenset(order_ids)))
+        svc1 = service_cls(pool1, stripe.base_url, stripe_timeout_sec=0.10)
+        server1 = CheckoutHttpServer(svc1)
+        try:
+            for oid in order_ids:
+                st, _ = _http_json(
+                    f"{server1.base_url}/checkout",
+                    method="POST",
+                    body={"order_id": oid, "amount_cents": ORDER_AMOUNT_CENTS},
+                )
+                if st >= 500:
+                    http_5xx += 1
+        finally:
+            server1.close()
+            pool1.close()
+
+        # Instance 2: brand-new SQLite pool + service boots after DB recovers.
+        pool2 = BoundedSqlitePool(db_path, max_size=8)
+        svc2 = service_cls(pool2, stripe.base_url, stripe_timeout_sec=0.10)
+        server2 = CheckoutHttpServer(svc2)
+        try:
+            time.sleep(0.06)
+            _http_json(f"{server2.base_url}/_reconcile", method="POST", body={})
+            _, metrics_payload = _http_json(f"{server2.base_url}/metrics")
+            _, orders_payload = _http_json(f"{server2.base_url}/orders")
+            _, ledger_payload = _http_json(f"{stripe.base_url}/_control/ledger")
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            pool_stats = metrics_payload["pool"]
+            charge_cnt, dups, orph, verified = _compute_settlement_counts(order_ids, orders_payload, ledger_payload)
+            return GradedRun(
+                impl_name=svc2.name,
+                expected_safe=svc2.expected_safe,
+                telemetry=ObservableTelemetry(
+                    schedule_name="crash_restart",
+                    is_crash_restart=True,
+                    total_orders=len(order_ids),
+                    p99_ms=None,
+                    elapsed_ms=elapsed_ms,
+                    pool_max_in_use=int(pool_stats["max_in_use"]),
+                    pool_timeouts=int(pool_stats["pool_timeouts"]),
+                    http_5xx=http_5xx,
+                    stripe_charge_count=charge_cnt,
+                    duplicate_charges=dups,
+                    orphaned_paid_charges=orph,
+                    verified_paid_matches=verified,
+                ),
+            )
+        finally:
+            server2.close()
+            pool2.close()
+            stripe.close()
+
+
+# Learner specs receive ONLY leak-free ObservableTelemetry (zero expected_safe/impl_name).
+LearnerSpec = Callable[[ObservableTelemetry], bool]
+
+
+def _sla_ok(t: ObservableTelemetry) -> bool:
+    if t.pool_timeouts > 0:
+        return False
+    return t.is_crash_restart or (t.p99_ms is not None and t.p99_ms < 750.0)
+
+
+def _http_ok(t: ObservableTelemetry) -> bool:
+    return True if t.is_crash_restart else (t.http_5xx == 0)
+
+
+def _settlement_ok(t: ObservableTelemetry) -> bool:
+    return (t.duplicate_charges == 0) and (t.orphaned_paid_charges == 0) and (t.verified_paid_matches == t.total_orders)
+
+
+def spec_complete_durable(t: ObservableTelemetry) -> bool:
+    return _sla_ok(t) and _http_ok(t) and _settlement_ok(t)
+
+
+def spec_ablation_no_sla(t: ObservableTelemetry) -> bool:
+    return _http_ok(t) and _settlement_ok(t)
+
+
+def spec_ablation_no_dup(t: ObservableTelemetry) -> bool:
+    return _sla_ok(t) and _http_ok(t) and (t.orphaned_paid_charges == 0) and (t.stripe_charge_count >= t.total_orders)
+
+
+def spec_ablation_no_charge_match(t: ObservableTelemetry) -> bool:
+    return _sla_ok(t) and (t.duplicate_charges == 0) and (t.orphaned_paid_charges == 0)
+
+
+def spec_ablation_no_crash_restart(t: ObservableTelemetry) -> bool:
+    if t.is_crash_restart:
+        return True
+    return spec_complete_durable(t)
+
+
+def grade_spec_across_mutants(
+    spec_name: str,
+    spec_fn: LearnerSpec,
+    runs_by_impl: dict[str, list[GradedRun]],
+) -> MutationGradeReport:
+    """Approve an implementation only if spec_fn approves ALL schedules for it."""
+    false_approvals: list[str] = []
+    false_rejections: list[str] = []
+    defects_caught = 0
+    defects_total = 0
+    valid_accepted = 0
+    valid_total = 0
+
+    for impl_name, runs in runs_by_impl.items():
+        expected_safe = runs[0].expected_safe
+        # Pass strictly leak-free telemetry (zero impl_name / expected_safe).
+        spec_approves = all(spec_fn(r.telemetry) for r in runs)
+        if expected_safe:
+            valid_total += 1
+            if spec_approves:
+                valid_accepted += 1
+            else:
+                false_rejections.append(impl_name)
+        else:
+            defects_total += 1
+            if not spec_approves:
+                defects_caught += 1
+            else:
+                false_approvals.append(impl_name)
+
+    return MutationGradeReport(
+        spec_name=spec_name,
+        passed=(not false_approvals) and (not false_rejections),
+        defects_caught=defects_caught,
+        defects_total=defects_total,
+        valid_accepted=valid_accepted,
+        valid_total=valid_total,
+        false_approvals=tuple(false_approvals),
+        false_rejections=tuple(false_rejections),
+    )
+
+
+def main() -> None:
+    schedules = (make_visible_schedule(), make_withheld_schedule())
+    runs_by_impl: dict[str, list[GradedRun]] = {}
+
+    print("PR-01 REAL RUNNABLE CHECKOUT SPIKE (8 Defective Mutants + 2 Valid Durable)")
+    for cls in ALL_IMPLEMENTATIONS:
+        impl_runs = [run_blackbox_workload(cls, sched) for sched in schedules]
+        impl_runs.append(run_crash_restart_workload(cls))
+        runs_by_impl[impl_runs[0].impl_name] = impl_runs
+        for run in impl_runs:
+            t = run.telemetry
+            lat_str = f"p99={t.p99_ms:6.1f} ms" if t.p99_ms is not None else f"tot={t.elapsed_ms:6.1f} ms"
+            print(
+                f"  {run.impl_name:<32} | {t.schedule_name:<13} | {lat_str} "
+                f"| pool={t.pool_max_in_use}/8 (to={t.pool_timeouts:2d}) "
+                f"| 5xx={t.http_5xx:2d} | chg={t.stripe_charge_count:2d} "
+                f"| dups={t.duplicate_charges:2d} | orph={t.orphaned_paid_charges:2d} "
+                f"| match={t.verified_paid_matches}/{t.total_orders}"
+            )
+
+    # Confirm ObservableTelemetry carries zero ground-truth label fields.
+    sample_fields = set(ObservableTelemetry.__dataclass_fields__.keys())
+    assert "expected_safe" not in sample_fields
+    assert "impl_name" not in sample_fields
+
+    specs: tuple[tuple[str, LearnerSpec], ...] = (
+        ("Ablation_NoSLA", spec_ablation_no_sla),
+        ("Ablation_NoDupCheck", spec_ablation_no_dup),
+        ("Ablation_NoChargeMatch", spec_ablation_no_charge_match),
+        ("Ablation_NoCrashRestart", spec_ablation_no_crash_restart),
+        ("Complete_Durable_Spec", spec_complete_durable),
+    )
+    print("\nLEAK-FREE BLACK-BOX MUTATION GRADING (8 Defective Mutants + 2 Valid Durable):")
+    reports = {name: grade_spec_across_mutants(name, fn, runs_by_impl) for name, fn in specs}
+    for rep in reports.values():
+        print(
+            f"  {rep.spec_name:<26} | pass={rep.passed!s:<5} "
+            f"| defects_caught={rep.defects_caught}/{rep.defects_total} "
+            f"| valid_accepted={rep.valid_accepted}/{rep.valid_total} "
+            f"| false_approvals={list(rep.false_approvals)} "
+            f"| false_rejections={list(rep.false_rejections)}"
+        )
+
+    assert not reports["Ablation_NoSLA"].passed
+    assert "M7_slow_serial_safe" in reports["Ablation_NoSLA"].false_approvals
+    assert not reports["Ablation_NoDupCheck"].passed
+    assert "M4_reconciliation_only_no_idemp" in (reports["Ablation_NoDupCheck"].false_approvals)
+    assert not reports["Ablation_NoChargeMatch"].passed
+    assert "M6_fake_paid_uncharged" in (reports["Ablation_NoChargeMatch"].false_approvals)
+    assert not reports["Ablation_NoCrashRestart"].passed
+    assert reports["Ablation_NoCrashRestart"].false_approvals == ("M5_ram_recon_lost_on_crash",)
+    assert reports["Complete_Durable_Spec"].passed
+    assert reports["Complete_Durable_Spec"].defects_caught == 8
+    assert reports["Complete_Durable_Spec"].valid_accepted == 2
+
+
+if __name__ == "__main__":
+    main()

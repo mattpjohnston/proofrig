@@ -1,0 +1,19 @@
+PROOFRIG POST-GATE-0 UK FOUNDER ECONOMICS (FLAT 24% CGT, DIVNET SURFACED, 60/40 BYOP/HOSTED MIX, CAPPED LLM COGS)
+Scenario                               | Period  |     ARR |   GM% |  S&M% | EBITDA | DivPre | DivNet |  SSEFlr | PersCGT
+-------------------------------------------------------------------------------------------------------------------------
+ProofRig Audited (Base)                | Y5 (2031) | £ 8.80M | 78.9% | 19.0% | £3.32M | £1.73M | £1.05M | £13.48M | £10.25M
+ProofRig Audited (Base)                | Y7 (2033) | £16.18M | 81.1% | 16.5% | £7.20M | £3.77M | £2.29M | £28.59M | £21.73M
+Sensitivity: B2B ACV £10k (400 orgs)   | Y5 £10k | £ 6.80M | 74.8% | 24.6% | £1.46M | £0.71M | £0.43M | £ 4.85M | £ 3.69M
+Sensitivity: B2B ACV £5k (FAILS 25FTE) | Y5 £5k  | £ 4.80M | 67.2% | 34.9% | £-0.40M | £0.00M | £0.00M | £ 0.00M | £ 0.00M
+Lean PLG (£5k ACV, 12FTE, £150 LLM)    | Y5 PLG$ | £ 6.16M | 61.7% |  8.2% | £2.17M | £1.15M | £0.70M | £ 8.80M | £ 6.69M
+Lean PLG (£5k ACV, 12FTE, BYOP £0)     | Y5 PLG0 | £ 6.16M | 89.5% |  8.2% | £3.88M | £2.13M | £1.29M | £15.74M | £11.96M
+Stress: BYOP-Only B2B (£0 B2B LLM)     | Y5 BYOP | £ 8.80M | 87.1% | 19.0% | £4.04M | £2.15M | £1.30M | £16.40M | £12.47M
+ProofRig Bear (2x Slow, 52% B2C)       | Y5 Bear | £ 4.10M | 77.9% | 23.9% | £0.93M | £0.45M | £0.27M | £ 3.09M | £ 2.35M
+
+EXACT CASH-FLOW THRESHOLDS (Y5 Audited Base, 25 FTEs, 60/40 BYOP/Hosted, £15k B2B):
+  Hosted LLM COGS (hard-capped £6/mo B2C + £150/mo B2B): £1,238k/yr (B2C £518k + B2B £720k)
+  ARR for £1.00M/yr DivPre (pre-tax):        £6.92M (DivNet £0.61M)
+  ARR for £1.00M/yr DivNet (spendable cash): £8.58M (DivPre £1.65M, EBITDA £3.17M)
+  ARR for £10.0M HoldCo SSE (5.5x floor):    £7.58M (PersCGT £7.60M)
+  ARR for £10.0M Personal Post-CGT (24%):    £8.68M (SSEFlr £13.16M, EBITDA £3.24M)
+  1.50x M1 ROAS CAC ceilings: £99 BYOP <= £66 | £240 Hosted <= £160 | Blended 60/40 (£155.40) <= £104

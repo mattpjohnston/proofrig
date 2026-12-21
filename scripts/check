@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+
+bash scripts/check-repo-pstack.sh .
+bash tools/newbot-lint.sh --repo .
+
+ruff check --no-cache docs/venture/model engine
+ruff format --no-cache --check docs/venture/model engine
+ty check docs/venture/model engine
+
+python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
+python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
+python3 -m engine.pr01_checkout.grader >/dev/null
+
+python3 - <<'PY'
+import csv
+import pathlib
+import re
+
+brief = pathlib.Path("docs/venture/brief.md").read_text(encoding="utf-8")
+tags = re.findall(r"\[(?:VERIFIED: https://[^\]]+|UNVERIFIED — FIRST TEST)\]", brief)
+assert len(tags) == 5, f"Expected 5 tagged assumptions in docs/venture/brief.md, found {len(tags)}"
+assert "Before Gate 0" in brief, "docs/venture/brief.md must retain Before Gate 0 until cleared"
+
+with pathlib.Path("docs/venture/experiments/ledger.tsv").open(encoding="utf-8", newline="") as f:
+    rows = list(csv.reader(f, delimiter="\t"))
+expected_header = [
+    "run_id",
+    "timestamp_utc",
+    "venture",
+    "flight",
+    "hypothesis",
+    "primary_metric",
+    "null_baseline",
+    "ci95_or_p",
+    "compute_cost",
+    "verdict",
+    "notes",
+]
+assert rows and rows[0] == expected_header, f"Unexpected ledger header: {rows[0] if rows else None}"
+assert len(rows) >= 3, "Expected at least two logged runs in docs/venture/experiments/ledger.tsv"
+for idx, row in enumerate(rows[1:], start=2):
+    assert len(row) == len(expected_header), f"Row {idx} has {len(row)} columns, expected {len(expected_header)}"
+    assert row[9] in {"keep", "discard"}, f"Row {idx} invalid verdict: {row[9]}"
+PY
+
+if [[ -f apps/web/package.json ]]; then
+  pnpm --dir apps/web exec oxfmt --check .
+  pnpm --dir apps/web exec oxlint --type-aware --deny-warnings .
+  pnpm --dir apps/web exec tsc --noEmit
+fi
+
+echo "ProofRig repo checks passed."

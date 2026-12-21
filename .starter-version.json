@@ -1,0 +1,63 @@
+{
+  "seed": "mattpjohnston/repo-seed",
+  "seed_commit": "0972e197a0bc6187e7d376bd30e6d02bd3b83e81",
+  "language": "typescript",
+  "managed": [
+    {
+      "path": ".cursor/rules/pstack-models.mdc",
+      "sha256": "ef28f406e507c5cb309a2620c6ec7bc2382f5884bd665e925181e0a7e79029e7"
+    },
+    {
+      "path": ".cursor/sync-pstack.sh",
+      "sha256": "d1a15d84f8f2f84ae9843e6cf42c903298edcb9b6a608f6487523454d7045794"
+    },
+    {
+      "path": ".editorconfig",
+      "sha256": "a87def103e16468cacbeb59fcb71fee7246f9f5823570f7e52bdd049da89c7c8"
+    },
+    {
+      "path": ".github/pull_request_template.md",
+      "sha256": "8c9d14789b658e775961882076fb1cf87d5321446e505d53118c5b098291623e"
+    },
+    {
+      "path": ".oxfmtrc.json",
+      "sha256": "3d478527aedf39f79eb0d1fb8464fe94a530e78b93b28ea114239599e42c45b5"
+    },
+    {
+      "path": "AGENTS.md",
+      "sha256": "6801d1f8154d50e517d2efc3b0ca8825c88058b3fa69bf4aede1f8b979d42c58"
+    },
+    {
+      "path": "oxlint.config.ts",
+      "sha256": "8611fdb9b2c96fc7164d7c59fa8b90d6144bb861e104123682ebcf1db8f56eb5"
+    },
+    {
+      "path": "scripts/check-repo-pstack.sh",
+      "sha256": "6798cad6f59cb375fb3d49e83a8a8ee1e6cf84f16a4367aee6dc203f481bb63e"
+    },
+    {
+      "path": "scripts/project-check",
+      "sha256": "8a3f998dc6fec0b66a6a7b3aeb3d79dac16dd2ac63151f2d5d6aceb45d72a62f"
+    },
+    {
+      "path": "scripts/tanstack_intent.py",
+      "sha256": "4cfbb5d135697d4a84fe4995c860802b3e060db519ca86c8d87039f752317879"
+    },
+    {
+      "path": "tools/bar-line.txt",
+      "sha256": "837de89bb1f66e45f40cacc71e21907aa71305bcb9b06293e6c2ffc72f932aaf"
+    },
+    {
+      "path": "tools/gate-line.txt",
+      "sha256": "98461d3ca2351e92485b7bdbba95b0502ba309a88c15f79acff49d73b5abaf1c"
+    },
+    {
+      "path": "tools/newbot-lint.sh",
+      "sha256": "475fa201f359d76dd04b897b7883c07e34fce77fa43108cdbb07a2b2630b69e7"
+    },
+    {
+      "path": "tsconfig.strict.json",
+      "sha256": "93254e61d3b16b8ce27f6c00dbba510988d7529ca5cfdbe1cd12b276409012aa"
+    }
+  ]
+}

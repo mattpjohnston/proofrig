@@ -1,0 +1,39 @@
+[project]
+name = "proofrig"
+version = "0.1.0"
+description = "ProofRig — the flight simulator for engineers working with AI agents."
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["engine", "docs/venture/model"]
+
+[tool.ruff.lint]
+select = [
+  "E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ASYNC", "C4", "PT",
+  "ARG", "PTH", "ERA", "PL", "N", "RET", "T20", "ISC", "PIE", "RSE",
+]
+ignore = [
+  "PLR0913",
+  "PLR2004",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"docs/venture/model/*.py" = ["T201"]
+"engine/pr01_checkout/grader.py" = ["T201"]
+"scripts/*.py" = ["T201"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.ty]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.terminal]
+error-on-warning = true

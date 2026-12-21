@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# The default only prints a plan. Run it in a trusted checkout, never across a fleet.
+set -euo pipefail
+mode=${1:---plan}
+case "$mode" in --plan|--run) ;; *) echo "Usage: project-check [--plan|--run]" >&2; exit 2 ;; esac
+[[ $# -le 1 ]] || exit 2
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+step() {
+  printf '%q ' "$@"
+  printf '\n'
+  if [[ $mode = --run ]]; then "$@"; fi
+}
+missing() {
+  echo 'No complete check found. Define scripts/check and run it in CI.' >&2
+  exit 1
+}
+
+# Project-specific entry points take precedence over language defaults.
+for entry in scripts/check scripts/verify scripts/check.sh scripts/test-fast; do
+  if [[ -x $entry && -f $entry ]]; then
+    step "./$entry"
+    exit 0
+  fi
+done
+
+language=
+if [[ -f .starter-version.json ]]; then
+  language=$(jq -er '.language' .starter-version.json)
+fi
+
+web() {
+  local pm script
+  if [[ -f pnpm-lock.yaml ]]; then pm=pnpm
+  elif [[ -f package-lock.json ]]; then pm=npm
+  else missing; fi
+  if jq -e '.scripts.verify' package.json >/dev/null; then
+    step "$pm" run verify
+  elif [[ $language == typescript ]]; then
+    jq -e '.scripts.test' package.json >/dev/null || missing
+    local -a exec_cmd=("$pm" exec)
+    if [[ $pm == npm ]]; then exec_cmd+=(--no --); fi
+    step "${exec_cmd[@]}" oxfmt --check .
+    step "${exec_cmd[@]}" oxlint --type-aware --deny-warnings .
+    step "${exec_cmd[@]}" tsc --noEmit
+    if jq -e '.scripts.check' package.json >/dev/null; then step "$pm" run check; fi
+    step "$pm" run test
+  elif jq -e '.scripts.check and .scripts.test' package.json >/dev/null; then
+    step "$pm" run check
+    step "$pm" run test
+  else
+    jq -e '.scripts.typecheck and .scripts.lint and .scripts.test' package.json >/dev/null || missing
+    for script in format:check build typecheck lint test; do
+      if jq -e --arg s "$script" '.scripts[$s]' package.json >/dev/null; then
+        step "$pm" run "$script"
+      fi
+    done
+  fi
+}
+
+if [[ -f scripts/apply-seed_test.sh ]]; then
+  step bash scripts/project-check_test.sh
+  step bash tools/newbot-lint_test.sh
+  step bash scripts/apply-seed_test.sh
+  step uv run --locked ruff format --check .
+  step uv run --locked ruff check .
+  step uv run --locked ty check
+  step uv run --locked python -m unittest discover -s scripts -p 'test_*.py'
+elif [[ -f scripts/test-lint-test-layout.mjs ]]; then
+  step node --test scripts/test-lint-test-layout.mjs
+elif [[ -f Cargo.toml && -f Cargo.lock ]]; then
+  if [[ -f .cargo/config.toml ]] && grep -q '^xtask *=' .cargo/config.toml; then
+    step cargo xtask check
+  else
+    step cargo fmt --check
+    if [[ $language == rust ]]; then
+      step cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+      step cargo deny check
+    else
+      step cargo clippy --locked --workspace --all-targets -- -D warnings
+    fi
+    step cargo test --locked --workspace
+  fi
+elif [[ -f pyproject.toml && -f uv.lock ]]; then
+  step uv run --locked ruff format --check .
+  step uv run --locked ruff check .
+  step uv run --locked ty check
+  step uv run --locked pytest
+  if [[ -f web/package.json ]]; then (cd web; echo 'cd web'; web); fi
+elif [[ -f package.json ]]; then
+  web
+elif [[ -f go.mod ]]; then
+  if [[ $language == go ]]; then
+    step bash -ec 'files=$(gofumpt -l .); if [[ -n $files ]]; then echo "$files"; exit 1; fi'
+    step golangci-lint run
+  fi
+  step go vet ./...
+  step go test -mod=readonly ./...
+elif [[ -f tools/newbot-lint_test.sh ]]; then
+  step bash tools/newbot-lint_test.sh
+  step uv run --no-project python -B -m unittest discover -s scripts -p 'test_*.py'
+elif [[ -f tests/test_legacy_vector.py && ! -f pyproject.toml && ! -f requirements.txt ]]; then
+  # Keep the benchmark fixture unchanged. These versions run its Python tests.
+  step uv run --no-project --isolated --no-build --with PyJWT==2.15.1 \
+    --with cryptography==51.0.1 --with pytest==9.2.0 \
+    python -B -m pytest -p no:cacheprovider -q tests
+elif [[ -f image/test_build_flow.py ]]; then
+  step uv run --no-project python -B -m unittest discover -s image -p 'test_*.py'
+elif [[ -d Formula || -d Casks ]]; then
+  shopt -s nullglob
+  files=(Formula/*.rb Casks/*.rb)
+  [[ ${#files[@]} -gt 0 ]] || missing
+  for file in "${files[@]}"; do step ruby -c "$file"; done
+elif [[ $language == c-cpp ]]; then
+  echo 'Define scripts/check with the source list, clang-tidy, formatting and sanitizer tests.' >&2
+  exit 1
+elif [[ -f CMakeLists.txt ]]; then
+  step cmake -S . -B build
+  step cmake --build build
+  step ctest --test-dir build --output-on-failure --no-tests=error
+else
+  missing
+fi

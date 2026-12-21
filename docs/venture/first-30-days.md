@@ -73,3 +73,16 @@ Build **one cohesive flagship experience** in `~/repos/proofrig` on `ws` (seeded
 | Managed sandbox + hosted inference ramp (only once paid checkout is live) | £1,200 | Post-launch + founder approval |
 | Uncommitted reserve | £450 | Held |
 | **Total personal cash ceiling** | **£2,000** | **Hard stop — explicit approval before any spend** |
+
+---
+
+## 6. Local `ws` Build Status & Queued Next Slice
+
+**Shipped locally on `ws` (`£0` cash spent, unpushed):**
+- `PR-01`, `PR-02`, and `PR-03` runnable engines, zero-leakage starter exporters (`starter.py`), single-invariant ablations, and Blind Frontier-Agent Gate runs (`engine/pr01_checkout/`, `engine/pr02_llm_batcher/`, `engine/pr03_checkpoint_fanout/`).
+- OCI-neutral offline container grader (`engine/sandbox/`, verified on rootless Podman and Docker), local Grader HTTP API (`engine/api.py`), and BYOP CLI (`engine/cli.py`).
+- TanStack Start + Cloudflare Workers web UI (`apps/web/`) with crisp neutral light/dark grounds, flat 1px hairlines, self-hosted `Instrument Sans` and `Paper Mono` WOFF2 fonts + SIL OFL 1.1 licenses, progressive `/api/starter/<slug>` downloads, keyboard/trail chart scrubbing, and live offline container grading.
+
+**Queued next (Slice 2 before public deploy):**
+- End-to-end handoff continuity across Browser Arena, BYOP workspace, CLI, and offline container grader: mint persistent `submission_id` receipts (`completed_at_utc`, `source_sha256`, local XDG state store), ship runnable starter `spec.py` and `public_probes.json` across all three scenarios (`PR-01`, `PR-02`, `PR-03`), surface failed invariants and telemetry readings in CLI human output, and export Arena invariant selections directly into BYOP drafts.
+- Migrate `engine/api.py` from stdlib `http.server` to Litestar (`uvicorn`) to align with the default Python API stack before exposing hosted grading endpoints.

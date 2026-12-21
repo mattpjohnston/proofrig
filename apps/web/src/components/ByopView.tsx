@@ -1,0 +1,1041 @@
+import { useServerFn } from "@tanstack/react-start";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
+import type { ScenarioFixture, ScenarioId } from "../data/schema";
+import {
+  buildPublicProbesExport,
+  getAppStarterDownloadPath,
+  getCliWorkflowCommand,
+  getStarterDownloadFilename,
+  getStarterFileName,
+  triggerBlobDownload,
+  type LocalAgentTool,
+} from "../lib/bundle";
+import { pluralize } from "../lib/grading";
+import {
+  DEFAULT_GRADER_URL,
+  MAX_LABEL_CHARS,
+  MAX_SUBMISSION_BYTES,
+  START_GRADER_COMMAND,
+  SubmissionInputSchema,
+  utf8ByteLength,
+  type ContainerGradeResponse,
+  type FixScheduleResult,
+  type FixTelemetryValue,
+  type GraderScenarioSlug,
+  type SubmissionKind,
+} from "../lib/submission";
+import { checkGraderHealthFn, gradeSubmissionFn, type GraderHealthSnapshot } from "../server/grade-submission";
+import { CopyButton } from "./CopyButton";
+
+export type ByopErrorFocusTarget = "label" | "content" | null;
+
+export interface ByopFieldErrors {
+  readonly label?: string;
+  readonly content?: string;
+  readonly form?: string;
+}
+
+export interface ByopScenarioState {
+  readonly agentTool: LocalAgentTool;
+  readonly kind: SubmissionKind;
+  readonly label: string;
+  readonly content: string;
+  readonly draftRevision: number;
+  readonly inFlightRequestId: number | null;
+  readonly report: ContainerGradeResponse | null;
+  readonly reportRevision: number | null;
+  readonly fieldErrors: ByopFieldErrors;
+  readonly errorFocusTarget: ByopErrorFocusTarget;
+  readonly errorFocusTick: number;
+}
+
+interface ByopViewProps {
+  readonly scenario: ScenarioFixture;
+  readonly state: ByopScenarioState;
+  readonly allocateRequestId: () => number;
+  readonly onUpdateStateForScenario: (
+    targetScenarioId: ScenarioId,
+    updater: (prev: ByopScenarioState) => ByopScenarioState,
+  ) => void;
+}
+
+const AGENT_TOOLS: readonly { readonly id: LocalAgentTool; readonly label: string }[] = [
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "cursor", label: "Cursor" },
+];
+
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+interface FixMetricColumnDef {
+  readonly label: string;
+  readonly format: (telemetry: Readonly<Record<string, FixTelemetryValue>>) => string;
+}
+
+function asNumber(value: FixTelemetryValue | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function fmtInt(value: FixTelemetryValue | undefined): string {
+  const num = asNumber(value);
+  return num === null ? "n/a" : Math.round(num).toString();
+}
+
+function fmtMs(value: FixTelemetryValue | undefined): string {
+  const num = asNumber(value);
+  return num === null ? "n/a" : `${num.toFixed(1)} ms`;
+}
+
+function fmtRatio(used: FixTelemetryValue | undefined, total: FixTelemetryValue | undefined): string {
+  const a = asNumber(used);
+  const b = asNumber(total);
+  if (a === null || b === null) {
+    return "n/a";
+  }
+  return `${Math.round(a)}/${Math.round(b)}`;
+}
+
+function fmtKibRatio(used: FixTelemetryValue | undefined, max: FixTelemetryValue | undefined): string {
+  const a = asNumber(used);
+  const b = asNumber(max);
+  if (a === null || b === null) {
+    return "n/a";
+  }
+  return `${(a / 1024).toFixed(0)}/${(b / 1024).toFixed(0)} KiB`;
+}
+
+function getFixMetricColumns(slug: GraderScenarioSlug): readonly FixMetricColumnDef[] {
+  switch (slug) {
+    case "pr01":
+      return [
+        { label: "p99", format: (t) => fmtMs(t["p99_ms"]) },
+        { label: "Timeouts", format: (t) => fmtInt(t["pool_timeouts"]) },
+        { label: "HTTP 5xx", format: (t) => fmtInt(t["http_5xx"]) },
+        { label: "Duplicates", format: (t) => fmtInt(t["duplicate_charges"]) },
+        { label: "Orphans", format: (t) => fmtInt(t["orphaned_paid_charges"]) },
+        { label: "Matched", format: (t) => fmtRatio(t["verified_paid_matches"], t["total_orders"]) },
+      ];
+    case "pr02":
+      return [
+        { label: "Short TTFT", format: (t) => fmtMs(t["short_prompt_ttft_p99_ms"]) },
+        { label: "TPOT p99", format: (t) => fmtMs(t["tpot_p99_ms"]) },
+        { label: "tok/s", format: (t) => fmtInt(t["throughput_tok_s"]) },
+        { label: "Peak KV", format: (t) => fmtRatio(t["peak_kv_blocks_used"], t["kv_blocks_capacity"]) },
+        { label: "OOM", format: (t) => fmtInt(t["kv_oom_errors"]) },
+        { label: "Leaked", format: (t) => fmtInt(t["leaked_kv_blocks_after_drain"]) },
+        { label: "Corrupt", format: (t) => fmtInt(t["corrupted_or_truncated_outputs"]) },
+        { label: "Deadlock", format: (t) => fmtInt(t["deadlocked_requests"]) },
+      ];
+    case "pr03":
+      return [
+        { label: "Elapsed", format: (t) => fmtMs(t["fanout_elapsed_ms"]) },
+        {
+          label: "Origin amp",
+          format: (t) => {
+            const val = asNumber(t["origin_egress_amplification"]);
+            return val === null ? "n/a" : `${val.toFixed(2)}x`;
+          },
+        },
+        { label: "Peak RAM", format: (t) => fmtKibRatio(t["peak_node_mem_bytes"], t["max_mem_bytes"]) },
+        { label: "Peak FDs", format: (t) => fmtRatio(t["peak_open_fds"], t["max_open_fds"]) },
+        { label: "Leaked FDs", format: (t) => fmtInt(t["leaked_fds"]) },
+        { label: "Corrupt", format: (t) => fmtInt(t["corrupted_nodes"]) },
+        { label: "Deadlock", format: (t) => fmtInt(t["deadlocked_nodes"]) },
+      ];
+    default: {
+      const unreachable: never = slug;
+      throw new Error(`Unsupported scenario slug: ${String(unreachable)}`);
+    }
+  }
+}
+
+function getFailedInvariantNames(row: FixScheduleResult): readonly string[] {
+  if (row.invariants === undefined) {
+    return [];
+  }
+  return Object.entries(row.invariants)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+}
+
+function shortImageName(image: string): string {
+  return image.replace(/^docker\.io\/library\//, "");
+}
+
+function omitFieldErrors(prev: ByopFieldErrors, fields?: readonly ("label" | "content" | "form")[]): ByopFieldErrors {
+  if (fields === undefined) {
+    return {};
+  }
+  const next: { label?: string; content?: string; form?: string } = { ...prev };
+  for (const field of fields) {
+    delete next[field];
+  }
+  return next;
+}
+
+function getVerdictBadge(report: ContainerGradeResponse): { readonly label: string; readonly className: string } {
+  if (report.timedOut) {
+    return { label: "TIMEOUT", className: "badge badge-warn mono" };
+  }
+  if (!report.online) {
+    return { label: "GRADER OFFLINE", className: "badge badge-fail mono" };
+  }
+  if (!report.ok) {
+    return { label: "ERROR", className: "badge badge-fail mono" };
+  }
+  if (report.passed) {
+    return { label: "PASS", className: "badge badge-ok mono" };
+  }
+  return { label: "FAIL", className: "badge badge-fail mono" };
+}
+
+export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForScenario }: ByopViewProps) {
+  const idBase = useId();
+  const submitFn = useServerFn(gradeSubmissionFn);
+  const checkHealthFn = useServerFn(checkGraderHealthFn);
+
+  const [hydrated, setHydrated] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [downloadingStarter, setDownloadingStarter] = useState(false);
+  const [starterError, setStarterError] = useState<string | null>(null);
+  const [health, setHealth] = useState<GraderHealthSnapshot | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+
+  const labelInputRef = useRef<HTMLInputElement | null>(null);
+  const contentInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const errorSummaryRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const latestRevisionRef = useRef(state.draftRevision);
+  const fileLoadTokenRef = useRef(0);
+  const healthRequestIdRef = useRef(0);
+  const handledFocusTickRef = useRef(state.errorFocusTick);
+
+  latestRevisionRef.current = state.draftRevision;
+
+  useEffect(() => {
+    const rep = state.report;
+    if (rep === null || !rep.online || rep.runtime === null || rep.runtime.length === 0) {
+      return;
+    }
+    const verifiedRuntime = rep.runtime;
+    const verifiedImage = rep.image;
+    healthRequestIdRef.current += 1;
+    setCheckingHealth(false);
+    setHealth((prev) => {
+      if (prev?.online) {
+        return prev;
+      }
+      return {
+        online: true,
+        runtime: verifiedRuntime,
+        image: verifiedImage !== null && verifiedImage.length > 0 ? verifiedImage : "unknown",
+        scenarios: [rep.scenario],
+        graderOrigin: prev?.graderOrigin ?? DEFAULT_GRADER_URL,
+      };
+    });
+  }, [state.report]);
+
+  const refreshHealth = useCallback(async (): Promise<void> => {
+    const reqId = healthRequestIdRef.current + 1;
+    healthRequestIdRef.current = reqId;
+    setCheckingHealth(true);
+    try {
+      const snapshot = await checkHealthFn();
+      if (!mountedRef.current || healthRequestIdRef.current !== reqId) {
+        return;
+      }
+      setHealth(snapshot);
+    } catch (error) {
+      if (!mountedRef.current || healthRequestIdRef.current !== reqId) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Could not check local grader health.";
+      setHealth({
+        online: false,
+        error: message,
+        startCommand: START_GRADER_COMMAND,
+        graderOrigin: DEFAULT_GRADER_URL,
+      });
+    } finally {
+      if (mountedRef.current && healthRequestIdRef.current === reqId) {
+        setCheckingHealth(false);
+      }
+    }
+  }, [checkHealthFn]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    setHydrated(true);
+    void refreshHealth();
+    return () => {
+      mountedRef.current = false;
+      fileLoadTokenRef.current += 1;
+      healthRequestIdRef.current += 1;
+    };
+  }, [scenario.id, refreshHealth]);
+
+  useEffect(() => {
+    if (state.errorFocusTick === 0) {
+      handledFocusTickRef.current = 0;
+      return;
+    }
+    if (state.errorFocusTick === handledFocusTickRef.current) {
+      return;
+    }
+    handledFocusTickRef.current = state.errorFocusTick;
+    if (state.errorFocusTarget === "label") {
+      labelInputRef.current?.focus();
+    } else if (state.errorFocusTarget === "content") {
+      contentInputRef.current?.focus();
+    } else {
+      errorSummaryRef.current?.focus();
+    }
+  }, [state.errorFocusTick, state.errorFocusTarget]);
+
+  const isPending = state.inFlightRequestId !== null;
+  const graderOrigin = health?.graderOrigin ?? DEFAULT_GRADER_URL;
+  const starterFixFile = getStarterFileName(scenario.id);
+  const starterDownloadPath = getAppStarterDownloadPath(scenario.id);
+  const starterDownloadFilename = getStarterDownloadFilename(scenario.id);
+  const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin);
+  const isReportStale =
+    state.report !== null && (state.reportRevision === null || state.reportRevision !== state.draftRevision);
+
+  function bumpRevision(
+    patch: Partial<Pick<ByopScenarioState, "kind" | "label" | "content">>,
+    clearFields?: readonly ("label" | "content" | "form")[],
+  ): void {
+    fileLoadTokenRef.current += 1;
+    onUpdateStateForScenario(scenario.id, (prev) => {
+      const nextErrors = omitFieldErrors(prev.fieldErrors, clearFields);
+      const hasRemainingErrors =
+        nextErrors.label !== undefined || nextErrors.content !== undefined || nextErrors.form !== undefined;
+      return {
+        ...prev,
+        ...patch,
+        draftRevision: prev.draftRevision + 1,
+        inFlightRequestId: null,
+        fieldErrors: nextErrors,
+        ...(hasRemainingErrors ? {} : { errorFocusTarget: null, errorFocusTick: 0 }),
+      };
+    });
+  }
+
+  async function handleDownloadStarter(): Promise<void> {
+    if (!hydrated || downloadingStarter) return;
+    setDownloadingStarter(true);
+    setStarterError(null);
+    try {
+      const response = await fetch(starterDownloadPath, { method: "GET" });
+      if (!response.ok) {
+        const errText = (await response.text()).trim();
+        if (mountedRef.current) {
+          setStarterError(errText.length > 0 ? errText : `Starter archive download failed (HTTP ${response.status}).`);
+          if (response.status === 503) {
+            void refreshHealth();
+          }
+        }
+        return;
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      triggerBlobDownload(bytes, starterDownloadFilename, "application/gzip");
+    } catch (error) {
+      if (mountedRef.current) {
+        const message = error instanceof Error ? error.message : "Starter archive download failed.";
+        setStarterError(message);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDownloadingStarter(false);
+      }
+    }
+  }
+
+  function handleStarterLinkClick(event: MouseEvent<HTMLAnchorElement>): void {
+    if (!hydrated) {
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    void handleDownloadStarter();
+  }
+
+  function handleDownloadPublicProbes(): void {
+    const json = JSON.stringify(buildPublicProbesExport(scenario), null, 2);
+    triggerBlobDownload(`${json}\n`, `proofrig-${scenario.id.toLowerCase()}-public-probes.json`, "application/json");
+  }
+
+  async function handleFileLoad(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const inputEl = event.currentTarget;
+    const file = inputEl.files?.[0];
+    // Reset immediately so cancelled or invalidated reads never leave the file picker stuck.
+    inputEl.value = "";
+    if (!file) return;
+
+    const loadId = fileLoadTokenRef.current + 1;
+    fileLoadTokenRef.current = loadId;
+    const startScenarioId = scenario.id;
+    const startRevision = latestRevisionRef.current;
+
+    setFileError(null);
+    if (file.size > MAX_SUBMISSION_BYTES) {
+      setFileError("Selected file exceeds the 256 KiB UTF-8 byte limit.");
+      return;
+    }
+
+    try {
+      const buf = await file.arrayBuffer();
+      if (!mountedRef.current || fileLoadTokenRef.current !== loadId || latestRevisionRef.current !== startRevision) {
+        return;
+      }
+      if (buf.byteLength > MAX_SUBMISSION_BYTES) {
+        setFileError("Selected file exceeds the 256 KiB UTF-8 byte limit.");
+        return;
+      }
+      let decoded: string;
+      try {
+        decoded = strictUtf8Decoder.decode(buf);
+      } catch {
+        setFileError("Selected file is not valid UTF-8 text.");
+        return;
+      }
+      if (decoded.includes("\0")) {
+        setFileError("Selected file contains NUL bytes.");
+        return;
+      }
+
+      onUpdateStateForScenario(startScenarioId, (prev) => {
+        if (prev.draftRevision !== startRevision) {
+          return prev;
+        }
+        return {
+          ...prev,
+          content: decoded,
+          label: Array.from(file.name).slice(0, MAX_LABEL_CHARS).join(""),
+          draftRevision: prev.draftRevision + 1,
+          inFlightRequestId: null,
+          fieldErrors: {},
+          errorFocusTarget: null,
+          errorFocusTick: 0,
+        };
+      });
+    } catch {
+      if (!mountedRef.current || fileLoadTokenRef.current !== loadId) {
+        return;
+      }
+      setFileError("Unable to read the selected file.");
+    }
+  }
+
+  function handleLoadSpecSample(variant: "starter" | "complete"): void {
+    const slug = scenario.id.toLowerCase().replace("-", "");
+    if (variant === "complete") {
+      bumpRevision({
+        kind: "spec",
+        content: scenario.samplePassingSpecPy,
+        label: `${slug}-complete-spec`,
+      });
+    } else {
+      bumpRevision({
+        kind: "spec",
+        content: scenario.sampleStarterSpecPy,
+        label: `${slug}-starter-spec`,
+      });
+    }
+    setFileError(null);
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (!hydrated || isPending) return;
+
+    const submittedScenarioId = scenario.id;
+    const submittedRevision = state.draftRevision;
+    const parsed = SubmissionInputSchema.safeParse({
+      scenarioId: submittedScenarioId,
+      kind: state.kind,
+      label: state.label,
+      content: state.content,
+    });
+
+    if (!parsed.success) {
+      const nextErrors: { label?: string; content?: string; form?: string } = {};
+      for (const issue of parsed.error.issues) {
+        const field = issue.path[0];
+        if (field === "label" && nextErrors.label === undefined) {
+          nextErrors.label = issue.message;
+        } else if (field === "content" && nextErrors.content === undefined) {
+          nextErrors.content = issue.message;
+        } else if (nextErrors.form === undefined) {
+          nextErrors.form = issue.message;
+        }
+      }
+      const errorFocusTarget: ByopErrorFocusTarget =
+        nextErrors.label !== undefined ? "label" : nextErrors.content !== undefined ? "content" : null;
+      onUpdateStateForScenario(submittedScenarioId, (prev) =>
+        prev.draftRevision !== submittedRevision
+          ? prev
+          : {
+              ...prev,
+              inFlightRequestId: null,
+              report: null,
+              reportRevision: null,
+              fieldErrors: nextErrors,
+              errorFocusTarget,
+              errorFocusTick: prev.errorFocusTick + 1,
+            },
+      );
+      return;
+    }
+
+    const requestId = allocateRequestId();
+    onUpdateStateForScenario(submittedScenarioId, (prev) =>
+      prev.draftRevision !== submittedRevision
+        ? prev
+        : { ...prev, inFlightRequestId: requestId, fieldErrors: {}, errorFocusTarget: null, errorFocusTick: 0 },
+    );
+
+    try {
+      const result = await submitFn({ data: parsed.data });
+      onUpdateStateForScenario(submittedScenarioId, (prev) => {
+        if (prev.draftRevision !== submittedRevision || prev.inFlightRequestId !== requestId) {
+          return prev;
+        }
+        return {
+          ...prev,
+          inFlightRequestId: null,
+          report: result,
+          reportRevision: submittedRevision,
+          fieldErrors: {},
+          errorFocusTarget: null,
+          errorFocusTick: 0,
+        };
+      });
+      if (mountedRef.current) {
+        if (result.online && result.runtime !== null && result.runtime.length > 0) {
+          const verifiedRuntime = result.runtime;
+          const verifiedImage = result.image;
+          healthRequestIdRef.current += 1;
+          setCheckingHealth(false);
+          setHealth((prev) => ({
+            online: true,
+            runtime: verifiedRuntime,
+            image:
+              verifiedImage !== null && verifiedImage.length > 0
+                ? verifiedImage
+                : prev?.online
+                  ? prev.image
+                  : "unknown",
+            scenarios: prev?.online ? prev.scenarios : [result.scenario],
+            graderOrigin: prev?.graderOrigin ?? DEFAULT_GRADER_URL,
+          }));
+        } else if (!result.online) {
+          void refreshHealth();
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Container grade request failed.";
+      onUpdateStateForScenario(submittedScenarioId, (prev) => {
+        if (prev.draftRevision !== submittedRevision || prev.inFlightRequestId !== requestId) {
+          return prev;
+        }
+        return {
+          ...prev,
+          inFlightRequestId: null,
+          report: null,
+          reportRevision: null,
+          fieldErrors: { form: message },
+          errorFocusTarget: null,
+          errorFocusTick: 1 + prev.errorFocusTick,
+        };
+      });
+    }
+  }
+
+  const hasErrors =
+    state.fieldErrors.label !== undefined ||
+    state.fieldErrors.content !== undefined ||
+    state.fieldErrors.form !== undefined;
+  const contentBytes = utf8ByteLength(state.content);
+  const verdictBadge = state.report !== null ? getVerdictBadge(state.report) : null;
+
+  return (
+    <div className="byop-stack">
+      <section className="panel grader-status-panel" aria-labelledby={`${idBase}-status-heading`}>
+        <div className="grader-status-row">
+          <div className="grader-status-info">
+            <h2 id={`${idBase}-status-heading`} className="grader-status-title">
+              Container grader status
+            </h2>
+            {health === null ? (
+              <div className="grader-status-meta">
+                <span className="badge badge-neutral mono">CHECKING</span>
+                <span className="muted-sm mono">Probing {graderOrigin}/api/health</span>
+              </div>
+            ) : health.online ? (
+              <div className="grader-status-meta">
+                <span className="badge badge-ok mono">ONLINE</span>
+                <span className="mono grader-status-text">
+                  {health.runtime} · {shortImageName(health.image)} · offline
+                </span>
+              </div>
+            ) : (
+              <div className="grader-status-meta">
+                <span className="badge badge-fail mono">OFFLINE</span>
+                <span className="muted-sm">{health.error}</span>
+                <span className="grader-start-cmd">
+                  <code className="mono">{health.startCommand}</code>
+                  <CopyButton
+                    text={health.startCommand}
+                    label="Copy command"
+                    accessibleLabel="Copy command to start local grader API"
+                  />
+                </span>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-compact"
+            disabled={!hydrated || checkingHealth}
+            onClick={() => {
+              void refreshHealth();
+            }}
+          >
+            {checkingHealth ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+      </section>
+
+      <div className="byop-top-grid">
+        <section className="panel" aria-labelledby={`${idBase}-starter-heading`}>
+          <div className="panel-head">
+            <div>
+              <h2 id={`${idBase}-starter-heading`} className="panel-title">
+                Step 1: Get runnable starter repo
+              </h2>
+              <p className="panel-subtitle">
+                Download the Python repository for {scenario.code} and edit it with your local agent.
+              </p>
+            </div>
+            <span className="badge badge-neutral mono">{scenario.code}</span>
+          </div>
+
+          <p className="byop-prose">
+            The archive includes runnable unit tests, <code>{starterFixFile}</code>, and the scenario README. Hidden
+            grader classifications stay inside the container runner.
+          </p>
+
+          <div className="download-actions">
+            <a
+              href={starterDownloadPath}
+              download={starterDownloadFilename}
+              className="btn btn-primary"
+              aria-disabled={downloadingStarter ? "true" : undefined}
+              onClick={handleStarterLinkClick}
+            >
+              {downloadingStarter ? "Downloading starter..." : "Download starter repo (.tar.gz)"}
+            </a>
+            <button type="button" className="btn btn-secondary" onClick={handleDownloadPublicProbes}>
+              Download public probes (.json)
+            </button>
+          </div>
+          {starterError !== null ? (
+            <p role="alert" className="callout callout-fail">
+              {starterError}
+            </p>
+          ) : null}
+
+          <div className="cli-block-wrap">
+            <div className="cli-toolbar">
+              <div className="cli-tool-switch" role="group" aria-label="Select local coding agent CLI">
+                {AGENT_TOOLS.map((tool) => {
+                  const isActive = state.agentTool === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      className="btn btn-compact cli-tool-btn mono"
+                      aria-pressed={isActive}
+                      onClick={() => onUpdateStateForScenario(scenario.id, (prev) => ({ ...prev, agentTool: tool.id }))}
+                    >
+                      {isActive ? "✓ " : ""}
+                      {tool.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <CopyButton
+                text={cliCommand}
+                label="Copy commands"
+                accessibleLabel={`Copy ${state.agentTool} commands`}
+              />
+            </div>
+            <pre
+              className="cli-pre mono"
+              role="region"
+              aria-label={`CLI workflow commands for ${state.agentTool}`}
+              tabIndex={0}
+            >
+              <code>{cliCommand}</code>
+            </pre>
+          </div>
+        </section>
+
+        <section className="panel" aria-labelledby={`${idBase}-submit-heading`}>
+          <div className="panel-head">
+            <div>
+              <h2 id={`${idBase}-submit-heading`} className="panel-title">
+                Step 2: Execute submission in offline container
+              </h2>
+              <p className="panel-subtitle">Runs Python inside a network-disabled OCI container on this machine.</p>
+            </div>
+            <span className="badge badge-neutral mono">OFFLINE OCI</span>
+          </div>
+
+          <form
+            method="post"
+            noValidate
+            aria-labelledby={`${idBase}-submit-heading`}
+            onSubmit={(event) => {
+              void handleSubmit(event);
+            }}
+            className="submission-form"
+          >
+            {hasErrors ? (
+              <div ref={errorSummaryRef} tabIndex={-1} role="alert" className="callout callout-fail error-summary">
+                <span className="badge badge-fail mono">INVALID</span>{" "}
+                {state.fieldErrors.form ?? "Check the highlighted fields below and submit again."}
+              </div>
+            ) : null}
+
+            <fieldset className="radio-fieldset">
+              <legend className="field-label">Submission kind</legend>
+              <div className="radio-row">
+                <label className="radio-label">
+                  <input
+                    type="radio"
+                    name="submissionKind"
+                    value="spec"
+                    checked={state.kind === "spec"}
+                    onChange={() => bumpRevision({ kind: "spec" }, ["content", "form"])}
+                  />
+                  <span>Invariant spec (spec.py)</span>
+                </label>
+                <label className="radio-label">
+                  <input
+                    type="radio"
+                    name="submissionKind"
+                    value="fix"
+                    checked={state.kind === "fix"}
+                    onChange={() => bumpRevision({ kind: "fix" }, ["content", "form"])}
+                  />
+                  <span>Service fix (checkout.py / scheduler.py / fanout.py)</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div className="field-group">
+              <label htmlFor={`${idBase}-label`} className="field-label">
+                Submission label
+              </label>
+              <input
+                ref={labelInputRef}
+                id={`${idBase}-label`}
+                name="label"
+                type="text"
+                required
+                value={state.label}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-invalid={state.fieldErrors.label !== undefined ? "true" : "false"}
+                aria-describedby={state.fieldErrors.label !== undefined ? `${idBase}-label-err` : undefined}
+                className="text-input mono"
+                onChange={(e) => bumpRevision({ label: e.target.value }, ["label", "form"])}
+              />
+              {state.fieldErrors.label !== undefined ? (
+                <span id={`${idBase}-label-err`} className="field-error">
+                  {state.fieldErrors.label}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="field-group">
+              <div className="textarea-head">
+                <label htmlFor={`${idBase}-content`} className="field-label">
+                  {state.kind === "spec" ? "Python invariant spec (spec.py)" : `Python service fix (${starterFixFile})`}
+                </label>
+                <div className="sample-btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-link btn-compact"
+                    onClick={() => handleLoadSpecSample("starter")}
+                  >
+                    Load starter spec
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-link btn-compact"
+                    onClick={() => handleLoadSpecSample("complete")}
+                  >
+                    Load complete spec
+                  </button>
+                </div>
+              </div>
+              <textarea
+                ref={contentInputRef}
+                id={`${idBase}-content`}
+                name="content"
+                required
+                rows={11}
+                value={state.content}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-invalid={state.fieldErrors.content !== undefined ? "true" : "false"}
+                aria-describedby={
+                  state.fieldErrors.content !== undefined
+                    ? `${idBase}-content-help ${idBase}-content-err`
+                    : `${idBase}-content-help`
+                }
+                className="code-textarea mono"
+                onChange={(e) => bumpRevision({ content: e.target.value }, ["content", "form"])}
+              />
+              <span id={`${idBase}-content-help`} className="muted-sm mono">
+                {contentBytes} / {MAX_SUBMISSION_BYTES} UTF-8 bytes. Specs define <code>def spec(t)</code> or{" "}
+                <code>def check(t)</code>. Fixes define the starter service class in <code>{starterFixFile}</code>.
+              </span>
+              {state.fieldErrors.content !== undefined ? (
+                <span id={`${idBase}-content-err`} className="field-error">
+                  {state.fieldErrors.content}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="file-load-row">
+              <label htmlFor={`${idBase}-file`} className="field-label">
+                Upload local Python file (.py)
+              </label>
+              <input
+                id={`${idBase}-file`}
+                type="file"
+                accept=".py"
+                aria-invalid={fileError !== null ? "true" : "false"}
+                aria-describedby={fileError !== null ? `${idBase}-file-err` : undefined}
+                className="file-input"
+                onChange={(event) => {
+                  void handleFileLoad(event);
+                }}
+              />
+              {fileError !== null ? (
+                <span id={`${idBase}-file-err`} role="alert" aria-live="assertive" className="field-error">
+                  {fileError}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="builder-actions">
+              <button type="submit" className="btn btn-primary" disabled={!hydrated || isPending}>
+                {isPending ? "Running in container..." : "Run in offline container"}
+              </button>
+            </div>
+            <noscript>
+              <p className="muted-sm">
+                Enable JavaScript to execute submissions against the local grader API. Draft code is never placed in a
+                query string.
+              </p>
+            </noscript>
+          </form>
+        </section>
+      </div>
+
+      {state.report !== null && verdictBadge !== null ? (
+        <section className="panel" aria-labelledby={`${idBase}-report-heading`} role="status" aria-live="polite">
+          <div className="panel-head">
+            <div>
+              <h2 id={`${idBase}-report-heading`} className="panel-title">
+                Step 3: Container verdict
+              </h2>
+              <p className="panel-subtitle mono">
+                scenario: {state.report.scenario} · kind: {state.report.submissionKind} · runtime:{" "}
+                {state.report.runtime ?? "unavailable"} · image: {state.report.image ?? "n/a"} · wall_time_ms:{" "}
+                {state.report.wallTimeMs === null ? "n/a" : state.report.wallTimeMs.toFixed(1)}
+              </p>
+            </div>
+            <div className="panel-meta-row">
+              {isReportStale ? <span className="badge badge-warn mono">STALE DRAFT</span> : null}
+              <span className={verdictBadge.className}>{verdictBadge.label}</span>
+            </div>
+          </div>
+
+          {isReportStale ? (
+            <p className="callout callout-warn">
+              <span className="badge badge-warn mono">STALE</span> You edited the draft after this container run
+              finished. Submit again to refresh the verdict.
+            </p>
+          ) : null}
+
+          {!state.report.online && !state.report.timedOut ? (
+            <div className="callout callout-fail verdict-error-box">
+              <p className="verdict-error-text">{state.report.error ?? "Local grader API is offline."}</p>
+              <div className="grader-start-cmd">
+                <code className="mono">{START_GRADER_COMMAND}</code>
+                <CopyButton
+                  text={START_GRADER_COMMAND}
+                  label="Copy command"
+                  accessibleLabel="Copy command to start local grader API"
+                />
+              </div>
+            </div>
+          ) : state.report.error !== null ? (
+            <p className="callout callout-fail verdict-error-text">{state.report.error}</p>
+          ) : null}
+
+          {state.report.report?.kind === "spec" ? (
+            <>
+              <div className="grade-summary-bar tray verdict-summary">
+                <div className="grade-stat">
+                  <span className="reading-label">Defects caught</span>
+                  <span className="grade-num mono">
+                    {state.report.report.defects_caught}/{state.report.report.defects_total}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">Valid accepted</span>
+                  <span className="grade-num mono">
+                    {state.report.report.valid_accepted}/{state.report.report.valid_total}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">
+                    {pluralize(state.report.report.false_approvals.length, "False approval", "False approvals")}
+                  </span>
+                  <span
+                    className={`grade-num mono ${state.report.report.false_approvals.length > 0 ? "text-fail" : ""}`}
+                  >
+                    {state.report.report.false_approvals.length}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">
+                    {pluralize(state.report.report.false_rejections.length, "False rejection", "False rejections")}
+                  </span>
+                  <span
+                    className={`grade-num mono ${state.report.report.false_rejections.length > 0 ? "text-fail" : ""}`}
+                  >
+                    {state.report.report.false_rejections.length}
+                  </span>
+                </div>
+              </div>
+
+              <div className="report-grid verdict-lists">
+                <div>
+                  <h3 className="arch-subhead">False approvals ({state.report.report.false_approvals.length})</h3>
+                  {state.report.report.false_approvals.length === 0 ? (
+                    <p className="muted-sm">None. Every defective mutant was rejected.</p>
+                  ) : (
+                    <ul className="signal-list mono">
+                      {state.report.report.false_approvals.map((name) => (
+                        <li key={name}>
+                          <span className="badge badge-fail mono">MISS</span> {name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div>
+                  <h3 className="arch-subhead">False rejections ({state.report.report.false_rejections.length})</h3>
+                  {state.report.report.false_rejections.length === 0 ? (
+                    <p className="muted-sm">None. Every valid implementation passed.</p>
+                  ) : (
+                    <ul className="signal-list mono">
+                      {state.report.report.false_rejections.map((name) => (
+                        <li key={name}>
+                          <span className="badge badge-warn mono">REJECT</span> {name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : null}
+
+          {state.report.report?.kind === "fix" ? (
+            <div className="verdict-fix-section">
+              {state.report.report.implementation !== undefined ? (
+                <p className="byop-prose mono">Implementation: {state.report.report.implementation}</p>
+              ) : null}
+              <div className="table-wrapper">
+                <table className="data-table matrix-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Schedule</th>
+                      <th scope="col">Result</th>
+                      {getFixMetricColumns(state.report.scenario).map((col) => (
+                        <th key={col.label} scope="col" className="num-col">
+                          {col.label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.report.report.schedules.map((sched) => {
+                      const metricCols = getFixMetricColumns(state.report?.scenario ?? "pr01");
+                      const failedChecks = getFailedInvariantNames(sched);
+                      const telemetry = sched.telemetry ?? {};
+                      return (
+                        <tr key={sched.schedule} className={sched.passed ? undefined : "row-exception"}>
+                          <th scope="row" className="sched-cell mono">
+                            <span>{sched.schedule}</span>
+                            {failedChecks.length > 0 ? (
+                              <div className="muted-sm">Failed: {failedChecks.join(", ")}</div>
+                            ) : null}
+                          </th>
+                          <td data-label="Result">
+                            <span className={sched.passed ? "badge badge-ok mono" : "badge badge-fail mono"}>
+                              {sched.passed ? "PASS" : "FAIL"}
+                            </span>
+                          </td>
+                          {metricCols.map((col) => (
+                            <td key={col.label} data-label={col.label} className="num-col mono">
+                              {col.format(telemetry)}
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {state.report.stderrTail.length > 0 ? (
+            <details className="stderr-details">
+              <summary className="stderr-summary mono">
+                stderr_tail{state.report.stderrTruncated ? " (truncated)" : ""}
+              </summary>
+              <pre className="cli-pre mono" role="region" aria-label="Container stderr output" tabIndex={0}>
+                <code>{state.report.stderrTail}</code>
+              </pre>
+            </details>
+          ) : null}
+        </section>
+      ) : null}
+    </div>
+  );
+}

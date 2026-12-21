@@ -43,6 +43,10 @@ class StripeLedgerState:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
+class _BacklogHttpServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 class StripeMockServer:
     """Localhost HTTP mock of Stripe's Charges API with ground-truth ledger."""
 
@@ -168,7 +172,7 @@ class StripeMockServer:
                     },
                 )
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _BacklogHttpServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.base_url = f"http://{host}:{port}"

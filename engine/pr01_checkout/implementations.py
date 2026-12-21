@@ -316,11 +316,53 @@ class IdempotencyOnlyNoReconService(CheckoutService):
             return 500, {"error": f"commit_failed_orphaned: {exc}"}
 
 
+def _ensure_outbox_table(pool: BoundedSqlitePool) -> None:
+    with pool.connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS payment_outbox (
+                order_id TEXT PRIMARY KEY,
+                amount_cents INTEGER NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                charge_id TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def _ensure_saga_table(pool: BoundedSqlitePool) -> None:
+    with pool.connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS saga_journal (
+                order_id TEXT PRIMARY KEY,
+                amount_cents INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                charge_id TEXT,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
 class ReconOnlyNoIdempService(CheckoutService):
     """M4: Tx outside HTTP + durable outbox recon (0 orphans even on crash), fresh UUID per retry (dups!)."""
 
     name = "M4_reconciliation_only_no_idemp"
     expected_safe = False
+
+    def __init__(
+        self,
+        pool: BoundedSqlitePool,
+        stripe_url: str,
+        *,
+        stripe_timeout_sec: float = 0.10,
+    ) -> None:
+        super().__init__(pool, stripe_url, stripe_timeout_sec=stripe_timeout_sec)
+        _ensure_outbox_table(pool)
 
     def checkout(self, order_id: str, amount_cents: int) -> tuple[int, dict[str, Any]]:
         try:
@@ -406,6 +448,7 @@ class SafeOutboxService(CheckoutService):
         stripe_timeout_sec: float = 0.10,
     ) -> None:
         super().__init__(pool, stripe_url, stripe_timeout_sec=stripe_timeout_sec)
+        _ensure_outbox_table(pool)
         self._worker = threading.Thread(target=self._reconcile_loop, daemon=True)
         self._worker.start()
 
@@ -518,6 +561,7 @@ class SafeAsyncSagaService(CheckoutService):
         stripe_timeout_sec: float = 0.10,
     ) -> None:
         super().__init__(pool, stripe_url, stripe_timeout_sec=stripe_timeout_sec)
+        _ensure_saga_table(pool)
         self._sweeper = threading.Thread(target=self._saga_sweep_loop, daemon=True)
         self._sweeper.start()
 
@@ -791,6 +835,10 @@ ALL_IMPLEMENTATIONS: tuple[type[CheckoutService], ...] = (
 )
 
 
+class _BacklogHttpServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 class CheckoutHttpServer:
     """Thin localhost HTTP wrapper exposing the uniform black-box checkout API."""
 
@@ -849,7 +897,7 @@ class CheckoutHttpServer:
                 status, body = svc.checkout(str(payload["order_id"]), int(payload["amount_cents"]))
                 self._send_json(status, body)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _BacklogHttpServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.base_url = f"http://{host}:{port}"

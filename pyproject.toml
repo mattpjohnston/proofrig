@@ -8,7 +8,7 @@ dependencies = []
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["engine", "docs/venture/model"]
+src = ["engine", "tests", "docs/venture/model"]
 
 [tool.ruff.lint]
 select = [

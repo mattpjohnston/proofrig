@@ -1,0 +1,8 @@
+node_modules
+dist
+.wrangler
+.cloudflare
+.tanstack
+.output
+worker-configuration.d.ts
+*.log

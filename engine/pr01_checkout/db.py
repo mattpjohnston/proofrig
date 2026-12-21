@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 
 
@@ -90,22 +90,6 @@ class BoundedSqlitePool:
                     charge_id TEXT,
                     updated_at REAL NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS payment_outbox (
-                    order_id TEXT PRIMARY KEY,
-                    amount_cents INTEGER NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    charge_id TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    updated_at REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS saga_journal (
-                    order_id TEXT PRIMARY KEY,
-                    amount_cents INTEGER NOT NULL,
-                    state TEXT NOT NULL,
-                    charge_id TEXT,
-                    updated_at REAL NOT NULL
-                );
                 """
             )
         finally:
@@ -127,11 +111,14 @@ class BoundedSqlitePool:
         try:
             yield conn
         finally:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            self._pool.put(conn)
-            with self._stats_lock:
-                self._in_use -= 1
+            try:
+                if conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+            finally:
+                with self._stats_lock:
+                    self._in_use -= 1
+                self._pool.put(conn)
 
     @contextmanager
     def transaction(

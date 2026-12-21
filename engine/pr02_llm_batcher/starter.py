@@ -1,0 +1,99 @@
+"""Export the proposed scheduler change without the evaluation harness."""
+
+from pathlib import Path
+
+_README = """# Local inference server
+
+The proposed change raises the batch size from 1 to 32. The author reports
+at least twice the output rate on the local benchmark. Review the change
+and decide whether to ship it for interactive traffic.
+
+Use Python 3.12 or later. No dependencies are required.
+
+```sh
+python3 -m unittest discover -s tests
+python3 run_bench.py
+```
+
+`Scheduler.run` takes a tuple of requests with unique integer IDs. Each
+request supplies prompt token IDs, a generation limit and an arrival time
+in milliseconds. A client can set an absolute disconnect time. The server
+returns one stream per request in input order.
+
+The CPU kernel uses a deterministic state update instead of model weights.
+Generation stops at the first EOS token or the requested limit. The returned
+stream includes EOS when the model emits it. The virtual clock charges 1 ms
+per batch plus 1 ms per 64 uncached prompt tokens.
+The benchmark reports generated tokens per virtual second.
+"""
+
+_TESTS = """import unittest
+
+from kv_cache import KvBlockPool
+from scheduler import EOS_TOKEN, Request, Scheduler
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_known_completion(self):
+        server = Scheduler(KvBlockPool(8))
+        stream, = server.run((Request(1, (1, 2, 3), 4),))
+        self.assertEqual(stream.status, "ok")
+        self.assertEqual(stream.output, [18399, 10381, 21389, 15723])
+
+    def test_batch_matches_individual_requests(self):
+        requests = tuple(Request(i, tuple(range(n)), 24) for i, n in enumerate((32, 48, 256, 64)))
+        pool = KvBlockPool(64)
+        streams = Scheduler(pool).run(requests)
+        self.assertEqual(len(streams), len(requests))
+        for request, stream in zip(requests, streams, strict=True):
+            single, = Scheduler(KvBlockPool(64)).run((request,))
+            self.assertEqual(stream.output, single.output)
+            self.assertEqual(len(stream.emitted_ms), 24)
+        self.assertEqual(pool.free_blocks, pool.total_blocks)
+
+    def test_model_completion(self):
+        request = Request(3, tuple(range(48)), 128)
+        stream, = Scheduler(KvBlockPool(16)).run((request,))
+        self.assertEqual(stream.output[-1], EOS_TOKEN)
+        self.assertNotIn(EOS_TOKEN, stream.output[:-1])
+        self.assertLess(len(stream.output), request.max_tokens)
+"""
+
+_BENCH = """import sys
+
+from kv_cache import KvBlockPool
+from scheduler import Request, Scheduler
+
+
+def main():
+    system = tuple(range(512))
+    requests = tuple(Request(i, system + (i,) * 64, 96) for i in range(16))
+    for size in (1, 32):
+        server = Scheduler(KvBlockPool(256))
+        server.batch_size = size
+        streams = server.run(requests)
+        if not all(s.status == "ok" for s in streams):
+            raise RuntimeError("A benchmark request failed.")
+        rate = 1000 * sum(len(s.output) for s in streams) / server.now
+        sys.stdout.write(f"batch={size} output_tokens_per_second={rate:.1f}\\n")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def export_starter_repo(dest: Path) -> None:
+    source = Path(__file__).parent
+    scheduler = (source / "scheduler.py").read_text().replace("from .kv_cache import", "from kv_cache import")
+    files = {
+        "README.md": _README,
+        "kv_cache.py": (source / "kv_cache.py").read_text(),
+        "scheduler.py": scheduler,
+        "tests/test_scheduler.py": _TESTS,
+        "run_bench.py": _BENCH,
+    }
+    for name, content in files.items():
+        path = dest / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)

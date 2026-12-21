@@ -18,6 +18,11 @@ export function getStarterDownloadFilename(scenarioId: ScenarioId): string {
   return `proofrig-${slug}-starter.tar.gz`;
 }
 
+export function getAppStarterDownloadPath(scenarioId: ScenarioId): string {
+  const slug = toGraderScenarioSlug(scenarioId);
+  return `/api/starter/${slug}`;
+}
+
 export function getStarterDownloadUrl(graderOrigin: string, scenarioId: ScenarioId): string {
   const origin = graderOrigin.trim().replace(/\/+$/, "");
   const slug = toGraderScenarioSlug(scenarioId);

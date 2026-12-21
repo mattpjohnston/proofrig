@@ -1,9 +1,20 @@
 import { useServerFn } from "@tanstack/react-start";
-import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
 import type { ScenarioFixture, ScenarioId } from "../data/schema";
 import {
   buildPublicProbesExport,
+  getAppStarterDownloadPath,
   getCliWorkflowCommand,
+  getStarterDownloadFilename,
   getStarterFileName,
   triggerBlobDownload,
   type LocalAgentTool,
@@ -15,7 +26,6 @@ import {
   MAX_SUBMISSION_BYTES,
   START_GRADER_COMMAND,
   SubmissionInputSchema,
-  base64ToBytes,
   utf8ByteLength,
   type ContainerGradeResponse,
   type FixScheduleResult,
@@ -23,12 +33,7 @@ import {
   type GraderScenarioSlug,
   type SubmissionKind,
 } from "../lib/submission";
-import {
-  checkGraderHealthFn,
-  downloadStarterArchiveFn,
-  gradeSubmissionFn,
-  type GraderHealthSnapshot,
-} from "../server/grade-submission";
+import { checkGraderHealthFn, gradeSubmissionFn, type GraderHealthSnapshot } from "../server/grade-submission";
 import { CopyButton } from "./CopyButton";
 
 export type ByopErrorFocusTarget = "label" | "content" | null;
@@ -197,7 +202,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const idBase = useId();
   const submitFn = useServerFn(gradeSubmissionFn);
   const checkHealthFn = useServerFn(checkGraderHealthFn);
-  const downloadStarterFn = useServerFn(downloadStarterArchiveFn);
 
   const [hydrated, setHydrated] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -300,6 +304,8 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const isPending = state.inFlightRequestId !== null;
   const graderOrigin = health?.graderOrigin ?? DEFAULT_GRADER_URL;
   const starterFixFile = getStarterFileName(scenario.id);
+  const starterDownloadPath = getAppStarterDownloadPath(scenario.id);
+  const starterDownloadFilename = getStarterDownloadFilename(scenario.id);
   const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin);
   const isReportStale =
     state.report !== null && (state.reportRevision === null || state.reportRevision !== state.draftRevision);
@@ -329,18 +335,19 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     setDownloadingStarter(true);
     setStarterError(null);
     try {
-      const result = await downloadStarterFn({ data: { scenarioId: scenario.id } });
-      if (!result.ok) {
+      const response = await fetch(starterDownloadPath, { method: "GET" });
+      if (!response.ok) {
+        const errText = (await response.text()).trim();
         if (mountedRef.current) {
-          setStarterError(result.error);
-          if (!result.online) {
+          setStarterError(errText.length > 0 ? errText : `Starter archive download failed (HTTP ${response.status}).`);
+          if (response.status === 503) {
             void refreshHealth();
           }
         }
         return;
       }
-      const bytes = base64ToBytes(result.base64);
-      triggerBlobDownload(bytes, result.filename, "application/gzip");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      triggerBlobDownload(bytes, starterDownloadFilename, "application/gzip");
     } catch (error) {
       if (mountedRef.current) {
         const message = error instanceof Error ? error.message : "Starter archive download failed.";
@@ -351,6 +358,17 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         setDownloadingStarter(false);
       }
     }
+  }
+
+  function handleStarterLinkClick(event: MouseEvent<HTMLAnchorElement>): void {
+    if (!hydrated) {
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    void handleDownloadStarter();
   }
 
   function handleDownloadPublicProbes(): void {
@@ -620,16 +638,15 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           </p>
 
           <div className="download-actions">
-            <button
-              type="button"
+            <a
+              href={starterDownloadPath}
+              download={starterDownloadFilename}
               className="btn btn-primary"
-              disabled={!hydrated || downloadingStarter}
-              onClick={() => {
-                void handleDownloadStarter();
-              }}
+              aria-disabled={downloadingStarter ? "true" : undefined}
+              onClick={handleStarterLinkClick}
             >
               {downloadingStarter ? "Downloading starter..." : "Download starter repo (.tar.gz)"}
-            </button>
+            </a>
             <button type="button" className="btn btn-secondary" onClick={handleDownloadPublicProbes}>
               Download public probes (.json)
             </button>

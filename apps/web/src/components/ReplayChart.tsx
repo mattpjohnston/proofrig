@@ -1,4 +1,4 @@
-import { useId, useState, type CSSProperties, type PointerEvent } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import type { ChartSeries, ScenarioFixture } from "../data/schema";
 
 interface SliderStyle extends CSSProperties {
@@ -10,12 +10,19 @@ interface ReplayChartProps {
   readonly activeThresholdValue: number;
 }
 
+interface ScrubMotionState {
+  readonly fromIndex: number;
+  readonly toIndex: number;
+  readonly active: boolean;
+}
+
 const SVG_WIDTH = 680;
 const SVG_HEIGHT = 250;
 const PAD_LEFT = 54;
 const PAD_RIGHT = 20;
 const PAD_TOP = 24;
 const PAD_BOTTOM = 34;
+const SCRUB_SETTLE_MS = 280;
 
 function strokeColorForRole(role: ChartSeries["strokeRole"]): string {
   switch (role) {
@@ -107,11 +114,73 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
 
   const [cursorIndex, setCursorIndex] = useState(initialCursor);
   const [hiddenSeriesIds, setHiddenSeriesIds] = useState<readonly string[]>([]);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+  const [scrubMotion, setScrubMotion] = useState<ScrubMotionState | null>(null);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clampedCursor = Math.min(cursorIndex, maxIndex);
   const plotWidth = SVG_WIDTH - PAD_LEFT - PAD_RIGHT;
   const plotHeight = SVG_HEIGHT - PAD_TOP - PAD_BOTTOM;
   const ySpan = Math.max(1, chart.yMax - chart.yMin);
+
+  function clearScrubEffect(): void {
+    if (settleTimerRef.current !== null) {
+      clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    setScrubMotion(null);
+  }
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return undefined;
+    }
+    const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncPreference = () => {
+      setPrefersReducedMotion(mql.matches);
+      if (mql.matches) {
+        clearScrubEffect();
+      }
+    };
+    syncPreference();
+    mql.addEventListener("change", syncPreference);
+    const handleVisibility = () => {
+      if (document.hidden) {
+        clearScrubEffect();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      mql.removeEventListener("change", syncPreference);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (settleTimerRef.current !== null) {
+        clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  function moveCursor(nextRaw: number): void {
+    const next = Math.max(0, Math.min(maxIndex, nextRaw));
+    if (next === clampedCursor) {
+      return;
+    }
+    setCursorIndex(next);
+
+    if (prefersReducedMotion) {
+      clearScrubEffect();
+      return;
+    }
+
+    setScrubMotion({ fromIndex: clampedCursor, toIndex: next, active: true });
+    if (settleTimerRef.current !== null) {
+      clearTimeout(settleTimerRef.current);
+    }
+    settleTimerRef.current = setTimeout(() => {
+      settleTimerRef.current = null;
+      setScrubMotion(null);
+    }, SCRUB_SETTLE_MS);
+  }
 
   function xForIndex(idx: number): number {
     if (maxIndex === 0) return PAD_LEFT;
@@ -141,7 +210,42 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
     const svgX = ((event.clientX - rect.left) / rect.width) * SVG_WIDTH;
     const ratio = (svgX - PAD_LEFT) / plotWidth;
     const nearest = Math.round(ratio * maxIndex);
-    setCursorIndex(Math.max(0, Math.min(maxIndex, nearest)));
+    moveCursor(nearest);
+  }
+
+  function handleChartKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
+    const jump = Math.max(1, Math.round(maxIndex / 5));
+    switch (event.key) {
+      case "ArrowLeft":
+        event.preventDefault();
+        moveCursor(clampedCursor - 1);
+        break;
+      case "ArrowRight":
+        event.preventDefault();
+        moveCursor(clampedCursor + 1);
+        break;
+      case "PageDown":
+        event.preventDefault();
+        moveCursor(clampedCursor - jump);
+        break;
+      case "PageUp":
+        event.preventDefault();
+        moveCursor(clampedCursor + jump);
+        break;
+      case "Home":
+        event.preventDefault();
+        moveCursor(0);
+        break;
+      case "End":
+        event.preventDefault();
+        moveCursor(maxIndex);
+        break;
+      default:
+        break;
+    }
   }
 
   const visibleSeries = chart.series.filter((s) => !hiddenSeriesIds.includes(s.id));
@@ -166,6 +270,14 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
       return `${series.label} ${formatted}`;
     })
     .join(", ");
+
+  const showScrubTrail = !prefersReducedMotion && scrubMotion !== null && scrubMotion.active;
+  const trailFromX = showScrubTrail ? xForIndex(scrubMotion.fromIndex) : cursorSvgX;
+  const trailToX = showScrubTrail ? xForIndex(scrubMotion.toIndex) : cursorSvgX;
+  const trailMinX = Math.min(trailFromX, trailToX);
+  const trailWidth = Math.max(0, Math.abs(trailToX - trailFromX));
+  const trailDirectionForward = trailToX >= trailFromX;
+  const trailGradientId = `${idBase}-scrub-trail`;
 
   return (
     <section className="panel" aria-labelledby={`${idBase}-heading`}>
@@ -228,7 +340,15 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
         </p>
       </div>
 
-      <div className="chart-focus-frame">
+      <div
+        className="chart-focus-frame"
+        tabIndex={0}
+        role="group"
+        aria-label={`${chart.title}. Press Left or Right arrow keys, Home, or End to scrub ${chart.xLabel.toLowerCase()}. Current sample ${currentX} ${chart.xUnit}.`}
+        onKeyDown={handleChartKeyDown}
+        onBlur={clearScrubEffect}
+        onPointerLeave={clearScrubEffect}
+      >
         <svg
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
           className="replay-svg"
@@ -240,12 +360,26 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             }
           }}
           onPointerDown={updateCursorFromPointer}
+          onPointerCancel={clearScrubEffect}
         >
           <title id={`${idBase}-svg-title`}>{chart.title}</title>
           <desc id={`${idBase}-svg-desc`}>
-            {chart.yLabel} in {chart.yUnit} plotted against {chart.xLabel} in {chart.xUnit}. Use the scrub cursor slider
-            below for keyboard navigation.
+            {chart.yLabel} in {chart.yUnit} plotted against {chart.xLabel} in {chart.xUnit}. Focus the chart or use the
+            scrub cursor slider below with Left and Right arrow keys.
           </desc>
+
+          <defs>
+            <linearGradient
+              id={trailGradientId}
+              x1={trailDirectionForward ? "0%" : "100%"}
+              y1="0%"
+              x2={trailDirectionForward ? "100%" : "0%"}
+              y2="0%"
+            >
+              <stop offset="0%" stopColor="var(--accent)" stopOpacity="0" />
+              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.16" />
+            </linearGradient>
+          </defs>
 
           {yTickValues.map((val) => {
             const y = yForValue(val);
@@ -324,10 +458,24 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             );
           })}
 
+          {showScrubTrail && trailWidth > 0 ? (
+            <rect
+              key={`trail-${scrubMotion.fromIndex}-${scrubMotion.toIndex}`}
+              x={trailMinX}
+              y={PAD_TOP}
+              width={trailWidth}
+              height={plotHeight}
+              fill={`url(#${trailGradientId})`}
+              className="chart-scrub-trail"
+            />
+          ) : null}
+
           {visibleSeries.map((series) => {
             const stroke = strokeColorForRole(series.strokeRole);
             const segments = buildPolylineSegments(series.points, xForIndex, yForValue);
             const cursorVal = series.points[clampedCursor];
+            const hasCursorVal = cursorVal !== undefined && cursorVal !== null && Number.isFinite(cursorVal);
+            const cursorY = hasCursorVal ? yForValue(cursorVal) : 0;
             return (
               <g key={series.id}>
                 {segments.map((pts, segIdx) => (
@@ -342,9 +490,19 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
                     strokeLinecap="round"
                   />
                 ))}
-                {cursorVal !== undefined && cursorVal !== null && Number.isFinite(cursorVal)
-                  ? renderMarkerGlyph(series.strokeRole, cursorSvgX, yForValue(cursorVal), stroke)
-                  : null}
+                {hasCursorVal && showScrubTrail ? (
+                  <circle
+                    key={`ring-${series.id}-${scrubMotion.fromIndex}-${scrubMotion.toIndex}`}
+                    cx={cursorSvgX}
+                    cy={cursorY}
+                    r={7.5}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth={1.25}
+                    className="chart-point-ring"
+                  />
+                ) : null}
+                {hasCursorVal ? renderMarkerGlyph(series.strokeRole, cursorSvgX, cursorY, stroke) : null}
               </g>
             );
           })}
@@ -380,7 +538,8 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
           aria-valuetext={`${chart.xLabel} ${currentX} ${chart.xUnit}. ${activeReadingsSummary}. ${pointNote}`}
           className="range-input"
           style={scrubberStyle}
-          onChange={(e) => setCursorIndex(Number(e.target.value))}
+          onChange={(e) => moveCursor(Number(e.target.value))}
+          onBlur={clearScrubEffect}
         />
       </div>
     </section>

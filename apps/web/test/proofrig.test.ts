@@ -1,8 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO, SCENARIOS } from "../src/data/scenarios";
-import { getCliWorkflowCommand, getStarterDownloadFilename, getStarterDownloadUrl } from "../src/lib/bundle";
+import {
+  getAppStarterDownloadPath,
+  getCliWorkflowCommand,
+  getStarterDownloadFilename,
+  getStarterDownloadUrl,
+} from "../src/lib/bundle";
+import { handleStarterArchiveGet } from "../src/lib/starter-proxy";
 import {
   FixtureValidationError,
   getDefaultSelection,
@@ -15,13 +21,12 @@ import {
 import {
   GRADE_TIMEOUT_MS,
   HEALTH_TIMEOUT_MS,
+  MAX_STARTER_ARCHIVE_BYTES,
   MAX_SUBMISSION_BYTES,
   STARTER_TIMEOUT_MS,
   START_GRADER_COMMAND,
   SubmissionInputSchema,
-  base64ToBytes,
   fetchGraderHealth,
-  fetchStarterArchive,
   submitToGraderApi,
   type FetchLike,
 } from "../src/lib/submission";
@@ -868,17 +873,6 @@ describe("Real grader HTTP client helpers", () => {
     expect(gradeTimeout.error).toContain("65s timeout");
     expect(gradeTimeout.error).not.toContain(START_GRADER_COMMAND);
 
-    const starterPromise = fetchStarterArchive("http://127.0.0.1:8787", "PR-02", async () =>
-      stalledBody("application/gzip"),
-    );
-    await vi.advanceTimersByTimeAsync(STARTER_TIMEOUT_MS);
-    const starterTimeout = await starterPromise;
-    expect(starterTimeout.ok).toBe(false);
-    if (!starterTimeout.ok) {
-      expect(starterTimeout.online).toBe(false);
-      expect(starterTimeout.error).toContain("Timed out");
-    }
-
     const streamErrHealth = await fetchGraderHealth("http://127.0.0.1:8787", brokenStreamFetch);
     expect(streamErrHealth.online).toBe(false);
     if (!streamErrHealth.online) {
@@ -900,36 +894,13 @@ describe("Real grader HTTP client helpers", () => {
     expect(streamErrGrade.timedOut).toBe(false);
     expect(streamErrGrade.error).toContain("stream reset");
   });
-
-  it("downloads starter archives as base64 and surfaces offline and HTTP errors", async () => {
-    const rawBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
-    const ok = await fetchStarterArchive("http://127.0.0.1:8787/", "PR-02", async (url, init) => {
-      expect(url).toBe("http://127.0.0.1:8787/api/starters/pr02.tar.gz");
-      expect(init?.method).toBe("GET");
-      return new Response(rawBytes, { status: 200, headers: { "Content-Type": "application/gzip" } });
-    });
-    expect(ok.ok).toBe(true);
-    if (ok.ok) {
-      expect(ok.filename).toBe("proofrig-pr02-starter.tar.gz");
-      expect(Array.from(base64ToBytes(ok.base64))).toEqual(Array.from(rawBytes));
-    }
-
-    const missing = await fetchStarterArchive("http://127.0.0.1:8787", "PR-02", async () =>
-      jsonResponse({ ok: false, error: "Starter not found." }, 404),
-    );
-    expect(missing).toEqual({ ok: false, online: true, error: "Starter not found." });
-
-    const offline = await fetchStarterArchive("http://127.0.0.1:8787", "PR-02", networkOfflineFetch);
-    expect(offline.ok).toBe(false);
-    if (!offline.ok) {
-      expect(offline.online).toBe(false);
-      expect(offline.error).toContain(START_GRADER_COMMAND);
-    }
-  });
 });
 
 describe("Starter repository links and CLI workflow helpers", () => {
   it("points downloads and CLI commands at the real grader API without cd-ing away", () => {
+    expect(getAppStarterDownloadPath("PR-01")).toBe("/api/starter/pr01");
+    expect(getAppStarterDownloadPath("PR-02")).toBe("/api/starter/pr02");
+    expect(getAppStarterDownloadPath("PR-03")).toBe("/api/starter/pr03");
     expect(getStarterDownloadUrl("http://127.0.0.1:8787/", "PR-01")).toBe(
       "http://127.0.0.1:8787/api/starters/pr01.tar.gz",
     );
@@ -947,14 +918,107 @@ describe("Starter repository links and CLI workflow helpers", () => {
 });
 
 describe("BYOP form transport safety", () => {
-  it("declares explicit POST method, routes starter downloads through the server fn, and guards submission until hydration", () => {
+  it("declares explicit POST method, routes both hydrated and no-JS starter downloads through the GET starter route, and guards submission until hydration", () => {
     const byopSource = readFileSync(join(process.cwd(), "src/components/ByopView.tsx"), "utf8");
     expect(byopSource).toContain('method="post"');
     expect(byopSource).toContain("disabled={!hydrated || isPending}");
-    expect(byopSource).toContain("downloadStarterArchiveFn");
+    expect(byopSource).toContain("getAppStarterDownloadPath");
+    expect(byopSource).not.toContain("downloadStarterArchiveFn");
     expect(byopSource).not.toContain("getStarterDownloadUrl");
     expect(byopSource).toContain("<noscript>");
     expect(byopSource).not.toContain("static-signal-preview");
     expect(byopSource).not.toContain("buildStarterTar");
+  });
+});
+
+describe("Progressive GET starter proxy handler", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("streams validated gzip archives and rejects malformed, partial, oversized, and offline responses without leaking upstream URL", async () => {
+    const validGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04]);
+    const ok = await handleStarterArchiveGet("PR01", "http://internal-grader.local:9999/", async (url) => {
+      expect(url).toBe("http://internal-grader.local:9999/api/starters/pr01.tar.gz");
+      return new Response(validGzip, { status: 200, headers: { "Content-Type": "application/gzip" } });
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("Content-Type")).toBe("application/gzip");
+    expect(ok.headers.get("Content-Disposition")).toBe('attachment; filename="proofrig-pr01-starter.tar.gz"');
+    expect(ok.headers.get("Cache-Control")).toBe("no-store");
+    expect(Array.from(new Uint8Array(await ok.arrayBuffer()))).toEqual(Array.from(validGzip));
+
+    const badScenario = await handleStarterArchiveGet("pr99", "http://internal-grader.local:9999");
+    expect(badScenario.status).toBe(404);
+
+    const partial206 = await handleStarterArchiveGet("pr01", "http://internal-grader.local:9999", async () => {
+      return new Response(validGzip, { status: 206, headers: { "Content-Type": "application/gzip" } });
+    });
+    expect(partial206.status).toBe(502);
+
+    const htmlSpoof = await handleStarterArchiveGet("pr02", "http://internal-grader.local:9999", async () => {
+      return new Response("<html>error</html>", { status: 200, headers: { "Content-Type": "text/html" } });
+    });
+    expect(htmlSpoof.status).toBe(502);
+
+    const badMagic = await handleStarterArchiveGet("pr02", "http://internal-grader.local:9999", async () => {
+      return new Response("not a gzip", { status: 200, headers: { "Content-Type": "application/gzip" } });
+    });
+    expect(badMagic.status).toBe(502);
+
+    const oversized = await handleStarterArchiveGet("pr03", "http://internal-grader.local:9999", async () => {
+      const tooBig = new Uint8Array(MAX_STARTER_ARCHIVE_BYTES + 16);
+      tooBig[0] = 0x1f;
+      tooBig[1] = 0x8b;
+      return new Response(tooBig, { status: 200, headers: { "Content-Type": "application/gzip" } });
+    });
+    expect(oversized.status).toBe(502);
+
+    const offline = await handleStarterArchiveGet(
+      "pr01",
+      "http://secret-grader-host.internal:9999",
+      networkOfflineFetch,
+    );
+    expect(offline.status).toBe(503);
+    const offlineText = await offline.text();
+    expect(offlineText).toContain(START_GRADER_COMMAND);
+    expect(offlineText).not.toContain("secret-grader-host.internal");
+
+    vi.useFakeTimers();
+    const timeoutPromise = handleStarterArchiveGet("pr01", "http://internal-grader.local:9999", async () =>
+      stalledBody("application/gzip"),
+    );
+    await vi.advanceTimersByTimeAsync(STARTER_TIMEOUT_MS);
+    const timedOut = await timeoutPromise;
+    expect(timedOut.status).toBe(503);
+    expect(await timedOut.text()).toContain("timed out");
+  });
+});
+
+describe("Self-hosted typography and neutral surface direction", () => {
+  it("ships valid WOFF2 Instrument Sans and Paper Mono binaries with SIL OFL licenses", () => {
+    const fontsDir = join(process.cwd(), "public/fonts");
+    const sansBytes = readFileSync(join(fontsDir, "sans.woff2"));
+    const paperBytes = readFileSync(join(fontsDir, "paper.woff2"));
+    expect(existsSync(join(fontsDir, "sans.woff2"))).toBe(true);
+    expect(existsSync(join(fontsDir, "paper.woff2"))).toBe(true);
+    expect(sansBytes.subarray(0, 4).toString("ascii")).toBe("wOF2");
+    expect(paperBytes.subarray(0, 4).toString("ascii")).toBe("wOF2");
+    expect(readFileSync(join(fontsDir, "OFL-instrument-sans.txt"), "utf8")).toContain("SIL OPEN FONT LICENSE");
+    expect(readFileSync(join(fontsDir, "OFL-paper-mono.txt"), "utf8")).toContain("SIL OPEN FONT LICENSE");
+  });
+
+  it("uses crisp neutral light and dark tokens without warm cream hexes or fontsource dependencies", () => {
+    const css = readFileSync(join(process.cwd(), "src/styles/app.css"), "utf8");
+    const pkg = readFileSync(join(process.cwd(), "package.json"), "utf8");
+    expect(css).toContain('font-family: "Instrument Sans"');
+    expect(css).toContain('url("/fonts/sans.woff2")');
+    expect(css).toContain('font-family: "Paper Mono"');
+    expect(css).toContain('url("/fonts/paper.woff2")');
+    expect(css).toContain("color-scheme: light dark;");
+    expect(css).not.toContain("#f6f4ef");
+    expect(css).not.toContain("#eeeae2");
+    expect(css).not.toContain("#dcd6cb");
+    expect(pkg).not.toContain("@fontsource/");
   });
 });

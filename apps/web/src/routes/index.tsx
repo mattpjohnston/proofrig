@@ -85,16 +85,8 @@ function createInitialByopState(): Record<ScenarioId, ByopScenarioState> {
 }
 
 function formatFooterSummary(): string {
-  const liveIds = SCENARIOS.filter((s) => s.source === "live-engine").map((s) => s.id);
-  const previewIds = SCENARIOS.filter((s) => s.source === "preview-fixture").map((s) => s.id);
-  const parts: string[] = [];
-  if (liveIds.length > 0) {
-    parts.push(`${liveIds.join(", ")} recorded engine capture`);
-  }
-  if (previewIds.length > 0) {
-    parts.push(`${previewIds.join(", ")} preview fixtures`);
-  }
-  return parts.join(" · ");
+  const ids = SCENARIOS.map((s) => s.id);
+  return `${ids.join(", ")} recorded engine captures`;
 }
 
 function ProofRigHomePage() {
@@ -153,9 +145,9 @@ function ProofRigHomePage() {
         <div className="header-inner">
           <Link to="/" search={{ scenario: scenarioId, view: "arena" }} className="brand-group">
             <svg className="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <rect x="2" y="2" width="16" height="16" rx="2" stroke="#181715" strokeWidth="1.5" />
-              <path d="M6 13V7H10.5M6 10H9.5" stroke="#181715" strokeWidth="1.5" strokeLinecap="square" />
-              <circle cx="13.5" cy="12.5" r="2" fill="#1d4ed8" />
+              <rect x="2" y="2" width="16" height="16" rx="1" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M6 13V7H10.5M6 10H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
+              <circle cx="13.5" cy="12.5" r="2" fill="var(--accent)" />
             </svg>
             <span className="brand-name">ProofRig</span>
             <span className="brand-meta mono">v1.0 local</span>
@@ -194,11 +186,6 @@ function ProofRigHomePage() {
             >
               <span className="scenario-code mono">{item.code}</span>
               <span>{item.shortTitle}</span>
-              <span
-                className={`scenario-source-tag mono${item.source === "live-engine" ? " scenario-source-live" : ""}`}
-              >
-                {item.source === "live-engine" ? "engine" : "fixture"}
-              </span>
             </Link>
           ))}
         </div>
@@ -214,7 +201,6 @@ function ProofRigHomePage() {
               {scenario.title}
             </h1>
             <p className="page-lead">{scenario.briefing}</p>
-            <p className="fixture-banner">{scenario.sourceNote}</p>
           </div>
 
           <dl className="brief-metrics" aria-label="Scenario evaluation counts">

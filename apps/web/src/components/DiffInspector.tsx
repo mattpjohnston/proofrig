@@ -109,7 +109,12 @@ export function DiffInspector({
                       <span className="diff-sign" aria-hidden="true">
                         {linePrefix(line.kind)}
                       </span>
-                      <span className="diff-text">{line.text}</span>
+                      <span className="diff-text">
+                        <span className="visually-hidden">
+                          {line.kind === "add" ? "Added line: " : "Removed line: "}
+                        </span>
+                        {line.text}
+                      </span>
                       <span className="diff-flag-tag">{isFlagged ? "FLAGGED" : "FLAG"}</span>
                     </button>
                   ) : (

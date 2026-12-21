@@ -8,6 +8,7 @@ export const START_GRADER_COMMAND = "python3 -m engine.cli serve";
 export const HEALTH_TIMEOUT_MS = 3_000;
 export const STARTER_TIMEOUT_MS = 10_000;
 export const GRADE_TIMEOUT_MS = 65_000;
+export const MAX_STARTER_ARCHIVE_BYTES = 2 * 1024 * 1024;
 
 export const SubmissionKindSchema = z.enum(["spec", "fix"]);
 export type SubmissionKind = z.infer<typeof SubmissionKindSchema>;
@@ -58,43 +59,6 @@ export const SubmissionInputSchema = z.strictObject({
 });
 
 export type SubmissionInput = z.infer<typeof SubmissionInputSchema>;
-
-export const StarterDownloadInputSchema = z.strictObject({
-  scenarioId: z.enum(SCENARIO_IDS),
-});
-
-export type StarterDownloadInput = z.infer<typeof StarterDownloadInputSchema>;
-
-export type StarterDownloadResult =
-  | {
-      readonly ok: true;
-      readonly filename: string;
-      readonly base64: string;
-    }
-  | {
-      readonly ok: false;
-      readonly online: boolean;
-      readonly error: string;
-    };
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    const chunk = bytes.subarray(offset, offset + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
-export function base64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
 
 const GraderHealthOnlinePayloadSchema = z.object({
   ok: z.literal(true),
@@ -326,61 +290,6 @@ export async function fetchGraderHealth(
     runtime: parsed.data.runtime,
     image: parsed.data.image,
     scenarios: parsed.data.scenarios,
-  };
-}
-
-export async function fetchStarterArchive(
-  baseUrl: string,
-  scenarioId: ScenarioId,
-  fetchImpl: FetchLike = (reqUrl, init) => globalThis.fetch(reqUrl, init),
-): Promise<StarterDownloadResult> {
-  const origin = normalizeBaseUrl(baseUrl);
-  const slug = toGraderScenarioSlug(scenarioId);
-  const filename = `proofrig-${slug}-starter.tar.gz`;
-  let response: Response;
-  let bytes: Uint8Array;
-  try {
-    const result = await fetchBodyWithTimeout(
-      `${origin}/api/starters/${slug}.tar.gz`,
-      { method: "GET" },
-      STARTER_TIMEOUT_MS,
-      fetchImpl,
-      async (res) => new Uint8Array(await res.arrayBuffer()),
-    );
-    response = result.response;
-    bytes = result.body;
-  } catch (error) {
-    const message = isAbortError(error)
-      ? `Timed out downloading starter archive from ${origin}.`
-      : formatUnreachableMessage(origin, error);
-    return {
-      ok: false,
-      online: false,
-      error: message,
-    };
-  }
-
-  if (!response.ok) {
-    const payload = parseJsonTextSafely(new TextDecoder().decode(bytes));
-    return {
-      ok: false,
-      online: true,
-      error: extractApiError(payload, `Starter archive download returned HTTP ${response.status}.`),
-    };
-  }
-
-  if (bytes.byteLength === 0) {
-    return {
-      ok: false,
-      online: true,
-      error: "Starter archive download returned an empty file.",
-    };
-  }
-
-  return {
-    ok: true,
-    filename,
-    base64: bytesToBase64(bytes),
   };
 }
 

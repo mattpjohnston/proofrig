@@ -6,13 +6,31 @@ ProofRig pairs brownfield systems failures with server-side mutation-graded inva
 
 ## Repository layout
 
-- `engine/pr01_checkout/` contains the runnable `PR-01` checkout service (bounded SQLite pool, localhost Stripe HTTP mock, 8 defective mutants `M0..M7`, 2 valid durable architectures `V1_outbox` and `V2_async_saga`, 3 schedules including `crash_restart`, and single-invariant ablations).
-- `engine/pr02_llm_batcher/` contains the runnable `PR-02` LLM inference batcher and paged KV-cache scheduler (shared prefix-cache refcounting, early EOS stops against over-declared `max_tokens`, 11 defective mutants `M0..M10`, 2 valid architectures `V1_preemptive_recompute_batcher` and `V2_kv_swap_offload_batcher`, 3 schedules, 6 single-invariant ablations, and zero-leakage starter exporter).
-- `engine/pr03_checkpoint_fanout/` contains the runnable `PR-03` bandwidth-constrained distributed checkpoint fan-out engine (real on-disk 16-chunk SHA-256 transfers, bounded memory and FD accounting, 8 defective mutants `M0..M7`, 2 valid architectures `V1_pipelined_tree_atomic` and `V2_bitfield_swarm_atomic`, 3 schedules, 5 single-invariant ablations, authenticated inode provenance across restarts, and zero-leakage starter exporter).
+- `engine/pr01_checkout/` contains the runnable `PR-01` checkout service (bounded SQLite pool, localhost Stripe HTTP mock, 8 defective mutants `M0..M7`, 2 valid durable architectures `V1_outbox` and `V2_async_saga`, 3 schedules including `crash_restart`, single-invariant ablations, and zero-leakage starter exporter `starter.py`).
+- `engine/pr02_llm_batcher/` contains the runnable `PR-02` LLM inference batcher and paged KV-cache scheduler (shared prefix-cache refcounting, early EOS stops against over-declared `max_tokens`, 11 defective mutants `M0..M10`, 2 valid architectures `V1_preemptive_recompute_batcher` and `V2_kv_swap_offload_batcher`, 3 schedules, 6 single-invariant ablations, and zero-leakage starter exporter `starter.py`).
+- `engine/pr03_checkpoint_fanout/` contains the runnable `PR-03` bandwidth-constrained distributed checkpoint fan-out engine (real on-disk 16-chunk SHA-256 transfers, bounded memory and FD accounting, 8 defective mutants `M0..M7`, 2 valid architectures `V1_pipelined_tree_atomic` and `V2_bitfield_swarm_atomic`, 3 schedules, 5 single-invariant ablations, authenticated inode provenance across restarts, and zero-leakage starter exporter `starter.py`).
 - `engine/sandbox/` contains the OCI-neutral offline container grader (`podman` and `docker`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `python:3.14-slim`) with black-box contract tests in `tests/test_sandbox_runner.py`.
+- `engine/api.py` and `engine/cli.py` provide the local Grader HTTP API (`serve`) and BYOP CLI (`init`, `grade`, `serve`) serving deterministic runnable starter `.tar.gz` archives and offline container grading, verified in `tests/test_api_and_starters.py`.
 - `scenarios/` contains the v1 launch trio specifications (`PR-01`, `PR-02`, `PR-03`).
-- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, deterministic replay UI, authoring pack download, and static-signal preview for `PR-01`, `PR-02`, and `PR-03`.
+- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, deterministic replay UI, self-hosted Instrument Sans and Paper Mono fonts, progressive starter repo download (`/api/starter/<slug>`), and live offline container grading against the local Grader API (`PROOFRIG_GRADER_URL`, default `http://127.0.0.1:8787`).
 - `docs/venture/` contains the venture brief, competitive evidence, build plan, Gate 0 audit (`audits/`), append-only `experiments/ledger.tsv`, and deterministic UK founder economics models (`model/`).
+
+## Local workflow
+
+Start the local offline container Grader API and the web UI in two terminals:
+
+```sh
+python3 -m engine.cli serve --host 127.0.0.1 --port 8787
+pnpm --dir apps/web dev
+```
+
+Or run the CLI BYOP loop directly:
+
+```sh
+python3 -m engine.cli init pr01 --dir /tmp/proofrig-pr01
+(cd /tmp/proofrig-pr01 && python3 -m unittest discover -s tests -v)
+python3 -m engine.cli grade --scenario pr01 --kind fix --file /tmp/proofrig-pr01/checkout.py
+```
 
 ## Verification
 
@@ -22,7 +40,7 @@ Run the repository check from the root:
 ./scripts/check
 ```
 
-Run the full offline OCI container E2E suite across `PR-01`, `PR-02`, and `PR-03` (requires `podman` or `docker` with `python:3.14-slim`):
+Run the full offline OCI container, API, starter, and CLI E2E suite across `PR-01`, `PR-02`, and `PR-03` (requires `podman` or `docker` with `python:3.14-slim`):
 
 ```sh
 python3 -m unittest discover -s tests -v

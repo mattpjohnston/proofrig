@@ -1,14 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import {
   DEFAULT_GRADER_URL,
-  StarterDownloadInputSchema,
   SubmissionInputSchema,
   fetchGraderHealth,
-  fetchStarterArchive,
   submitToGraderApi,
   type ContainerGradeResponse,
   type GraderHealthResult,
-  type StarterDownloadResult,
 } from "../lib/submission";
 
 export type GraderHealthSnapshot = GraderHealthResult & {
@@ -40,10 +37,4 @@ export const gradeSubmissionFn = createServerFn({ method: "POST" })
   .validator(SubmissionInputSchema)
   .handler(async ({ data }): Promise<ContainerGradeResponse> => {
     return submitToGraderApi(resolveGraderUrl(), data);
-  });
-
-export const downloadStarterArchiveFn = createServerFn({ method: "POST" })
-  .validator(StarterDownloadInputSchema)
-  .handler(async ({ data }): Promise<StarterDownloadResult> => {
-    return fetchStarterArchive(resolveGraderUrl(), data.scenarioId);
   });

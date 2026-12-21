@@ -381,14 +381,19 @@ def _execute_container(
             exit_code = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
-            removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             proc.kill()
             try:
                 exit_code = proc.wait(timeout=min(cleanup_timeout_sec, 3.0))
             except subprocess.TimeoutExpired:
                 exit_code = -9
+            # Re-confirm removal AFTER killing and reaping the CLI process so a
+            # startup race cannot leave an orphaned container behind.
+            removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+            if not removed:
+                cleanup_failed = True
     finally:
-        if (timed_out or exit_code != 0) and not removed:
+        if (timed_out or exit_code != 0) and not removed and not cleanup_failed:
             removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             if not removed:
                 cleanup_failed = True
@@ -464,6 +469,9 @@ def _parse_worker_verdict(
     try:
         payload = json.loads(raw_stdout)
     except json.JSONDecodeError as exc:
+        msg = f"Malformed JSON from sandbox worker: {exc.msg}"
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
             scenario=scenario,
             submission_kind=submission_kind,
@@ -475,12 +483,15 @@ def _parse_worker_verdict(
             timed_out=False,
             exit_code=exit_code,
             wall_time_ms=wall_ms,
-            error=f"Malformed JSON from sandbox worker: {exc.msg}",
+            error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
         )
 
     if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
+        msg = "Sandbox worker JSON missing required 'ok' boolean."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
             scenario=scenario,
             submission_kind=submission_kind,
@@ -492,7 +503,7 @@ def _parse_worker_verdict(
             timed_out=False,
             exit_code=exit_code,
             wall_time_ms=wall_ms,
-            error="Sandbox worker JSON missing required 'ok' boolean.",
+            error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
         )

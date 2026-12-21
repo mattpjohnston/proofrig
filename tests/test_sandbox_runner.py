@@ -295,6 +295,30 @@ class SandboxRunnerContractTests(unittest.TestCase):
         assert payload["passed"] is False
         assert payload["error"]
 
+        bad_arg = subprocess.run(
+            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "invalid_id", "--kind", "spec"],
+            input=b"def check(t): return False\n",
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert bad_arg.returncode == 2
+        bad_arg_payload = json.loads(bad_arg.stdout.decode("utf-8"))
+        assert bad_arg_payload["ok"] is False
+        assert bad_arg_payload["error"]
+
+        bad_utf8 = subprocess.run(
+            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "pr01", "--kind", "spec"],
+            input=b"\xff\xfe\xfd",
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert bad_utf8.returncode == 2
+        bad_utf8_payload = json.loads(bad_utf8.stdout.decode("utf-8"))
+        assert bad_utf8_payload["ok"] is False
+        assert bad_utf8_payload["error"]
+
 
 if __name__ == "__main__":
     unittest.main()

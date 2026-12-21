@@ -43,7 +43,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         args = parser.parse_args(argv)
-        source = args.file.read_text(encoding="utf-8") if args.file is not None else sys.stdin.read()
+        if args.file is not None:
+            source = args.file.read_bytes().decode("utf-8")
+        else:
+            source = sys.stdin.buffer.read().decode("utf-8")
         config = SandboxConfig(
             runtime=cast(RuntimeKind | None, args.runtime),
             image=args.image,
@@ -55,7 +58,14 @@ def main(argv: list[str] | None = None) -> int:
             submission_source=source,
             config=config,
         )
-    except (SandboxValidationError, SandboxError, OSError, UnicodeDecodeError, argparse.ArgumentError) as exc:
+    except (
+        SandboxValidationError,
+        SandboxError,
+        OSError,
+        UnicodeDecodeError,
+        UnicodeEncodeError,
+        argparse.ArgumentError,
+    ) as exc:
         sys.stdout.write(json.dumps({"ok": False, "passed": False, "error": str(exc)}, indent=2) + "\n")
         return 2
 

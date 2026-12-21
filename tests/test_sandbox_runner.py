@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
+import sys
 import unittest
 
 from engine.sandbox import (
@@ -12,6 +15,7 @@ from engine.sandbox import (
     detect_runtime,
     grade_submission_in_sandbox,
 )
+from engine.sandbox.runtime import _read_bounded_tail
 
 COMPLETE_PR01_SPEC = """
 def check(t):
@@ -83,16 +87,20 @@ def check(t):
     return False
 """
 
-HANG_SPEC = """
+HANG_FIX = """
 import sys
 import time
+from engine.pr01_checkout.implementations import SafeOutboxService
 
-sys.stderr.write("HANG_WORKLOAD_STARTED\\n")
-sys.stderr.flush()
 
-def check(t):
-    time.sleep(60)
-    return True
+class LearnerCheckoutService(SafeOutboxService):
+    name = "hanging_checkout"
+
+    def checkout(self, order_id, amount_cents):
+        sys.stderr.write("HANG_WORKLOAD_STARTED\\n")
+        sys.stderr.flush()
+        time.sleep(60)
+        return super().checkout(order_id, amount_cents)
 """
 
 VALID_PR01_FIX = """
@@ -188,8 +196,8 @@ class SandboxRunnerContractTests(unittest.TestCase):
         _, runtime_bin = detect_runtime()
         result = grade_submission_in_sandbox(
             scenario="pr01",
-            submission_kind="spec",
-            submission_source=HANG_SPEC,
+            submission_kind="fix",
+            submission_source=HANG_FIX,
             config=SandboxConfig(timeout_sec=5.0, cleanup_timeout_sec=4.0),
         )
         assert not result.ok
@@ -201,6 +209,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
             [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
+            timeout=10.0,
             check=True,
         )
         assert result.container_name not in ps.stdout.splitlines()
@@ -233,7 +242,15 @@ class SandboxRunnerContractTests(unittest.TestCase):
         finally:
             os.umask(prev_umask)
 
-    def test_validation_rejects_nul_bytes_and_bad_image(self) -> None:
+    def test_validation_rejects_nul_bytes_bad_image_and_non_finite_timeouts(self) -> None:
+        bad_configs = (
+            SandboxConfig(image="--privileged"),
+            SandboxConfig(timeout_sec=float("nan")),
+            SandboxConfig(timeout_sec=float("inf")),
+            SandboxConfig(timeout_sec=0.0),
+            SandboxConfig(cleanup_timeout_sec=float("nan")),
+            SandboxConfig(cleanup_timeout_sec=-1.0),
+        )
         try:
             grade_submission_in_sandbox(
                 scenario="pr01",
@@ -244,16 +261,39 @@ class SandboxRunnerContractTests(unittest.TestCase):
         except SandboxValidationError:
             pass
 
-        try:
-            grade_submission_in_sandbox(
-                scenario="pr01",
-                submission_kind="spec",
-                submission_source=COMPLETE_PR01_SPEC,
-                config=SandboxConfig(image="--privileged"),
-            )
-            raise AssertionError("Expected SandboxValidationError for invalid image")
-        except SandboxValidationError:
-            pass
+        for cfg in bad_configs:
+            try:
+                grade_submission_in_sandbox(
+                    scenario="pr01",
+                    submission_kind="spec",
+                    submission_source=COMPLETE_PR01_SPEC,
+                    config=cfg,
+                )
+                raise AssertionError(f"Expected SandboxValidationError for {cfg}")
+            except SandboxValidationError:
+                pass
+
+    def test_rolling_tail_exact_boundary_and_cli_json_errors(self) -> None:
+        for size, expected_trunc in ((15, False), (16, False), (17, True)):
+            sink: list[tuple[bytes, bool]] = []
+            _read_bounded_tail(io.BytesIO(b"x" * size), 16, sink)
+            data, truncated = sink[0]
+            assert len(data) == min(size, 16)
+            assert truncated is expected_trunc
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "pr01", "--kind", "spec", "--timeout", "nan"],
+            input="def check(t): return False\n",
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert proc.returncode == 2
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert payload["passed"] is False
+        assert payload["error"]
 
 
 if __name__ == "__main__":

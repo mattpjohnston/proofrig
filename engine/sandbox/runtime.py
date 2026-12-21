@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -301,32 +302,40 @@ def _read_bounded_tail(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool
             chunk = stream.read(16384)
             if not chunk:
                 break
-            if len(chunk) >= max_bytes:
+            if len(chunk) > max_bytes:
                 kept = bytearray(chunk[-max_bytes:])
+                truncated = True
+            elif len(kept) + len(chunk) > max_bytes:
+                kept.extend(chunk)
+                del kept[: len(kept) - max_bytes]
                 truncated = True
             else:
                 kept.extend(chunk)
-                overflow = len(kept) - max_bytes
-                if overflow > 0:
-                    del kept[:overflow]
-                    truncated = True
     finally:
         stream.close()
     sink.append((bytes(kept), truncated))
 
 
-def _force_remove_container(runtime_bin: str, container_name: str, timeout_sec: float) -> None:
-    """Force-remove a named container after a timeout or abnormal exit."""
+def _force_remove_container(runtime_bin: str, container_name: str, timeout_sec: float) -> bool:
+    """Force-remove a named container after a timeout or abnormal exit.
+
+    Returns True when the container is confirmed removed or already absent.
+    """
     try:
-        subprocess.run(
+        proc = subprocess.run(
             [runtime_bin, "rm", "-f", container_name],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
             timeout=timeout_sec,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return
+        return False
+    if proc.returncode == 0:
+        return True
+    err_lower = proc.stderr.lower()
+    return "no such container" in err_lower or "no container with name" in err_lower
 
 
 def _execute_container(
@@ -337,12 +346,13 @@ def _execute_container(
     timeout_sec: float,
     cleanup_timeout_sec: float,
     max_output_bytes: int,
-) -> tuple[bool, int, str, str, bool]:
+) -> tuple[bool, int, str, str, bool, bool]:
     """Run the container command with bounded stream readers and bounded teardown."""
     stdout_sink: list[tuple[bytes, bool]] = []
     stderr_sink: list[tuple[bytes, bool]] = []
     timed_out = False
     removed = False
+    cleanup_failed = False
     exit_code = -1
 
     proc = subprocess.Popen(
@@ -371,8 +381,7 @@ def _execute_container(
             exit_code = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
-            removed = True
+            removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             proc.kill()
             try:
                 exit_code = proc.wait(timeout=min(cleanup_timeout_sec, 3.0))
@@ -380,7 +389,9 @@ def _execute_container(
                 exit_code = -9
     finally:
         if (timed_out or exit_code != 0) and not removed:
-            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+            removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+            if not removed:
+                cleanup_failed = True
         t_out.join(timeout=1.5)
         t_err.join(timeout=1.5)
 
@@ -391,7 +402,7 @@ def _execute_container(
     if len(raw_stderr) > STDERR_TAIL_CHARS:
         raw_stderr = raw_stderr[-STDERR_TAIL_CHARS:]
         err_truncated = True
-    return timed_out, exit_code, raw_stdout, raw_stderr, err_truncated
+    return timed_out, exit_code, raw_stdout, raw_stderr, err_truncated, cleanup_failed
 
 
 def _parse_worker_verdict(
@@ -407,9 +418,13 @@ def _parse_worker_verdict(
     raw_stdout: str,
     stderr_tail: str,
     stderr_truncated: bool,
+    cleanup_failed: bool,
     timeout_sec: float,
 ) -> SandboxGradeResult:
     if timed_out:
+        msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
             scenario=scenario,
             submission_kind=submission_kind,
@@ -421,12 +436,15 @@ def _parse_worker_verdict(
             timed_out=True,
             exit_code=exit_code,
             wall_time_ms=wall_ms,
-            error=f"Sandbox execution exceeded {timeout_sec:.1f}s timeout.",
+            error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
         )
 
     if not raw_stdout:
+        msg = f"Sandbox worker exited with code {exit_code} without JSON verdict."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
             scenario=scenario,
             submission_kind=submission_kind,
@@ -438,7 +456,7 @@ def _parse_worker_verdict(
             timed_out=False,
             exit_code=exit_code,
             wall_time_ms=wall_ms,
-            error=f"Sandbox worker exited with code {exit_code} without JSON verdict.",
+            error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
         )
@@ -479,10 +497,15 @@ def _parse_worker_verdict(
             stderr_truncated=stderr_truncated,
         )
 
-    worker_ok = bool(payload["ok"])
-    passed = bool(payload.get("passed", False)) and worker_ok and exit_code == 0
+    worker_ok = bool(payload["ok"]) and exit_code == 0 and not cleanup_failed
+    passed = bool(payload.get("passed", False)) and worker_ok
     error_val = payload.get("error")
     error_str = str(error_val) if error_val is not None else None
+    if not worker_ok and error_str is None:
+        error_str = f"Sandbox worker exited abnormally with code {exit_code}."
+    if cleanup_failed:
+        suffix = f"Failed to confirm removal of container {container_name}."
+        error_str = f"{error_str} {suffix}".strip() if error_str else suffix
     report_val = payload.get("report")
     report = dict(report_val) if isinstance(report_val, dict) else {}
 
@@ -517,8 +540,13 @@ def grade_submission_in_sandbox(
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind not in {"spec", "fix"}:
         raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
-    if cfg.timeout_sec <= 0 or cfg.cleanup_timeout_sec <= 0:
-        raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be positive.")
+    if (
+        not math.isfinite(cfg.timeout_sec)
+        or cfg.timeout_sec <= 0
+        or not math.isfinite(cfg.cleanup_timeout_sec)
+        or cfg.cleanup_timeout_sec <= 0
+    ):
+        raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
 
     validated_source = _validate_submission_source(submission_source)
     image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image))
@@ -542,7 +570,7 @@ def grade_submission_in_sandbox(
             config=cfg,
             selinux_enforcing=is_selinux_enforcing(),
         )
-        timed_out, exit_code, raw_stdout, stderr_tail, stderr_truncated = _execute_container(
+        timed_out, exit_code, raw_stdout, stderr_tail, stderr_truncated, cleanup_failed = _execute_container(
             cmd,
             runtime_bin=runtime_bin,
             container_name=container_name,
@@ -564,5 +592,6 @@ def grade_submission_in_sandbox(
         raw_stdout=raw_stdout,
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
+        cleanup_failed=cleanup_failed,
         timeout_sec=cfg.timeout_sec,
     )

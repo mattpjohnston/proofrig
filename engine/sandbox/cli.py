@@ -7,7 +7,7 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 
 from .runtime import (
     DEFAULT_IMAGE,
@@ -23,18 +23,26 @@ from .runtime import (
 )
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise SandboxValidationError(message)
+
+
 def main(argv: list[str] | None = None) -> int:
     installed = available_scenarios()
-    parser = argparse.ArgumentParser(description="Grade an untrusted ProofRig spec or fix inside an offline container.")
+    parser = _JsonArgumentParser(
+        description="Grade an untrusted ProofRig spec or fix inside an offline container.",
+        exit_on_error=False,
+    )
     parser.add_argument("--scenario", choices=installed, required=True)
     parser.add_argument("--kind", choices=("spec", "fix"), required=True)
     parser.add_argument("--file", type=Path, help="Path to submission Python file; reads stdin if omitted.")
     parser.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
-    args = parser.parse_args(argv)
 
     try:
+        args = parser.parse_args(argv)
         source = args.file.read_text(encoding="utf-8") if args.file is not None else sys.stdin.read()
         config = SandboxConfig(
             runtime=cast(RuntimeKind | None, args.runtime),
@@ -47,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             submission_source=source,
             config=config,
         )
-    except (SandboxValidationError, SandboxError, OSError) as exc:
+    except (SandboxValidationError, SandboxError, OSError, UnicodeDecodeError, argparse.ArgumentError) as exc:
         sys.stdout.write(json.dumps({"ok": False, "passed": False, "error": str(exc)}, indent=2) + "\n")
         return 2
 

@@ -99,10 +99,14 @@ def is_selinux_enforcing() -> bool:
 
 
 def _runtime_is_ready(runtime_bin: str) -> bool:
-    """Bounded readiness check used only during automatic runtime discovery."""
+    """Bounded readiness check used only during automatic runtime discovery.
+
+    Uses `ps -n 1 -q` rather than `info` so rootless Podman and Docker verify
+    live runtime connectivity in ~25 ms without enumerating full host storage.
+    """
     try:
         proc = subprocess.run(
-            [runtime_bin, "info"],
+            [runtime_bin, "ps", "-n", "1", "-q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=RUNTIME_PROBE_TIMEOUT_SEC,

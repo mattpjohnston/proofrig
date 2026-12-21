@@ -6,13 +6,15 @@ export PYTHONDONTWRITEBYTECODE=1
 bash scripts/check-repo-pstack.sh .
 bash tools/newbot-lint.sh --repo .
 
-ruff check --no-cache docs/venture/model engine
-ruff format --no-cache --check docs/venture/model engine
-ty check docs/venture/model engine
+ruff check --no-cache docs/venture/model engine tests
+ruff format --no-cache --check docs/venture/model engine tests
+ty check docs/venture/model engine tests
 
 python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
 python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
 python3 -m engine.pr01_checkout.grader >/dev/null
+python3 -m engine.pr02_llm_batcher.grader >/dev/null
+python3 -m engine.pr03_checkpoint_fanout.grader >/dev/null
 
 python3 - <<'PY'
 import csv
@@ -50,6 +52,8 @@ if [[ -f apps/web/package.json ]]; then
   pnpm --dir apps/web exec oxfmt --check .
   pnpm --dir apps/web exec oxlint --type-aware --deny-warnings .
   pnpm --dir apps/web exec tsc --noEmit
+  pnpm --dir apps/web run test
+  pnpm --dir apps/web run build
 fi
 
 echo "ProofRig repo checks passed."

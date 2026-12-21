@@ -791,6 +791,10 @@ ALL_IMPLEMENTATIONS: tuple[type[CheckoutService], ...] = (
 )
 
 
+class _BacklogHttpServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 class CheckoutHttpServer:
     """Thin localhost HTTP wrapper exposing the uniform black-box checkout API."""
 
@@ -849,7 +853,7 @@ class CheckoutHttpServer:
                 status, body = svc.checkout(str(payload["order_id"]), int(payload["amount_cents"]))
                 self._send_json(status, body)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _BacklogHttpServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.base_url = f"http://{host}:{port}"

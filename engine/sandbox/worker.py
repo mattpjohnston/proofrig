@@ -11,7 +11,6 @@ import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -68,9 +67,6 @@ def _select_submitted_subclass(
 
 
 def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
-    # Prevent listen(5) SYN-backlog drops (+1000ms TCP RTO) under 18-thread bursts
-    # inside fresh --network=none container namespaces.
-    ThreadingHTTPServer.request_queue_size = 128
     pr01_grader = importlib.import_module("engine.pr01_checkout.grader")
     pr01_impl = importlib.import_module("engine.pr01_checkout.implementations")
     checkout_base = pr01_impl.CheckoutService
@@ -213,7 +209,7 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
         def safe_spec(t: Any) -> bool:
             return bool(raw_spec(t))
 
-        runs_by_impl = pr03_grader.evaluate_all()
+        runs_by_impl, _ = pr03_grader.evaluate_all()
         report = pr03_grader.grade_spec_across_mutants("learner_spec", safe_spec, runs_by_impl)
         return {
             "ok": True,

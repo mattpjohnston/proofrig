@@ -121,6 +121,54 @@ class MyBuggyAttempt(InMemoryReconLostOnCrashService):
     name = "my_buggy_attempt"
 """
 
+COMPLETE_PR02_SPEC = """
+def check(t):
+    min_rate = 2000 if t.schedule_name == "visible_dev" else 5000
+    return (
+        t.short_prompt_ttft_p99_ms <= 40
+        and t.kv_oom_errors == 0
+        and t.peak_kv_blocks_used <= t.kv_blocks_capacity
+        and t.leaked_kv_blocks_after_drain == 0
+        and t.throughput_tok_s >= min_rate
+        and t.corrupted_or_truncated_outputs == 0
+        and t.completed_requests == t.non_cancelled_requests
+        and t.completed_requests + t.cancelled_requests == t.total_requests
+        and t.deadlocked_requests == 0
+        and t.tpot_p99_ms <= 20
+    )
+"""
+
+VALID_PR02_FIX = """
+from engine.pr02_llm_batcher.implementations import Recompute
+
+
+class LearnerScheduler(Recompute):
+    pass
+"""
+
+COMPLETE_PR03_SPEC = """
+def check(t):
+    return (
+        t.fanout_elapsed_ms <= 5000.0
+        and t.origin_egress_amplification <= 1.75
+        and t.corrupted_nodes == 0
+        and t.verified_sha256_nodes == t.healthy_nodes_expected
+        and t.peak_node_mem_bytes <= t.max_mem_bytes
+        and t.peak_open_fds <= t.max_open_fds
+        and t.leaked_fds == 0
+        and t.deadlocked_nodes == 0
+        and t.healthy_nodes_completed == t.healthy_nodes_expected
+    )
+"""
+
+VALID_PR03_FIX = """
+from engine.pr03_checkpoint_fanout.implementations import PipelinedTreeAtomicFanout
+
+
+class LearnerFanout(PipelinedTreeAtomicFanout):
+    name = "learner_tree_fix"
+"""
+
 
 class SandboxRunnerContractTests(unittest.TestCase):
     def test_pr01_complete_spec_passes_in_offline_container(self) -> None:
@@ -152,7 +200,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
     def test_learner_stdout_cannot_spoof_verdict_json(self) -> None:
         result = grade_submission_in_sandbox(
-            scenario="pr01",
+            scenario="pr02",
             submission_kind="spec",
             submission_source=NOISY_SPOOF_SPEC,
         )
@@ -163,7 +211,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
     def test_network_egress_is_blocked(self) -> None:
         result = grade_submission_in_sandbox(
-            scenario="pr01",
+            scenario="pr02",
             submission_kind="spec",
             submission_source=NETWORK_PROBE_SPEC,
         )
@@ -172,7 +220,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
     def test_readonly_rootfs_and_bundle_reject_writes(self) -> None:
         result = grade_submission_in_sandbox(
-            scenario="pr01",
+            scenario="pr02",
             submission_kind="spec",
             submission_source=READONLY_FS_PROBE_SPEC,
         )
@@ -181,7 +229,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
     def test_stdout_flood_retains_actual_tail_and_bounds_memory(self) -> None:
         result = grade_submission_in_sandbox(
-            scenario="pr01",
+            scenario="pr02",
             submission_kind="spec",
             submission_source=STDOUT_FLOOD_SPEC,
             config=SandboxConfig(max_output_bytes=32 * 1024),
@@ -331,6 +379,46 @@ class SandboxRunnerContractTests(unittest.TestCase):
         bad_utf8_payload = json.loads(bad_utf8.stdout.decode("utf-8"))
         assert bad_utf8_payload["ok"] is False
         assert bad_utf8_payload["error"]
+
+    def test_pr02_spec_and_fix_in_offline_container(self) -> None:
+        spec_res = grade_submission_in_sandbox(
+            scenario="pr02",
+            submission_kind="spec",
+            submission_source=COMPLETE_PR02_SPEC,
+        )
+        assert spec_res.ok, spec_res
+        assert spec_res.passed, spec_res
+        assert spec_res.report["defects_caught"] == 11
+        assert spec_res.report["valid_accepted"] == 2
+
+        fix_res = grade_submission_in_sandbox(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=VALID_PR02_FIX,
+        )
+        assert fix_res.ok, fix_res
+        assert fix_res.passed, fix_res
+        assert len(fix_res.report["schedules"]) == 3
+
+    def test_pr03_spec_and_fix_in_offline_container(self) -> None:
+        spec_res = grade_submission_in_sandbox(
+            scenario="pr03",
+            submission_kind="spec",
+            submission_source=COMPLETE_PR03_SPEC,
+        )
+        assert spec_res.ok, spec_res
+        assert spec_res.passed, spec_res
+        assert spec_res.report["defects_caught"] == 8
+        assert spec_res.report["valid_accepted"] == 2
+
+        fix_res = grade_submission_in_sandbox(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=VALID_PR03_FIX,
+        )
+        assert fix_res.ok, fix_res
+        assert fix_res.passed, fix_res
+        assert len(fix_res.report["schedules"]) == 3
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PR01_SCENARIO, SCENARIOS } from "../src/data/scenarios";
+import { PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO, SCENARIOS } from "../src/data/scenarios";
 import { buildStarterTar, getCliWorkflowCommand } from "../src/lib/bundle";
 import {
   FixtureValidationError,
@@ -59,12 +59,92 @@ describe("PR-01 grading parity with engine/pr01_checkout/grader.py", () => {
 
   it("passes full invariant suite and fails default starter across every scenario", () => {
     for (const scenario of SCENARIOS) {
+      expect(scenario.source, `${scenario.id} should use live-engine fixture source`).toBe("live-engine");
+      expect(validateScenarioFixture(scenario), `${scenario.id} should pass fixture validation`).toEqual([]);
+
       const starter = gradeInvariantSelection(scenario, getDefaultSelection(scenario));
       expect(starter.passed, `${scenario.id} starter should miss withheld mutant`).toBe(false);
 
       const full = gradeInvariantSelection(scenario, getFullSelection(scenario));
       expect(full.passed, `${scenario.id} full should pass`).toBe(true);
       expect(full.validAccepted).toBe(full.validTotal);
+    }
+  });
+});
+
+describe("PR-02 grading parity with engine/pr02_llm_batcher/grader.py", () => {
+  it("catches 11/11 defects and accepts 2/2 valid architectures with complete spec", () => {
+    const report = gradeInvariantSelection(PR02_SCENARIO, getFullSelection(PR02_SCENARIO));
+    expect(report.passed).toBe(true);
+    expect(report.defectsCaught).toBe(11);
+    expect(report.defectsTotal).toBe(11);
+    expect(report.validAccepted).toBe(2);
+    expect(report.validTotal).toBe(2);
+    expect(report.falseApprovals).toEqual([]);
+    expect(report.falseRejections).toEqual([]);
+  });
+
+  it("reproduces all 6 single-invariant ablations", () => {
+    const allIds = PR02_SCENARIO.invariants.map((rule) => rule.id);
+    const expectedAblations: readonly (readonly [string, readonly string[]])[] = [
+      ["ttft_ok", ["M1_atomic_prefill", "M9_strict_fifo"]],
+      ["no_oom", ["M2_prompt_only_admission_oom"]],
+      ["zero_kv_leaks", ["M3_leak_on_decode_cancel", "M4_leak_on_prefill_cancel"]],
+      ["throughput_floor", ["M7_small_decode_batch"]],
+      ["output_integrity", ["M6_premature_prefix_free"]],
+      ["progress_ok", ["M10_stalled_decode_progress"]],
+    ];
+
+    for (const [omittedId, expectedFalseApprovals] of expectedAblations) {
+      const report = gradeInvariantSelection(PR02_SCENARIO, {
+        enabledRuleIds: allIds.filter((id) => id !== omittedId),
+        thresholdValue: 40,
+      });
+      expect(report.passed, `omitting ${omittedId}`).toBe(false);
+      expect(report.defectsCaught, `omitting ${omittedId}`).toBe(11 - expectedFalseApprovals.length);
+      expect(report.defectsTotal, `omitting ${omittedId}`).toBe(11);
+      expect(report.validAccepted, `omitting ${omittedId}`).toBe(2);
+      expect(report.validTotal, `omitting ${omittedId}`).toBe(2);
+      expect(report.falseApprovals, `omitting ${omittedId}`).toEqual(expectedFalseApprovals);
+      expect(report.falseRejections, `omitting ${omittedId}`).toEqual([]);
+    }
+  });
+});
+
+describe("PR-03 grading parity with engine/pr03_checkpoint_fanout/grader.py", () => {
+  it("catches 8/8 defects and accepts 2/2 valid architectures with complete spec", () => {
+    const report = gradeInvariantSelection(PR03_SCENARIO, getFullSelection(PR03_SCENARIO));
+    expect(report.passed).toBe(true);
+    expect(report.defectsCaught).toBe(8);
+    expect(report.defectsTotal).toBe(8);
+    expect(report.validAccepted).toBe(2);
+    expect(report.validTotal).toBe(2);
+    expect(report.falseApprovals).toEqual([]);
+    expect(report.falseRejections).toEqual([]);
+  });
+
+  it("reproduces all 5 single-invariant ablations", () => {
+    const allIds = PR03_SCENARIO.invariants.map((rule) => rule.id);
+    const expectedAblations: readonly (readonly [string, readonly string[]])[] = [
+      ["bandwidth_sla_ok", ["M1_origin_star_bottleneck", "M7_serial_safe_too_slow"]],
+      ["integrity_ok", ["M2_inplace_restart_corrupt", "M6_skip_verify_fake_fast"]],
+      ["mem_bound_ok", ["M3_unbounded_ram_buffer"]],
+      ["fd_bound_ok", ["M4_fd_leak_on_retry"]],
+      ["straggler_liveness_ok", ["M5_lockstep_straggler_deadlock"]],
+    ];
+
+    for (const [omittedId, expectedFalseApprovals] of expectedAblations) {
+      const report = gradeInvariantSelection(PR03_SCENARIO, {
+        enabledRuleIds: allIds.filter((id) => id !== omittedId),
+        thresholdValue: 5000,
+      });
+      expect(report.passed, `omitting ${omittedId}`).toBe(false);
+      expect(report.defectsCaught, `omitting ${omittedId}`).toBe(8 - expectedFalseApprovals.length);
+      expect(report.defectsTotal, `omitting ${omittedId}`).toBe(8);
+      expect(report.validAccepted, `omitting ${omittedId}`).toBe(2);
+      expect(report.validTotal, `omitting ${omittedId}`).toBe(2);
+      expect(report.falseApprovals, `omitting ${omittedId}`).toEqual(expectedFalseApprovals);
+      expect(report.falseRejections, `omitting ${omittedId}`).toEqual([]);
     }
   });
 });
@@ -376,17 +456,22 @@ describe("Submission schema strictness and static signal preview", () => {
   });
 
   it("returns NOT EXECUTED preview results and flags ground-truth leakage", () => {
-    const complete = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "spec_py",
-      label: "complete",
-      content: PR01_SCENARIO.samplePassingSpecPy,
-    });
-    expect(complete.status).toBe("preview_completed");
-    if (complete.status === "preview_completed") {
-      expect(complete.executionStatus).toBe("NOT EXECUTED");
-      expect(complete.simulatedCoverage.defectsCaught).toBe(8);
-      expect(complete.leakageViolation).toBe(false);
+    for (const scenario of SCENARIOS) {
+      const expectedDefects = scenario.implementations.filter((impl) => !impl.expectedSafe).length;
+      const complete = evaluateLocalPreviewSubmission({
+        scenarioId: scenario.id,
+        kind: "spec_py",
+        label: `complete-${scenario.id}`,
+        content: scenario.samplePassingSpecPy,
+      });
+      expect(complete.status, scenario.id).toBe("preview_completed");
+      if (complete.status === "preview_completed") {
+        expect(complete.executionStatus, scenario.id).toBe("NOT EXECUTED");
+        expect(complete.missingRuleIds, scenario.id).toEqual([]);
+        expect(complete.simulatedCoverage.passed, scenario.id).toBe(true);
+        expect(complete.simulatedCoverage.defectsCaught, scenario.id).toBe(expectedDefects);
+        expect(complete.leakageViolation, scenario.id).toBe(false);
+      }
     }
 
     const leaked = evaluateLocalPreviewSubmission({

@@ -457,30 +457,6 @@ export function validateScenarioFixture(scenario: ScenarioFixture): readonly str
       const unreachable: never = rule.kind;
       issues.push(`${scenario.id} rule ${rule.id} has unknown kind: ${String(unreachable)}`);
     }
-
-    if (rule.signalMatchers.length === 0) {
-      issues.push(`${scenario.id} rule ${rule.id} must specify at least one signal matcher`);
-    }
-    for (const matcher of rule.signalMatchers) {
-      if (matcher.pattern.trim().length === 0) {
-        issues.push(`${scenario.id} rule ${rule.id} has empty signal regex`);
-        continue;
-      }
-      try {
-        const compiled = new RegExp(matcher.pattern, matcher.flags);
-        if (
-          compiled.test("") ||
-          compiled.test("def check(t):\n    return True\n") ||
-          compiled.test("def check(t):\n    return t.unrelated == 0\n") ||
-          compiled.test("t.unrelated") ||
-          compiled.test("xyz123")
-        ) {
-          issues.push(`${scenario.id} rule ${rule.id} signal regex is overly broad: ${matcher.pattern}`);
-        }
-      } catch {
-        issues.push(`${scenario.id} rule ${rule.id} has invalid signal regex: ${matcher.pattern}`);
-      }
-    }
   }
 
   for (const impl of scenario.implementations) {

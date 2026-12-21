@@ -468,7 +468,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
         { metric: "pool_timeouts", op: "eq", value: 0 },
         { metric: "p99_ms", op: "lt", useThreshold: true, scheduleScope: "standard_only" },
       ],
-      signalMatchers: [{ pattern: "\\bp99_ms\\b" }, { pattern: "\\bpool_timeouts\\b" }, { pattern: "\\bsla_ok\\b" }],
     },
     {
       id: "http_ok",
@@ -479,7 +478,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
       defaultEnabled: true,
       kind: "metric_check",
       predicates: [{ metric: "http_5xx", op: "eq", value: 0, scheduleScope: "standard_only" }],
-      signalMatchers: [{ pattern: "\\bhttp_5xx\\b" }, { pattern: "\\bhttp_ok\\b" }],
     },
     {
       id: "no_duplicates",
@@ -490,11 +488,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
       kind: "metric_check",
       predicates: [{ metric: "duplicate_charges", op: "eq", value: 0 }],
       relaxedPredicates: [{ metric: "stripe_charge_count", op: "gte", metricRef: "total_orders" }],
-      signalMatchers: [
-        { pattern: "\\bduplicate_charges\\b" },
-        { pattern: "idempotency_key", flags: "i" },
-        { pattern: "Idempotency-Key", flags: "i" },
-      ],
     },
     {
       id: "no_orphans",
@@ -504,11 +497,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
       defaultEnabled: true,
       kind: "metric_check",
       predicates: [{ metric: "orphaned_paid_charges", op: "eq", value: 0 }],
-      signalMatchers: [
-        { pattern: "\\borphaned_paid_charges\\b" },
-        { pattern: "\\bpayment_outbox\\b" },
-        { pattern: "\\bsaga_journal\\b" },
-      ],
     },
     {
       id: "exact_charge_match",
@@ -518,11 +506,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
       defaultEnabled: true,
       kind: "metric_check",
       predicates: [{ metric: "verified_paid_matches", op: "eq_metric", metricRef: "total_orders" }],
-      signalMatchers: [
-        { pattern: "\\bverified_paid_matches\\b" },
-        { pattern: "\\bcharge_id\\b" },
-        { pattern: "\\btotal_orders\\b" },
-      ],
     },
     {
       id: "include_crash_restart",
@@ -534,13 +517,6 @@ export const PR01_SCENARIO: ScenarioFixture = {
       kind: "schedule_gate",
       gatedScheduleId: "crash_restart",
       predicates: [],
-      bypassSensitive: true,
-      signalMatchers: [
-        { pattern: "\\bcrash_restart\\b" },
-        { pattern: "\\bis_crash_restart\\b" },
-        { pattern: "\\bpayment_outbox\\b" },
-        { pattern: "\\bsaga_journal\\b" },
-      ],
     },
   ],
   metricColumns: [
@@ -1704,17 +1680,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           useThreshold: true,
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bshort_prompt_ttft_p99_ms\\b",
-        },
-        {
-          pattern: "\\bttft_p99_ms\\b",
-        },
-        {
-          pattern: "\\bchunk_tokens\\b",
-        },
-      ],
     },
     {
       id: "no_oom",
@@ -1735,17 +1700,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           metricRef: "kv_blocks_capacity",
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bkv_oom_errors\\b",
-        },
-        {
-          pattern: "\\bpeak_kv_blocks_used\\b",
-        },
-        {
-          pattern: "\\bkv_blocks_capacity\\b",
-        },
-      ],
     },
     {
       id: "zero_kv_leaks",
@@ -1762,14 +1716,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           value: 0,
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bleaked_kv_blocks_after_drain\\b",
-        },
-        {
-          pattern: "pool\\.release",
-        },
-      ],
     },
     {
       id: "throughput_floor",
@@ -1784,11 +1730,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           metric: "throughput_tok_s",
           op: "gte",
           metricRef: "min_throughput_tok_s",
-        },
-      ],
-      signalMatchers: [
-        {
-          pattern: "\\bthroughput_tok_s\\b",
         },
       ],
     },
@@ -1817,17 +1758,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           metricRef: "total_requests",
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bcorrupted_or_truncated_outputs\\b",
-        },
-        {
-          pattern: "\\bcompleted_requests\\b",
-        },
-        {
-          pattern: "\\bnon_cancelled_requests\\b",
-        },
-      ],
     },
     {
       id: "progress_ok",
@@ -1848,14 +1778,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
           value: 20,
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bdeadlocked_requests\\b",
-        },
-        {
-          pattern: "\\btpot_p99_ms\\b",
-        },
-      ],
     },
     {
       id: "include_cancel_storm",
@@ -1867,18 +1789,6 @@ export const PR02_SCENARIO: ScenarioFixture = {
       kind: "schedule_gate",
       gatedScheduleId: "withheld_cancel_storm",
       predicates: [],
-      bypassSensitive: true,
-      signalMatchers: [
-        {
-          pattern: "\\bwithheld_cancel_storm\\b",
-        },
-        {
-          pattern: "\\bstream\\.ticket\\b",
-        },
-        {
-          pattern: "\\bleaked_kv_blocks_after_drain\\b",
-        },
-      ],
     },
   ],
   metricColumns: [
@@ -3534,17 +3444,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
           value: 2.5,
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bfanout_elapsed_ms\\b",
-        },
-        {
-          pattern: "\\borigin_egress_amplification\\b",
-        },
-        {
-          pattern: "\\bBANDWIDTH_SLA_MS\\b",
-        },
-      ],
     },
     {
       id: "integrity_ok",
@@ -3566,18 +3465,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
           metricRef: "healthy_nodes_completed",
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bcorrupted_nodes\\b",
-        },
-        {
-          pattern: "\\bverified_sha256_nodes\\b",
-        },
-        {
-          pattern: "sha256",
-          flags: "i",
-        },
-      ],
     },
     {
       id: "mem_bound_ok",
@@ -3591,14 +3478,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
           metric: "peak_node_mem_bytes",
           op: "lte",
           metricRef: "max_mem_bytes",
-        },
-      ],
-      signalMatchers: [
-        {
-          pattern: "\\bpeak_node_mem_bytes\\b",
-        },
-        {
-          pattern: "\\bmax_mem_bytes\\b",
         },
       ],
     },
@@ -3619,17 +3498,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
           metric: "leaked_fds",
           op: "eq",
           value: 0,
-        },
-      ],
-      signalMatchers: [
-        {
-          pattern: "\\bpeak_open_fds\\b",
-        },
-        {
-          pattern: "\\bmax_open_fds\\b",
-        },
-        {
-          pattern: "\\bleaked_fds\\b",
         },
       ],
     },
@@ -3653,17 +3521,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
           metricRef: "healthy_nodes_expected",
         },
       ],
-      signalMatchers: [
-        {
-          pattern: "\\bdeadlocked_nodes\\b",
-        },
-        {
-          pattern: "\\bhealthy_nodes_completed\\b",
-        },
-        {
-          pattern: "\\bhealthy_nodes_expected\\b",
-        },
-      ],
     },
     {
       id: "include_crash_restart",
@@ -3675,19 +3532,6 @@ export const PR03_SCENARIO: ScenarioFixture = {
       kind: "schedule_gate",
       gatedScheduleId: "withheld_crash_restart",
       predicates: [],
-      bypassSensitive: true,
-      signalMatchers: [
-        {
-          pattern: "\\bwithheld_crash_restart\\b",
-        },
-        {
-          pattern: "\\bcorrupted_nodes\\b",
-        },
-        {
-          pattern: "\\batomic\\b",
-          flags: "i",
-        },
-      ],
     },
   ],
   metricColumns: [

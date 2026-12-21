@@ -1,22 +1,34 @@
 import { useServerFn } from "@tanstack/react-start";
-import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import type { ScenarioFixture, ScenarioId } from "../data/schema";
 import {
   buildPublicProbesExport,
-  buildStarterTar,
   getCliWorkflowCommand,
+  getStarterFileName,
   triggerBlobDownload,
   type LocalAgentTool,
 } from "../lib/bundle";
 import { pluralize } from "../lib/grading";
 import {
+  DEFAULT_GRADER_URL,
+  MAX_LABEL_CHARS,
   MAX_SUBMISSION_BYTES,
+  START_GRADER_COMMAND,
   SubmissionInputSchema,
+  base64ToBytes,
   utf8ByteLength,
+  type ContainerGradeResponse,
+  type FixScheduleResult,
+  type FixTelemetryValue,
+  type GraderScenarioSlug,
   type SubmissionKind,
-  type SubmissionPreviewCompleted,
 } from "../lib/submission";
-import { gradeSubmissionFn } from "../server/grade-submission";
+import {
+  checkGraderHealthFn,
+  downloadStarterArchiveFn,
+  gradeSubmissionFn,
+  type GraderHealthSnapshot,
+} from "../server/grade-submission";
 import { CopyButton } from "./CopyButton";
 
 export type ByopErrorFocusTarget = "label" | "content" | null;
@@ -34,7 +46,7 @@ export interface ByopScenarioState {
   readonly content: string;
   readonly draftRevision: number;
   readonly inFlightRequestId: number | null;
-  readonly report: SubmissionPreviewCompleted | null;
+  readonly report: ContainerGradeResponse | null;
   readonly reportRevision: number | null;
   readonly fieldErrors: ByopFieldErrors;
   readonly errorFocusTarget: ByopErrorFocusTarget;
@@ -59,6 +71,101 @@ const AGENT_TOOLS: readonly { readonly id: LocalAgentTool; readonly label: strin
 
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
+interface FixMetricColumnDef {
+  readonly label: string;
+  readonly format: (telemetry: Readonly<Record<string, FixTelemetryValue>>) => string;
+}
+
+function asNumber(value: FixTelemetryValue | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function fmtInt(value: FixTelemetryValue | undefined): string {
+  const num = asNumber(value);
+  return num === null ? "n/a" : Math.round(num).toString();
+}
+
+function fmtMs(value: FixTelemetryValue | undefined): string {
+  const num = asNumber(value);
+  return num === null ? "n/a" : `${num.toFixed(1)} ms`;
+}
+
+function fmtRatio(used: FixTelemetryValue | undefined, total: FixTelemetryValue | undefined): string {
+  const a = asNumber(used);
+  const b = asNumber(total);
+  if (a === null || b === null) {
+    return "n/a";
+  }
+  return `${Math.round(a)}/${Math.round(b)}`;
+}
+
+function fmtKibRatio(used: FixTelemetryValue | undefined, max: FixTelemetryValue | undefined): string {
+  const a = asNumber(used);
+  const b = asNumber(max);
+  if (a === null || b === null) {
+    return "n/a";
+  }
+  return `${(a / 1024).toFixed(0)}/${(b / 1024).toFixed(0)} KiB`;
+}
+
+function getFixMetricColumns(slug: GraderScenarioSlug): readonly FixMetricColumnDef[] {
+  switch (slug) {
+    case "pr01":
+      return [
+        { label: "p99", format: (t) => fmtMs(t["p99_ms"]) },
+        { label: "Timeouts", format: (t) => fmtInt(t["pool_timeouts"]) },
+        { label: "HTTP 5xx", format: (t) => fmtInt(t["http_5xx"]) },
+        { label: "Duplicates", format: (t) => fmtInt(t["duplicate_charges"]) },
+        { label: "Orphans", format: (t) => fmtInt(t["orphaned_paid_charges"]) },
+        { label: "Matched", format: (t) => fmtRatio(t["verified_paid_matches"], t["total_orders"]) },
+      ];
+    case "pr02":
+      return [
+        { label: "Short TTFT", format: (t) => fmtMs(t["short_prompt_ttft_p99_ms"]) },
+        { label: "TPOT p99", format: (t) => fmtMs(t["tpot_p99_ms"]) },
+        { label: "tok/s", format: (t) => fmtInt(t["throughput_tok_s"]) },
+        { label: "Peak KV", format: (t) => fmtRatio(t["peak_kv_blocks_used"], t["kv_blocks_capacity"]) },
+        { label: "OOM", format: (t) => fmtInt(t["kv_oom_errors"]) },
+        { label: "Leaked", format: (t) => fmtInt(t["leaked_kv_blocks_after_drain"]) },
+        { label: "Corrupt", format: (t) => fmtInt(t["corrupted_or_truncated_outputs"]) },
+        { label: "Deadlock", format: (t) => fmtInt(t["deadlocked_requests"]) },
+      ];
+    case "pr03":
+      return [
+        { label: "Elapsed", format: (t) => fmtMs(t["fanout_elapsed_ms"]) },
+        {
+          label: "Origin amp",
+          format: (t) => {
+            const val = asNumber(t["origin_egress_amplification"]);
+            return val === null ? "n/a" : `${val.toFixed(2)}x`;
+          },
+        },
+        { label: "Peak RAM", format: (t) => fmtKibRatio(t["peak_node_mem_bytes"], t["max_mem_bytes"]) },
+        { label: "Peak FDs", format: (t) => fmtRatio(t["peak_open_fds"], t["max_open_fds"]) },
+        { label: "Leaked FDs", format: (t) => fmtInt(t["leaked_fds"]) },
+        { label: "Corrupt", format: (t) => fmtInt(t["corrupted_nodes"]) },
+        { label: "Deadlock", format: (t) => fmtInt(t["deadlocked_nodes"]) },
+      ];
+    default: {
+      const unreachable: never = slug;
+      throw new Error(`Unsupported scenario slug: ${String(unreachable)}`);
+    }
+  }
+}
+
+function getFailedInvariantNames(row: FixScheduleResult): readonly string[] {
+  if (row.invariants === undefined) {
+    return [];
+  }
+  return Object.entries(row.invariants)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+}
+
+function shortImageName(image: string): string {
+  return image.replace(/^docker\.io\/library\//, "");
+}
+
 function omitFieldErrors(prev: ByopFieldErrors, fields?: readonly ("label" | "content" | "form")[]): ByopFieldErrors {
   if (fields === undefined) {
     return {};
@@ -70,12 +177,34 @@ function omitFieldErrors(prev: ByopFieldErrors, fields?: readonly ("label" | "co
   return next;
 }
 
+function getVerdictBadge(report: ContainerGradeResponse): { readonly label: string; readonly className: string } {
+  if (report.timedOut) {
+    return { label: "TIMEOUT", className: "badge badge-warn mono" };
+  }
+  if (!report.online) {
+    return { label: "GRADER OFFLINE", className: "badge badge-fail mono" };
+  }
+  if (!report.ok) {
+    return { label: "ERROR", className: "badge badge-fail mono" };
+  }
+  if (report.passed) {
+    return { label: "PASS", className: "badge badge-ok mono" };
+  }
+  return { label: "FAIL", className: "badge badge-fail mono" };
+}
+
 export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForScenario }: ByopViewProps) {
   const idBase = useId();
   const submitFn = useServerFn(gradeSubmissionFn);
+  const checkHealthFn = useServerFn(checkGraderHealthFn);
+  const downloadStarterFn = useServerFn(downloadStarterArchiveFn);
 
   const [hydrated, setHydrated] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [downloadingStarter, setDownloadingStarter] = useState(false);
+  const [starterError, setStarterError] = useState<string | null>(null);
+  const [health, setHealth] = useState<GraderHealthSnapshot | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
 
   const labelInputRef = useRef<HTMLInputElement | null>(null);
   const contentInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -83,22 +212,72 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const mountedRef = useRef(true);
   const latestRevisionRef = useRef(state.draftRevision);
   const fileLoadTokenRef = useRef(0);
+  const healthRequestIdRef = useRef(0);
   const handledFocusTickRef = useRef(state.errorFocusTick);
 
   latestRevisionRef.current = state.draftRevision;
 
   useEffect(() => {
+    const rep = state.report;
+    if (rep === null || !rep.online || rep.runtime === null || rep.runtime.length === 0) {
+      return;
+    }
+    const verifiedRuntime = rep.runtime;
+    const verifiedImage = rep.image;
+    healthRequestIdRef.current += 1;
+    setCheckingHealth(false);
+    setHealth((prev) => {
+      if (prev?.online) {
+        return prev;
+      }
+      return {
+        online: true,
+        runtime: verifiedRuntime,
+        image: verifiedImage !== null && verifiedImage.length > 0 ? verifiedImage : "unknown",
+        scenarios: [rep.scenario],
+        graderOrigin: prev?.graderOrigin ?? DEFAULT_GRADER_URL,
+      };
+    });
+  }, [state.report]);
+
+  const refreshHealth = useCallback(async (): Promise<void> => {
+    const reqId = healthRequestIdRef.current + 1;
+    healthRequestIdRef.current = reqId;
+    setCheckingHealth(true);
+    try {
+      const snapshot = await checkHealthFn();
+      if (!mountedRef.current || healthRequestIdRef.current !== reqId) {
+        return;
+      }
+      setHealth(snapshot);
+    } catch (error) {
+      if (!mountedRef.current || healthRequestIdRef.current !== reqId) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Could not check local grader health.";
+      setHealth({
+        online: false,
+        error: message,
+        startCommand: START_GRADER_COMMAND,
+        graderOrigin: DEFAULT_GRADER_URL,
+      });
+    } finally {
+      if (mountedRef.current && healthRequestIdRef.current === reqId) {
+        setCheckingHealth(false);
+      }
+    }
+  }, [checkHealthFn]);
+
+  useEffect(() => {
     mountedRef.current = true;
     setHydrated(true);
-    const activeScenarioId = scenario.id;
+    void refreshHealth();
     return () => {
       mountedRef.current = false;
       fileLoadTokenRef.current += 1;
-      onUpdateStateForScenario(activeScenarioId, (prev) =>
-        prev.inFlightRequestId === null ? prev : { ...prev, inFlightRequestId: null },
-      );
+      healthRequestIdRef.current += 1;
     };
-  }, [scenario.id, onUpdateStateForScenario]);
+  }, [scenario.id, refreshHealth]);
 
   useEffect(() => {
     if (state.errorFocusTick === 0) {
@@ -119,7 +298,9 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   }, [state.errorFocusTick, state.errorFocusTarget]);
 
   const isPending = state.inFlightRequestId !== null;
-  const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool);
+  const graderOrigin = health?.graderOrigin ?? DEFAULT_GRADER_URL;
+  const starterFixFile = getStarterFileName(scenario.id);
+  const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin);
   const isReportStale =
     state.report !== null && (state.reportRevision === null || state.reportRevision !== state.draftRevision);
 
@@ -143,9 +324,33 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     });
   }
 
-  function handleDownloadTar(): void {
-    const bytes = buildStarterTar(scenario);
-    triggerBlobDownload(bytes, `proofrig-${scenario.id.toLowerCase()}-authoring-pack.tar`, "application/x-tar");
+  async function handleDownloadStarter(): Promise<void> {
+    if (!hydrated || downloadingStarter) return;
+    setDownloadingStarter(true);
+    setStarterError(null);
+    try {
+      const result = await downloadStarterFn({ data: { scenarioId: scenario.id } });
+      if (!result.ok) {
+        if (mountedRef.current) {
+          setStarterError(result.error);
+          if (!result.online) {
+            void refreshHealth();
+          }
+        }
+        return;
+      }
+      const bytes = base64ToBytes(result.base64);
+      triggerBlobDownload(bytes, result.filename, "application/gzip");
+    } catch (error) {
+      if (mountedRef.current) {
+        const message = error instanceof Error ? error.message : "Starter archive download failed.";
+        setStarterError(message);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDownloadingStarter(false);
+      }
+    }
   }
 
   function handleDownloadPublicProbes(): void {
@@ -167,7 +372,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
     setFileError(null);
     if (file.size > MAX_SUBMISSION_BYTES) {
-      setFileError("Selected file exceeds the 64 KB UTF-8 byte limit.");
+      setFileError("Selected file exceeds the 256 KiB UTF-8 byte limit.");
       return;
     }
 
@@ -177,7 +382,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         return;
       }
       if (buf.byteLength > MAX_SUBMISSION_BYTES) {
-        setFileError("Selected file exceeds the 64 KB UTF-8 byte limit.");
+        setFileError("Selected file exceeds the 256 KiB UTF-8 byte limit.");
         return;
       }
       let decoded: string;
@@ -185,6 +390,10 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         decoded = strictUtf8Decoder.decode(buf);
       } catch {
         setFileError("Selected file is not valid UTF-8 text.");
+        return;
+      }
+      if (decoded.includes("\0")) {
+        setFileError("Selected file contains NUL bytes.");
         return;
       }
 
@@ -195,7 +404,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         return {
           ...prev,
           content: decoded,
-          label: file.name.slice(0, 80),
+          label: Array.from(file.name).slice(0, MAX_LABEL_CHARS).join(""),
           draftRevision: prev.draftRevision + 1,
           inFlightRequestId: null,
           fieldErrors: {},
@@ -211,24 +420,19 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     }
   }
 
-  function handleLoadSample(nextKind: SubmissionKind, variant: "starter" | "passing"): void {
-    if (nextKind === "patch_diff") {
+  function handleLoadSpecSample(variant: "starter" | "complete"): void {
+    const slug = scenario.id.toLowerCase().replace("-", "");
+    if (variant === "complete") {
       bumpRevision({
-        kind: nextKind,
-        content: scenario.samplePatchDiff,
-        label: `${scenario.code.toLowerCase()}-sample-patch`,
-      });
-    } else if (variant === "passing") {
-      bumpRevision({
-        kind: nextKind,
+        kind: "spec",
         content: scenario.samplePassingSpecPy,
-        label: `${scenario.code.toLowerCase()}-complete-spec`,
+        label: `${slug}-complete-spec`,
       });
     } else {
       bumpRevision({
-        kind: nextKind,
+        kind: "spec",
         content: scenario.sampleStarterSpecPy,
-        label: `${scenario.code.toLowerCase()}-starter-spec`,
+        label: `${slug}-starter-spec`,
       });
     }
     setFileError(null);
@@ -286,34 +490,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
     try {
       const result = await submitFn({ data: parsed.data });
-      if (result.status === "validation_error") {
-        const errorFocusTarget: ByopErrorFocusTarget =
-          result.fieldErrors.label !== undefined
-            ? "label"
-            : result.fieldErrors.content !== undefined
-              ? "content"
-              : null;
-        onUpdateStateForScenario(submittedScenarioId, (prev) => {
-          if (prev.draftRevision !== submittedRevision || prev.inFlightRequestId !== requestId) {
-            return prev;
-          }
-          return {
-            ...prev,
-            inFlightRequestId: null,
-            report: null,
-            reportRevision: null,
-            fieldErrors: {
-              ...(result.fieldErrors.label !== undefined ? { label: result.fieldErrors.label } : {}),
-              ...(result.fieldErrors.content !== undefined ? { content: result.fieldErrors.content } : {}),
-              form: result.errors[0] ?? "Submission failed format validation.",
-            },
-            errorFocusTarget,
-            errorFocusTick: prev.errorFocusTick + 1,
-          };
-        });
-        return;
-      }
-
       onUpdateStateForScenario(submittedScenarioId, (prev) => {
         if (prev.draftRevision !== submittedRevision || prev.inFlightRequestId !== requestId) {
           return prev;
@@ -328,8 +504,30 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           errorFocusTick: 0,
         };
       });
+      if (mountedRef.current) {
+        if (result.online && result.runtime !== null && result.runtime.length > 0) {
+          const verifiedRuntime = result.runtime;
+          const verifiedImage = result.image;
+          healthRequestIdRef.current += 1;
+          setCheckingHealth(false);
+          setHealth((prev) => ({
+            online: true,
+            runtime: verifiedRuntime,
+            image:
+              verifiedImage !== null && verifiedImage.length > 0
+                ? verifiedImage
+                : prev?.online
+                  ? prev.image
+                  : "unknown",
+            scenarios: prev?.online ? prev.scenarios : [result.scenario],
+            graderOrigin: prev?.graderOrigin ?? DEFAULT_GRADER_URL,
+          }));
+        } else if (!result.online) {
+          void refreshHealth();
+        }
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Preview check request failed.";
+      const message = error instanceof Error ? error.message : "Container grade request failed.";
       onUpdateStateForScenario(submittedScenarioId, (prev) => {
         if (prev.draftRevision !== submittedRevision || prev.inFlightRequestId !== requestId) {
           return prev;
@@ -341,7 +539,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           reportRevision: null,
           fieldErrors: { form: message },
           errorFocusTarget: null,
-          errorFocusTick: prev.errorFocusTick + 1,
+          errorFocusTick: 1 + prev.errorFocusTick,
         };
       });
     }
@@ -352,36 +550,95 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     state.fieldErrors.content !== undefined ||
     state.fieldErrors.form !== undefined;
   const contentBytes = utf8ByteLength(state.content);
+  const verdictBadge = state.report !== null ? getVerdictBadge(state.report) : null;
 
   return (
     <div className="byop-stack">
+      <section className="panel grader-status-panel" aria-labelledby={`${idBase}-status-heading`}>
+        <div className="grader-status-row">
+          <div className="grader-status-info">
+            <h2 id={`${idBase}-status-heading`} className="grader-status-title">
+              Container grader status
+            </h2>
+            {health === null ? (
+              <div className="grader-status-meta">
+                <span className="badge badge-neutral mono">CHECKING</span>
+                <span className="muted-sm mono">Probing {graderOrigin}/api/health</span>
+              </div>
+            ) : health.online ? (
+              <div className="grader-status-meta">
+                <span className="badge badge-ok mono">ONLINE</span>
+                <span className="mono grader-status-text">
+                  {health.runtime} · {shortImageName(health.image)} · offline
+                </span>
+              </div>
+            ) : (
+              <div className="grader-status-meta">
+                <span className="badge badge-fail mono">OFFLINE</span>
+                <span className="muted-sm">{health.error}</span>
+                <span className="grader-start-cmd">
+                  <code className="mono">{health.startCommand}</code>
+                  <CopyButton
+                    text={health.startCommand}
+                    label="Copy command"
+                    accessibleLabel="Copy command to start local grader API"
+                  />
+                </span>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-compact"
+            disabled={!hydrated || checkingHealth}
+            onClick={() => {
+              void refreshHealth();
+            }}
+          >
+            {checkingHealth ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+      </section>
+
       <div className="byop-top-grid">
         <section className="panel" aria-labelledby={`${idBase}-starter-heading`}>
           <div className="panel-head">
             <div>
               <h2 id={`${idBase}-starter-heading`} className="panel-title">
-                Offline authoring pack
+                Step 1: Get runnable starter repo
               </h2>
               <p className="panel-subtitle">
-                Work locally with your own coding agent. Zero browser API keys are collected or stored.
+                Download the Python repository for {scenario.code} and edit it with your local agent.
               </p>
             </div>
             <span className="badge badge-neutral mono">{scenario.code}</span>
           </div>
 
           <p className="byop-prose">
-            Download an offline spec and diff pack containing <code>README.md</code>, <code>pr_buggy.diff</code>,{" "}
-            <code>spec.py</code>, and <code>public_probes.json</code>. Hidden mutant classifications are excluded.
+            The archive includes runnable unit tests, <code>{starterFixFile}</code>, and the scenario README. Hidden
+            grader classifications stay inside the container runner.
           </p>
 
           <div className="download-actions">
-            <button type="button" className="btn btn-primary" onClick={handleDownloadTar}>
-              Download authoring pack (.tar)
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!hydrated || downloadingStarter}
+              onClick={() => {
+                void handleDownloadStarter();
+              }}
+            >
+              {downloadingStarter ? "Downloading starter..." : "Download starter repo (.tar.gz)"}
             </button>
             <button type="button" className="btn btn-secondary" onClick={handleDownloadPublicProbes}>
               Download public probes (.json)
             </button>
           </div>
+          {starterError !== null ? (
+            <p role="alert" className="callout callout-fail">
+              {starterError}
+            </p>
+          ) : null}
 
           <div className="cli-block-wrap">
             <div className="cli-toolbar">
@@ -408,7 +665,12 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                 accessibleLabel={`Copy ${state.agentTool} commands`}
               />
             </div>
-            <pre className="cli-pre mono" tabIndex={0}>
+            <pre
+              className="cli-pre mono"
+              role="region"
+              aria-label={`CLI workflow commands for ${state.agentTool}`}
+              tabIndex={0}
+            >
               <code>{cliCommand}</code>
             </pre>
           </div>
@@ -418,17 +680,12 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           <div className="panel-head">
             <div>
               <h2 id={`${idBase}-submit-heading`} className="panel-title">
-                Static signal preview
+                Step 2: Execute submission in offline container
               </h2>
-              <p className="panel-subtitle">Checks text patterns against recorded {scenario.code} results.</p>
+              <p className="panel-subtitle">Runs Python inside a network-disabled OCI container on this machine.</p>
             </div>
-            <span className="badge badge-warn mono">NOT EXECUTED</span>
+            <span className="badge badge-neutral mono">OFFLINE OCI</span>
           </div>
-
-          <p className="callout callout-neutral byop-mode-note">
-            This preview checks your text for invariant patterns and compares them with recorded results. It does not
-            execute your code.
-          </p>
 
           <form
             method="post"
@@ -453,9 +710,9 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                   <input
                     type="radio"
                     name="submissionKind"
-                    value="spec_py"
-                    checked={state.kind === "spec_py"}
-                    onChange={() => bumpRevision({ kind: "spec_py" }, ["content", "form"])}
+                    value="spec"
+                    checked={state.kind === "spec"}
+                    onChange={() => bumpRevision({ kind: "spec" }, ["content", "form"])}
                   />
                   <span>Invariant spec (spec.py)</span>
                 </label>
@@ -463,11 +720,11 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                   <input
                     type="radio"
                     name="submissionKind"
-                    value="patch_diff"
-                    checked={state.kind === "patch_diff"}
-                    onChange={() => bumpRevision({ kind: "patch_diff" }, ["content", "form"])}
+                    value="fix"
+                    checked={state.kind === "fix"}
+                    onChange={() => bumpRevision({ kind: "fix" }, ["content", "form"])}
                   />
-                  <span>Fix patch (unified diff)</span>
+                  <span>Service fix (checkout.py / scheduler.py / fanout.py)</span>
                 </label>
               </div>
             </fieldset>
@@ -502,29 +759,22 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
             <div className="field-group">
               <div className="textarea-head">
                 <label htmlFor={`${idBase}-content`} className="field-label">
-                  {state.kind === "spec_py" ? "Python invariant spec" : "Unified diff patch"}
+                  {state.kind === "spec" ? "Python invariant spec (spec.py)" : `Python service fix (${starterFixFile})`}
                 </label>
                 <div className="sample-btn-row">
                   <button
                     type="button"
                     className="btn btn-link btn-compact"
-                    onClick={() => handleLoadSample("spec_py", "starter")}
+                    onClick={() => handleLoadSpecSample("starter")}
                   >
-                    Load starter
+                    Load starter spec
                   </button>
                   <button
                     type="button"
                     className="btn btn-link btn-compact"
-                    onClick={() => handleLoadSample("spec_py", "passing")}
+                    onClick={() => handleLoadSpecSample("complete")}
                   >
-                    Load complete
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-link btn-compact"
-                    onClick={() => handleLoadSample("patch_diff", "passing")}
-                  >
-                    Load patch
+                    Load complete spec
                   </button>
                 </div>
               </div>
@@ -548,8 +798,8 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                 onChange={(e) => bumpRevision({ content: e.target.value }, ["content", "form"])}
               />
               <span id={`${idBase}-content-help`} className="muted-sm mono">
-                {contentBytes} / {MAX_SUBMISSION_BYTES} UTF-8 bytes. Specs must define <code>def spec(t)</code> or{" "}
-                <code>def check(t)</code>. Patches must have valid hunk headers.
+                {contentBytes} / {MAX_SUBMISSION_BYTES} UTF-8 bytes. Specs define <code>def spec(t)</code> or{" "}
+                <code>def check(t)</code>. Fixes define the starter service class in <code>{starterFixFile}</code>.
               </span>
               {state.fieldErrors.content !== undefined ? (
                 <span id={`${idBase}-content-err`} className="field-error">
@@ -560,12 +810,12 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
             <div className="file-load-row">
               <label htmlFor={`${idBase}-file`} className="field-label">
-                Load local file (.py, .diff, .patch, .txt)
+                Upload local Python file (.py)
               </label>
               <input
                 id={`${idBase}-file`}
                 type="file"
-                accept=".py,.diff,.patch,.txt"
+                accept=".py"
                 aria-invalid={fileError !== null ? "true" : "false"}
                 aria-describedby={fileError !== null ? `${idBase}-file-err` : undefined}
                 className="file-input"
@@ -582,126 +832,190 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
             <div className="builder-actions">
               <button type="submit" className="btn btn-primary" disabled={!hydrated || isPending}>
-                {isPending ? "Checking patterns..." : "Run static signal preview"}
+                {isPending ? "Running in container..." : "Run in offline container"}
               </button>
             </div>
             <noscript>
               <p className="muted-sm">
-                Enable JavaScript to run the static signal preview. Submission stays disabled without JavaScript so
-                draft contents are never sent in a query string.
+                Enable JavaScript to execute submissions against the local grader API. Draft code is never placed in a
+                query string.
               </p>
             </noscript>
           </form>
         </section>
       </div>
 
-      {state.report !== null ? (
+      {state.report !== null && verdictBadge !== null ? (
         <section className="panel" aria-labelledby={`${idBase}-report-heading`} role="status" aria-live="polite">
           <div className="panel-head">
             <div>
               <h2 id={`${idBase}-report-heading`} className="panel-title">
-                Static signal preview report: {state.report.submissionLabel}
+                Step 3: Container verdict
               </h2>
               <p className="panel-subtitle mono">
-                {state.report.scenarioId} · {state.report.kind} · {state.report.contentByteLength} bytes · revision{" "}
-                {state.reportRevision ?? 0} · {state.report.submittedAtIso}
+                scenario: {state.report.scenario} · kind: {state.report.submissionKind} · runtime:{" "}
+                {state.report.runtime ?? "unavailable"} · image: {state.report.image ?? "n/a"} · wall_time_ms:{" "}
+                {state.report.wallTimeMs === null ? "n/a" : state.report.wallTimeMs.toFixed(1)}
               </p>
             </div>
             <div className="panel-meta-row">
               {isReportStale ? <span className="badge badge-warn mono">STALE DRAFT</span> : null}
-              <span className="badge badge-neutral mono">{state.report.executionStatus}</span>
+              <span className={verdictBadge.className}>{verdictBadge.label}</span>
             </div>
           </div>
 
           {isReportStale ? (
             <p className="callout callout-warn">
-              <span className="badge badge-warn mono">STALE</span> You edited the draft after this preview ran. Submit
-              again to refresh signals and simulated matrix coverage.
+              <span className="badge badge-warn mono">STALE</span> You edited the draft after this container run
+              finished. Submit again to refresh the verdict.
             </p>
           ) : null}
 
-          <p className="callout callout-neutral">{state.report.modeNotice}</p>
-
-          <div className="report-grid">
-            <div>
-              <h3 className="arch-subhead">Detected invariant signals ({state.report.detectedRuleIds.length})</h3>
-              {state.report.detectedRuleIds.length === 0 ? (
-                <p className="muted-sm">No matching patterns detected.</p>
-              ) : (
-                <ul className="signal-list mono">
-                  {state.report.detectedRuleIds.map((id) => (
-                    <li key={id}>
-                      <span className="badge badge-ok mono">SEEN</span> {id}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-            <div>
-              <h3 className="arch-subhead">Missing invariant signals ({state.report.missingRuleIds.length})</h3>
-              {state.report.missingRuleIds.length === 0 ? (
-                <p className="muted-sm">Every configured invariant pattern appeared in the text.</p>
-              ) : (
-                <ul className="signal-list mono">
-                  {state.report.missingRuleIds.map((id) => (
-                    <li key={id}>
-                      <span className="badge badge-fail mono">MISS</span> {id}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-
-          <div className="sim-coverage-section">
-            <h3 className="arch-subhead">Simulated matrix coverage from detected patterns (not executed)</h3>
-            <div className="grade-summary-bar tray">
-              <div className="grade-stat">
-                <span className="reading-label">Simulated defects caught</span>
-                <span className="grade-num mono">
-                  {state.report.simulatedCoverage.defectsCaught}/{state.report.simulatedCoverage.defectsTotal}
-                </span>
+          {!state.report.online && !state.report.timedOut ? (
+            <div className="callout callout-fail verdict-error-box">
+              <p className="verdict-error-text">{state.report.error ?? "Local grader API is offline."}</p>
+              <div className="grader-start-cmd">
+                <code className="mono">{START_GRADER_COMMAND}</code>
+                <CopyButton
+                  text={START_GRADER_COMMAND}
+                  label="Copy command"
+                  accessibleLabel="Copy command to start local grader API"
+                />
               </div>
-              <div className="grade-stat">
-                <span className="reading-label">Simulated valid accepted</span>
-                <span className="grade-num mono">
-                  {state.report.simulatedCoverage.validAccepted}/{state.report.simulatedCoverage.validTotal}
-                </span>
+            </div>
+          ) : state.report.error !== null ? (
+            <p className="callout callout-fail verdict-error-text">{state.report.error}</p>
+          ) : null}
+
+          {state.report.report?.kind === "spec" ? (
+            <>
+              <div className="grade-summary-bar tray verdict-summary">
+                <div className="grade-stat">
+                  <span className="reading-label">Defects caught</span>
+                  <span className="grade-num mono">
+                    {state.report.report.defects_caught}/{state.report.report.defects_total}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">Valid accepted</span>
+                  <span className="grade-num mono">
+                    {state.report.report.valid_accepted}/{state.report.report.valid_total}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">
+                    {pluralize(state.report.report.false_approvals.length, "False approval", "False approvals")}
+                  </span>
+                  <span
+                    className={`grade-num mono ${state.report.report.false_approvals.length > 0 ? "text-fail" : ""}`}
+                  >
+                    {state.report.report.false_approvals.length}
+                  </span>
+                </div>
+                <div className="grade-stat">
+                  <span className="reading-label">
+                    {pluralize(state.report.report.false_rejections.length, "False rejection", "False rejections")}
+                  </span>
+                  <span
+                    className={`grade-num mono ${state.report.report.false_rejections.length > 0 ? "text-fail" : ""}`}
+                  >
+                    {state.report.report.false_rejections.length}
+                  </span>
+                </div>
               </div>
-              <div className="grade-stat">
-                <span className="reading-label">
-                  {pluralize(
-                    state.report.simulatedCoverage.falseApprovals.length,
-                    "Simulated false approval",
-                    "Simulated false approvals",
+
+              <div className="report-grid verdict-lists">
+                <div>
+                  <h3 className="arch-subhead">False approvals ({state.report.report.false_approvals.length})</h3>
+                  {state.report.report.false_approvals.length === 0 ? (
+                    <p className="muted-sm">None. Every defective mutant was rejected.</p>
+                  ) : (
+                    <ul className="signal-list mono">
+                      {state.report.report.false_approvals.map((name) => (
+                        <li key={name}>
+                          <span className="badge badge-fail mono">MISS</span> {name}
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                </span>
-                <span
-                  className={`grade-num mono ${state.report.simulatedCoverage.falseApprovals.length > 0 ? "text-fail" : ""}`}
-                >
-                  {state.report.simulatedCoverage.falseApprovals.length === 0
-                    ? "0"
-                    : state.report.simulatedCoverage.falseApprovals.join(", ")}
-                </span>
+                </div>
+                <div>
+                  <h3 className="arch-subhead">False rejections ({state.report.report.false_rejections.length})</h3>
+                  {state.report.report.false_rejections.length === 0 ? (
+                    <p className="muted-sm">None. Every valid implementation passed.</p>
+                  ) : (
+                    <ul className="signal-list mono">
+                      {state.report.report.false_rejections.map((name) => (
+                        <li key={name}>
+                          <span className="badge badge-warn mono">REJECT</span> {name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               </div>
-              <div className="grade-stat">
-                <span className="reading-label">Ground-truth leakage scan</span>
-                <span className={`grade-num mono ${state.report.leakageViolation ? "text-fail" : ""}`}>
-                  {state.report.leakageViolation ? "FLAGGED" : "CLEAR"}
-                </span>
-              </div>
-            </div>
-          </div>
+            </>
+          ) : null}
 
-          {state.report.diagnostics.length > 0 ? (
-            <div className="tray report-diagnostics">
-              <h3 className="arch-subhead">Diagnostics</h3>
-              <ul>
-                {state.report.diagnostics.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
+          {state.report.report?.kind === "fix" ? (
+            <div className="verdict-fix-section">
+              {state.report.report.implementation !== undefined ? (
+                <p className="byop-prose mono">Implementation: {state.report.report.implementation}</p>
+              ) : null}
+              <div className="table-wrapper">
+                <table className="data-table matrix-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Schedule</th>
+                      <th scope="col">Result</th>
+                      {getFixMetricColumns(state.report.scenario).map((col) => (
+                        <th key={col.label} scope="col" className="num-col">
+                          {col.label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.report.report.schedules.map((sched) => {
+                      const metricCols = getFixMetricColumns(state.report?.scenario ?? "pr01");
+                      const failedChecks = getFailedInvariantNames(sched);
+                      const telemetry = sched.telemetry ?? {};
+                      return (
+                        <tr key={sched.schedule} className={sched.passed ? undefined : "row-exception"}>
+                          <th scope="row" className="sched-cell mono">
+                            <span>{sched.schedule}</span>
+                            {failedChecks.length > 0 ? (
+                              <div className="muted-sm">Failed: {failedChecks.join(", ")}</div>
+                            ) : null}
+                          </th>
+                          <td data-label="Result">
+                            <span className={sched.passed ? "badge badge-ok mono" : "badge badge-fail mono"}>
+                              {sched.passed ? "PASS" : "FAIL"}
+                            </span>
+                          </td>
+                          {metricCols.map((col) => (
+                            <td key={col.label} data-label={col.label} className="num-col mono">
+                              {col.format(telemetry)}
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
+          ) : null}
+
+          {state.report.stderrTail.length > 0 ? (
+            <details className="stderr-details">
+              <summary className="stderr-summary mono">
+                stderr_tail{state.report.stderrTruncated ? " (truncated)" : ""}
+              </summary>
+              <pre className="cli-pre mono" role="region" aria-label="Container stderr output" tabIndex={0}>
+                <code>{state.report.stderrTail}</code>
+              </pre>
+            </details>
           ) : null}
         </section>
       ) : null}

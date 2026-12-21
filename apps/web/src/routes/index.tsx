@@ -44,8 +44,8 @@ function createInitialByopState(): Record<ScenarioId, ByopScenarioState> {
   return {
     "PR-01": {
       agentTool: "claude",
-      kind: "spec_py",
-      label: "pr-01-local-spec",
+      kind: "spec",
+      label: "pr01-starter-spec",
       content: SCENARIO_BY_ID["PR-01"].sampleStarterSpecPy,
       draftRevision: 0,
       inFlightRequestId: null,
@@ -57,8 +57,8 @@ function createInitialByopState(): Record<ScenarioId, ByopScenarioState> {
     },
     "PR-02": {
       agentTool: "claude",
-      kind: "spec_py",
-      label: "pr-02-local-spec",
+      kind: "spec",
+      label: "pr02-starter-spec",
       content: SCENARIO_BY_ID["PR-02"].sampleStarterSpecPy,
       draftRevision: 0,
       inFlightRequestId: null,
@@ -70,8 +70,8 @@ function createInitialByopState(): Record<ScenarioId, ByopScenarioState> {
     },
     "PR-03": {
       agentTool: "claude",
-      kind: "spec_py",
-      label: "pr-03-local-spec",
+      kind: "spec",
+      label: "pr03-starter-spec",
       content: SCENARIO_BY_ID["PR-03"].sampleStarterSpecPy,
       draftRevision: 0,
       inFlightRequestId: null,
@@ -158,7 +158,7 @@ function ProofRigHomePage() {
               <circle cx="13.5" cy="12.5" r="2" fill="#1d4ed8" />
             </svg>
             <span className="brand-name">ProofRig</span>
-            <span className="brand-meta mono">v1.0 local preview</span>
+            <span className="brand-meta mono">v1.0 local</span>
           </Link>
 
           <nav className="top-nav" aria-label="Workspace view">
@@ -313,7 +313,7 @@ function ProofRigHomePage() {
 
       <footer className="app-footer">
         <div className="footer-inner">
-          <span>ProofRig. Zero browser API keys. Local preview only.</span>
+          <span>ProofRig. Zero browser API keys. Local offline container grader.</span>
           <span className="mono">{formatFooterSummary()}</span>
         </div>
       </footer>

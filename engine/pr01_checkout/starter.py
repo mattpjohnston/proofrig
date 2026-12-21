@@ -207,7 +207,7 @@ if __name__ == "__main__":
 """
 
 FORBIDDEN_LEAKAGE_TOKENS = (
-    "M0_buggy_ai_pr",
+    "M0_",
     "M1_",
     "M2_",
     "M3_",
@@ -222,6 +222,8 @@ FORBIDDEN_LEAKAGE_TOKENS = (
     "crash_restart",
     "payment_outbox",
     "saga_journal",
+    "Ablation_",
+    "Complete_Durable_Spec",
 )
 
 
@@ -258,11 +260,6 @@ def export_starter_repo(dest: Path) -> None:
     """Write the standalone checkout service, development benchmark and tests."""
     source = Path(__file__).parent
     db = (source / "db.py").read_text(encoding="utf-8")
-    # Keep the original orders definition but omit all subsequent schema statements.
-    start = db.index("CREATE TABLE IF NOT EXISTS orders")
-    end = db.index(";", start) + 1
-    closing_quotes = db.index('"""', end)
-    db = db[:end] + db[db.rindex("\n", end, closing_quotes) :]
     files = {
         "README.md": _README,
         "db.py": db.replace(" for PR-01", ""),

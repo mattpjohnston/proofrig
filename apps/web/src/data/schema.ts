@@ -103,11 +103,6 @@ export interface MetricPredicate {
   readonly scheduleScope?: "all" | "standard_only" | "withheld_only";
 }
 
-export interface SignalMatcher {
-  readonly pattern: string;
-  readonly flags?: string;
-}
-
 export interface InvariantRule {
   readonly id: string;
   readonly label: string;
@@ -118,8 +113,6 @@ export interface InvariantRule {
   readonly gatedScheduleId?: string;
   readonly predicates: readonly MetricPredicate[];
   readonly relaxedPredicates?: readonly MetricPredicate[];
-  readonly signalMatchers: readonly SignalMatcher[];
-  readonly bypassSensitive?: boolean;
 }
 
 export interface ThresholdConfig {

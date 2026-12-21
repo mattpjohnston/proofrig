@@ -10,7 +10,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -417,6 +417,38 @@ def grade_spec_across_mutants(
         false_approvals=tuple(false_approvals),
         false_rejections=tuple(false_rejections),
     )
+
+
+def export_replay_fixture() -> dict[str, Any]:
+    """Run all PR-01 implementations and return JSON-compatible telemetry and ablation data."""
+    schedules = (make_visible_schedule(), make_withheld_schedule())
+    runs_by_impl: dict[str, list[GradedRun]] = {}
+    for cls in ALL_IMPLEMENTATIONS:
+        impl_runs = [run_blackbox_workload(cls, sched) for sched in schedules]
+        impl_runs.append(run_crash_restart_workload(cls))
+        runs_by_impl[impl_runs[0].impl_name] = impl_runs
+
+    specs: tuple[tuple[str, LearnerSpec], ...] = (
+        ("Ablation_NoSLA", spec_ablation_no_sla),
+        ("Ablation_NoDupCheck", spec_ablation_no_dup),
+        ("Ablation_NoChargeMatch", spec_ablation_no_charge_match),
+        ("Ablation_NoCrashRestart", spec_ablation_no_crash_restart),
+        ("Complete_Durable_Spec", spec_complete_durable),
+    )
+    reports = {name: asdict(grade_spec_across_mutants(name, fn, runs_by_impl)) for name, fn in specs}
+    matrix = {
+        impl_name: {run.telemetry.schedule_name: asdict(run.telemetry) for run in runs}
+        for impl_name, runs in runs_by_impl.items()
+    }
+    return {
+        "scenario": "pr01",
+        "mutant_telemetry_matrix": matrix,
+        "ablation_report": reports,
+        "architecture_comparison": {
+            "V1_outbox": matrix["V1_outbox"],
+            "V2_async_saga": matrix["V2_async_saga"],
+        },
+    }
 
 
 def main() -> None:

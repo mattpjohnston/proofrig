@@ -66,12 +66,65 @@ def _select_submitted_subclass(
     raise ValueError(f"Fix submission for {label} must define a {base_cls.__name__} subclass in the submitted module.")
 
 
+def _select_standalone_or_subclass(
+    module: ModuleType,
+    *,
+    base_cls: type[Any],
+    explicit_names: tuple[str, ...],
+    required_method: str,
+    label: str,
+) -> type[Any]:
+    """Accept a subclass of `base_cls` OR a standalone starter class defining `required_method`."""
+    try:
+        return _select_submitted_subclass(
+            module,
+            base_cls=base_cls,
+            explicit_names=explicit_names,
+            label=label,
+        )
+    except ValueError:
+        pass
+
+    for name in explicit_names:
+        explicit = getattr(module, name, None)
+        if (
+            isinstance(explicit, type)
+            and explicit.__module__ == module.__name__
+            and callable(getattr(explicit, required_method, None))
+        ):
+            return explicit
+
+    raise ValueError(f"Fix submission for {label} must define {explicit_names[0]!r} or a {base_cls.__name__} subclass.")
+
+
+def _install_pr01_starter_shims(pr01_impl: ModuleType) -> None:
+    """Allow standalone PR-01 starter `checkout.py` files to import `db`, `stripe_mock`, and `service_base`."""
+    pr01_db = importlib.import_module("engine.pr01_checkout.db")
+    pr01_stripe = importlib.import_module("engine.pr01_checkout.stripe_mock")
+    sys.modules["db"] = pr01_db
+    sys.modules["stripe_mock"] = pr01_stripe
+
+    service_base = ModuleType("service_base")
+    service_base.__dict__["BoundedSqlitePool"] = pr01_db.BoundedSqlitePool
+    for attr in (
+        "CheckoutService",
+        "CheckoutHttpServer",
+        "_BacklogHttpServer",
+        "_stripe_post_charge",
+        "_stripe_lookup_charges",
+    ):
+        service_base.__dict__[attr] = getattr(pr01_impl, attr)
+    sys.modules["service_base"] = service_base
+
+
 def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     pr01_grader = importlib.import_module("engine.pr01_checkout.grader")
     pr01_impl = importlib.import_module("engine.pr01_checkout.implementations")
     checkout_base = pr01_impl.CheckoutService
 
     schedules = (pr01_grader.make_visible_schedule(), pr01_grader.make_withheld_schedule())
+    if submission_kind == "fix":
+        _install_pr01_starter_shims(pr01_impl)
     module = _load_module(submission_path, "proofrig_learner_submission")
 
     if submission_kind == "spec":
@@ -104,12 +157,21 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             },
         }
 
-    candidate_cls = _select_submitted_subclass(
+    raw_cls = _select_submitted_subclass(
         module,
         base_cls=checkout_base,
-        explicit_names=("LearnerCheckoutService",),
+        explicit_names=("LearnerCheckoutService", "CheckoutApp"),
         label="pr01",
     )
+    if hasattr(raw_cls, "expected_safe"):
+        candidate_cls: type[Any] = raw_cls
+    else:
+
+        class _StandaloneCheckoutAdapter(raw_cls):  # type: ignore[misc]
+            name = getattr(raw_cls, "name", raw_cls.__name__)
+            expected_safe = True
+
+        candidate_cls = _StandaloneCheckoutAdapter
 
     runs = [pr01_grader.run_blackbox_workload(candidate_cls, sched) for sched in schedules]
     runs.append(pr01_grader.run_crash_restart_workload(candidate_cls))
@@ -139,10 +201,13 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
 
 def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     pr02_grader = importlib.import_module("engine.pr02_llm_batcher.grader")
+    pr02_kv = importlib.import_module("engine.pr02_llm_batcher.kv_cache")
     pr02_sched = importlib.import_module("engine.pr02_llm_batcher.scheduler")
     pr02_workload = importlib.import_module("engine.pr02_llm_batcher.workload")
     sched_base = pr02_sched.Scheduler
 
+    if submission_kind == "fix":
+        sys.modules["kv_cache"] = pr02_kv
     module = _load_module(submission_path, "proofrig_learner_submission")
 
     if submission_kind == "spec":
@@ -163,10 +228,11 @@ def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             },
         }
 
-    candidate_cls = _select_submitted_subclass(
+    candidate_cls = _select_standalone_or_subclass(
         module,
         base_cls=sched_base,
         explicit_names=("LearnerScheduler", "Scheduler"),
+        required_method="run",
         label="pr02",
     )
 
@@ -200,9 +266,15 @@ def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
 def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     pr03_grader = importlib.import_module("engine.pr03_checkpoint_fanout.grader")
     pr03_impl = importlib.import_module("engine.pr03_checkpoint_fanout.implementations")
+    pr03_fabric = importlib.import_module("engine.pr03_checkpoint_fanout.fabric")
+    pr03_resources = importlib.import_module("engine.pr03_checkpoint_fanout.resources")
     fanout_base = pr03_impl.FanoutImplementation
 
+    if submission_kind == "fix":
+        sys.modules["fabric"] = pr03_fabric
+        sys.modules["resources"] = pr03_resources
     module = _load_module(submission_path, "proofrig_learner_submission")
+
     if submission_kind == "spec":
         raw_spec = _extract_spec_fn(module)
 
@@ -226,12 +298,41 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             },
         }
 
-    candidate_cls = _select_submitted_subclass(
+    raw_cls = _select_standalone_or_subclass(
         module,
         base_cls=fanout_base,
         explicit_names=("LearnerFanout", "CheckpointFanout"),
+        required_method="run",
         label="pr03",
     )
+
+    if issubclass(raw_cls, fanout_base):
+        candidate_cls: type[Any] = raw_cls
+    else:
+
+        class _StandaloneFanoutAdapter(fanout_base):  # type: ignore[misc]
+            name = getattr(raw_cls, "name", raw_cls.__name__)
+            expected_safe = True
+
+            def run(self, manifest: Any, worker_ids: Any, fabric: Any, resources: Any) -> Any:
+                try:
+                    out = raw_cls().run(manifest, worker_ids, fabric, resources)
+                    return pr03_impl.FanoutOutcome(
+                        completed_nodes=out.completed_nodes,
+                        crashed_nodes=out.crashed_nodes,
+                        deadlocked_nodes=out.deadlocked_nodes,
+                        elapsed_ms=out.elapsed_ms,
+                    )
+                except pr03_fabric.NodeCrashError:
+                    return pr03_impl.FanoutOutcome(
+                        completed_nodes=frozenset(),
+                        crashed_nodes=frozenset(worker_ids),
+                        deadlocked_nodes=frozenset(),
+                        elapsed_ms=fabric.trusted_phase_end_ms(),
+                    )
+
+        candidate_cls = _StandaloneFanoutAdapter
+
     schedules = (
         pr03_grader.make_visible_dev_schedule(),
         pr03_grader.make_withheld_bandwidth_straggler_schedule(),

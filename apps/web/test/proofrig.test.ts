@@ -1,10 +1,8 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO, SCENARIOS } from "../src/data/scenarios";
-import { buildStarterTar, getCliWorkflowCommand } from "../src/lib/bundle";
+import { getCliWorkflowCommand, getStarterDownloadFilename, getStarterDownloadUrl } from "../src/lib/bundle";
 import {
   FixtureValidationError,
   getDefaultSelection,
@@ -14,7 +12,158 @@ import {
   validateScenarioFixture,
   validateUnifiedDiffText,
 } from "../src/lib/grading";
-import { MAX_SUBMISSION_BYTES, SubmissionInputSchema, evaluateLocalPreviewSubmission } from "../src/lib/submission";
+import {
+  GRADE_TIMEOUT_MS,
+  HEALTH_TIMEOUT_MS,
+  MAX_SUBMISSION_BYTES,
+  STARTER_TIMEOUT_MS,
+  START_GRADER_COMMAND,
+  SubmissionInputSchema,
+  base64ToBytes,
+  fetchGraderHealth,
+  fetchStarterArchive,
+  submitToGraderApi,
+  type FetchLike,
+} from "../src/lib/submission";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function parseJsonBody(init?: RequestInit): unknown {
+  if (typeof init?.body !== "string") {
+    throw new Error("Expected string JSON request body.");
+  }
+  return JSON.parse(init.body) as unknown;
+}
+
+const healthOnlineFetch: FetchLike = async (url, init) => {
+  expect(url).toBe("http://127.0.0.1:8787/api/health");
+  expect(init?.method).toBe("GET");
+  return jsonResponse({
+    ok: true,
+    executionMode: "container-sandbox",
+    runtime: "podman",
+    image: "docker.io/library/python:3.14-slim",
+    scenarios: ["pr01", "pr02", "pr03"],
+  });
+};
+
+const healthUnavailableFetch: FetchLike = async () =>
+  jsonResponse({ ok: false, error: "No supported container runtime found." }, 503);
+
+const networkOfflineFetch: FetchLike = async () => {
+  throw new TypeError("fetch failed");
+};
+
+const specPassFetch: FetchLike = async (url, init) => {
+  expect(url).toBe("http://127.0.0.1:8787/api/grade");
+  expect(init?.method).toBe("POST");
+  expect(parseJsonBody(init)).toEqual({
+    scenario: "pr02",
+    kind: "spec",
+    source: PR02_SCENARIO.samplePassingSpecPy,
+    label: "pr02-complete",
+  });
+  return jsonResponse({
+    scenario: "pr02",
+    submission_kind: "spec",
+    runtime: "podman",
+    image: "docker.io/library/python:3.14-slim",
+    container_name: "proofrig-grade-abc",
+    ok: true,
+    passed: true,
+    timed_out: false,
+    exit_code: 0,
+    wall_time_ms: 612.4,
+    report: {
+      scenario: "pr02",
+      kind: "spec",
+      passed: true,
+      consistent: true,
+      defects_caught: 11,
+      defects_total: 11,
+      valid_accepted: 2,
+      valid_total: 2,
+      false_approvals: [],
+      false_rejections: [],
+    },
+    error: null,
+    stderr_tail: "",
+    stderr_truncated: false,
+    executionMode: "container-sandbox",
+    label: "pr02-complete",
+  });
+};
+
+const fixFailFetch: FetchLike = async (_url, init) => {
+  expect(parseJsonBody(init)).toMatchObject({
+    scenario: "pr01",
+    kind: "fix",
+  });
+  return jsonResponse({
+    scenario: "pr01",
+    submission_kind: "fix",
+    runtime: "podman",
+    image: "docker.io/library/python:3.14-slim",
+    container_name: "proofrig-grade-def",
+    ok: true,
+    passed: false,
+    timed_out: false,
+    exit_code: 0,
+    wall_time_ms: 941.2,
+    report: {
+      scenario: "pr01",
+      kind: "fix",
+      implementation: "CheckoutApp",
+      schedules: [
+        {
+          schedule: "visible_dev",
+          passed: false,
+          telemetry: {
+            total_orders: 24,
+            p99_ms: 1055.1,
+            pool_timeouts: 14,
+            http_5xx: 14,
+            duplicate_charges: 2,
+            orphaned_paid_charges: 0,
+            verified_paid_matches: 8,
+          },
+        },
+      ],
+    },
+    error: null,
+    stderr_tail: "debug line from container",
+    stderr_truncated: true,
+  });
+};
+
+const busy503Fetch: FetchLike = async () =>
+  jsonResponse({ ok: false, error: "Grader container slots are busy. Retry in a few seconds." }, 503);
+
+function stalledBody(contentType: string): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never enqueue or close to simulate a stalled response body.
+      },
+    }),
+    { status: 200, headers: { "Content-Type": contentType } },
+  );
+}
+
+const brokenStreamFetch: FetchLike = async () =>
+  new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new TypeError("stream reset"));
+      },
+    }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
 
 describe("PR-01 grading parity with engine/pr01_checkout/grader.py", () => {
   it("catches 8/8 defects and accepts 2/2 valid architectures with complete spec", () => {
@@ -202,25 +351,7 @@ describe("Fixture validation and fail-closed grading", () => {
     expect(validateScenarioFixture(noValid).some((msg) => msg.includes("valid implementation"))).toBe(true);
   });
 
-  it("rejects empty/universal signal matchers, invalid schedule gates, empty metric checks, and bad predicate targets", () => {
-    const emptyMatcherArray = {
-      ...PR01_SCENARIO,
-      invariants: PR01_SCENARIO.invariants.map((rule, idx) => (idx === 0 ? { ...rule, signalMatchers: [] } : rule)),
-    };
-    expect(validateScenarioFixture(emptyMatcherArray).some((msg) => msg.includes("at least one signal matcher"))).toBe(
-      true,
-    );
-
-    for (const badPattern of ["", "   ", "(?:)", ".*", "a*", ".+", "[\\s\\S]+", "\\S+", "\\b\\w+\\.\\w+\\b"]) {
-      const badMatcher = {
-        ...PR01_SCENARIO,
-        invariants: PR01_SCENARIO.invariants.map((rule, idx) =>
-          idx === 0 ? { ...rule, signalMatchers: [{ pattern: badPattern }] } : rule,
-        ),
-      };
-      expect(validateScenarioFixture(badMatcher).length, `pattern "${badPattern}"`).toBeGreaterThan(0);
-    }
-
+  it("rejects invalid schedule gates, empty metric checks, and bad predicate targets", () => {
     const missingGateId = {
       ...PR01_SCENARIO,
       invariants: PR01_SCENARIO.invariants.map((rule) => {
@@ -290,7 +421,6 @@ describe("Fixture validation and fail-closed grading", () => {
     const trailingGarbage = "--- a/file.py\n+++ b/file.py\n@@ -1,1 +1,1 @@\n-old\n+new\nunexpected_extra\n";
     expect(validateUnifiedDiffText(trailingGarbage).length).toBeGreaterThan(0);
 
-    // Body lines literally starting with "--- " or "+++ " inside hunk counts must parse cleanly.
     const trickyBody = [
       "--- a/doc.txt",
       "+++ b/doc.txt",
@@ -345,21 +475,29 @@ describe("Fixture validation and fail-closed grading", () => {
   });
 });
 
-describe("Submission schema strictness and static signal preview", () => {
+describe("SubmissionInputSchema strict validation", () => {
   it("rejects extra unknown keys and preserves raw input without trimming", () => {
     const extraKey = SubmissionInputSchema.safeParse({
       scenarioId: "PR-01",
-      kind: "spec_py",
+      kind: "spec",
       label: "my-spec",
       content: PR01_SCENARIO.samplePassingSpecPy,
       unexpected: true,
     });
     expect(extraKey.success).toBe(false);
 
+    const legacyKind = SubmissionInputSchema.safeParse({
+      scenarioId: "PR-01",
+      kind: "spec_py",
+      label: "legacy",
+      content: PR01_SCENARIO.samplePassingSpecPy,
+    });
+    expect(legacyKind.success).toBe(false);
+
     const untrimmed = `  ${PR01_SCENARIO.samplePassingSpecPy}  `;
     const parsed = SubmissionInputSchema.safeParse({
       scenarioId: "PR-01",
-      kind: "spec_py",
+      kind: "spec",
       label: "  padded label  ",
       content: untrimmed,
     });
@@ -370,175 +508,453 @@ describe("Submission schema strictness and static signal preview", () => {
     }
   });
 
-  it("enforces UTF-8 byte limits instead of UTF-16 code unit length", () => {
-    // 20,000 four-byte emoji chars = 40,000 UTF-16 units (< 65,536) but 80,000 UTF-8 bytes (> 65,536).
-    const multiByte = `def spec(t):\n    # ${"🚀".repeat(20_000)}\n    return True\n`;
+  it("enforces 256 KiB UTF-8 byte ceiling instead of UTF-16 code unit length", () => {
+    // 70,000 four-byte emoji chars = 140,000 UTF-16 units (< 262,144) but 280,000 UTF-8 bytes (> 262,144).
+    const multiByte = `def spec(t):\n    # ${"🚀".repeat(70_000)}\n    return True\n`;
     expect(multiByte.length).toBeLessThan(MAX_SUBMISSION_BYTES);
     const parsed = SubmissionInputSchema.safeParse({
       scenarioId: "PR-01",
-      kind: "spec_py",
+      kind: "spec",
       label: "utf8-check",
       content: multiByte,
     });
     expect(parsed.success).toBe(false);
   });
 
-  it("counts non-whitespace Unicode code points when enforcing the minimum content rule", () => {
+  it("enforces 20 non-whitespace code points, 1..120 label chars, and NUL byte rejection", () => {
     const mostlyWhitespace = `abcde${" ".repeat(30)}`;
-    const parsedSpaces = SubmissionInputSchema.safeParse({
-      scenarioId: "PR-01",
-      kind: "spec_py",
-      label: "spaces-check",
-      content: mostlyWhitespace,
-    });
-    expect(parsedSpaces.success).toBe(false);
+    expect(
+      SubmissionInputSchema.safeParse({
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "spaces-check",
+        content: mostlyWhitespace,
+      }).success,
+    ).toBe(false);
 
     // 10 supplementary Unicode chars = 20 UTF-16 code units, only 10 code points.
     const tenSupplementaryChars = "🚀".repeat(10);
     expect(tenSupplementaryChars.length).toBe(20);
-    const parsedEmoji = SubmissionInputSchema.safeParse({
-      scenarioId: "PR-01",
-      kind: "spec_py",
-      label: "codepoint-check",
-      content: tenSupplementaryChars,
-    });
-    expect(parsedEmoji.success).toBe(false);
+    expect(
+      SubmissionInputSchema.safeParse({
+        scenarioId: "PR-01",
+        kind: "fix",
+        label: "codepoint-check",
+        content: tenSupplementaryChars,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SubmissionInputSchema.safeParse({
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "nul-check",
+        content: `${PR01_SCENARIO.sampleStarterSpecPy}\0`,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SubmissionInputSchema.safeParse({
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "a".repeat(121),
+        content: PR01_SCENARIO.sampleStarterSpecPy,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SubmissionInputSchema.safeParse({
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "   ",
+        content: PR01_SCENARIO.sampleStarterSpecPy,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("Real grader HTTP client helpers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it("does not credit deleted invariant checks in unified diff patch submissions", () => {
-    const deletingPatch = [
-      "--- a/engine/pr01_checkout/service.py",
-      "+++ b/engine/pr01_checkout/service.py",
-      "@@ -10,2 +10,2 @@ class CheckoutService:",
-      "-    if duplicate_charges > 0:",
-      "-        return False",
-      "+    # stripped check",
-      "+    return True",
-      "",
-    ].join("\n");
-    const result = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "patch_diff",
-      label: "delete-check",
-      content: deletingPatch,
+  it("reports online and offline states from fetchGraderHealth", async () => {
+    const online = await fetchGraderHealth("http://127.0.0.1:8787/", healthOnlineFetch);
+    expect(online).toEqual({
+      online: true,
+      runtime: "podman",
+      image: "docker.io/library/python:3.14-slim",
+      scenarios: ["pr01", "pr02", "pr03"],
     });
-    expect(result.status).toBe("preview_completed");
-    if (result.status === "preview_completed") {
-      expect(result.detectedRuleIds).not.toContain("no_duplicates");
-      expect(result.missingRuleIds).toContain("no_duplicates");
+
+    const unavailable = await fetchGraderHealth("http://127.0.0.1:8787", healthUnavailableFetch);
+    expect(unavailable).toEqual({
+      online: false,
+      error: "No supported container runtime found.",
+      startCommand: START_GRADER_COMMAND,
+    });
+
+    const offline = await fetchGraderHealth("http://127.0.0.1:8787", networkOfflineFetch);
+    expect(offline.online).toBe(false);
+    if (!offline.online) {
+      expect(offline.startCommand).toBe(START_GRADER_COMMAND);
+      expect(offline.error).toContain(START_GRADER_COMMAND);
     }
   });
 
-  it("returns validation_error for invalid spec or malformed patch instead of simulated grade", () => {
-    const missingFn = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "spec_py",
-      label: "bad-spec",
-      content: "x = 1\ny = 2\nz = x + y\nprint(z)\n",
+  it("parses real spec pass, real fix fail, HTTP 503, and network offline errors in submitToGraderApi", async () => {
+    const specPass = await submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-02",
+        kind: "spec",
+        label: "pr02-complete",
+        content: PR02_SCENARIO.samplePassingSpecPy,
+      },
+      specPassFetch,
+    );
+    expect(specPass).toEqual({
+      online: true,
+      ok: true,
+      passed: true,
+      timedOut: false,
+      runtime: "podman",
+      image: "docker.io/library/python:3.14-slim",
+      wallTimeMs: 612.4,
+      scenario: "pr02",
+      submissionKind: "spec",
+      report: {
+        kind: "spec",
+        scenario: "pr02",
+        consistent: true,
+        defects_caught: 11,
+        defects_total: 11,
+        valid_accepted: 2,
+        valid_total: 2,
+        false_approvals: [],
+        false_rejections: [],
+      },
+      error: null,
+      stderrTail: "",
+      stderrTruncated: false,
     });
-    expect(missingFn.status).toBe("validation_error");
 
-    const badPatch = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "patch_diff",
-      label: "bad-patch",
-      content: "not a unified diff at all, just plain prose over twenty chars",
-    });
-    expect(badPatch.status).toBe("validation_error");
-
-    const mismatchedHunk = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "patch_diff",
-      label: "bad-hunk",
-      content: "--- a/x.py\n+++ b/x.py\n@@ -1,5 +1,5 @@\n+only_one_line\n",
-    });
-    expect(mismatchedHunk.status).toBe("validation_error");
-  });
-
-  it("returns NOT EXECUTED preview results and flags ground-truth leakage", () => {
-    for (const scenario of SCENARIOS) {
-      const expectedDefects = scenario.implementations.filter((impl) => !impl.expectedSafe).length;
-      const complete = evaluateLocalPreviewSubmission({
-        scenarioId: scenario.id,
-        kind: "spec_py",
-        label: `complete-${scenario.id}`,
-        content: scenario.samplePassingSpecPy,
-      });
-      expect(complete.status, scenario.id).toBe("preview_completed");
-      if (complete.status === "preview_completed") {
-        expect(complete.executionStatus, scenario.id).toBe("NOT EXECUTED");
-        expect(complete.missingRuleIds, scenario.id).toEqual([]);
-        expect(complete.simulatedCoverage.passed, scenario.id).toBe(true);
-        expect(complete.simulatedCoverage.defectsCaught, scenario.id).toBe(expectedDefects);
-        expect(complete.leakageViolation, scenario.id).toBe(false);
-      }
+    const fixFail = await submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-01",
+        kind: "fix",
+        label: "checkout.py",
+        content: "class CheckoutApp:\n    def checkout(self, order_id, amount_cents):\n        return 503, {}\n",
+      },
+      fixFailFetch,
+    );
+    expect(fixFail.online).toBe(true);
+    expect(fixFail.ok).toBe(true);
+    expect(fixFail.passed).toBe(false);
+    expect(fixFail.stderrTail).toBe("debug line from container");
+    expect(fixFail.stderrTruncated).toBe(true);
+    expect(fixFail.report?.kind).toBe("fix");
+    if (fixFail.report?.kind === "fix") {
+      expect(fixFail.report.schedules[0]?.schedule).toBe("visible_dev");
+      expect(fixFail.report.schedules[0]?.passed).toBe(false);
     }
 
-    const leaked = evaluateLocalPreviewSubmission({
-      scenarioId: "PR-01",
-      kind: "spec_py",
-      label: "leaked",
-      content: "def spec(t) -> bool:\n    return bool(t.expected_safe)\n",
+    const busy503 = await submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-03",
+        kind: "spec",
+        label: "busy",
+        content: PR03_SCENARIO.sampleStarterSpecPy,
+      },
+      busy503Fetch,
+    );
+    expect(busy503.online).toBe(true);
+    expect(busy503.ok).toBe(false);
+    expect(busy503.passed).toBe(false);
+    expect(busy503.timedOut).toBe(false);
+    expect(busy503.error).toBe("Grader container slots are busy. Retry in a few seconds.");
+
+    const networkErr = await submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-03",
+        kind: "spec",
+        label: "offline",
+        content: PR03_SCENARIO.sampleStarterSpecPy,
+      },
+      networkOfflineFetch,
+    );
+    expect(networkErr.online).toBe(false);
+    expect(networkErr.ok).toBe(false);
+    expect(networkErr.passed).toBe(false);
+    expect(networkErr.timedOut).toBe(false);
+    expect(networkErr.error).toContain(START_GRADER_COMMAND);
+  });
+
+  it("rejects ok: true responses with null, invalid, or mismatched scenario/kind reports", async () => {
+    const cases: readonly { readonly name: string; readonly payload: unknown }[] = [
+      {
+        name: "null report",
+        payload: {
+          scenario: "pr02",
+          submission_kind: "spec",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: null,
+        },
+      },
+      {
+        name: "mismatched outer scenario",
+        payload: {
+          scenario: "pr01",
+          submission_kind: "spec",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: {
+            kind: "spec",
+            scenario: "pr01",
+            defects_caught: 11,
+            defects_total: 11,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+        },
+      },
+      {
+        name: "missing report.scenario",
+        payload: {
+          scenario: "pr02",
+          submission_kind: "spec",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: {
+            kind: "spec",
+            defects_caught: 11,
+            defects_total: 11,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+        },
+      },
+      {
+        name: "mismatched report.scenario",
+        payload: {
+          scenario: "pr02",
+          submission_kind: "spec",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: {
+            kind: "spec",
+            scenario: "pr01",
+            defects_caught: 11,
+            defects_total: 11,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+        },
+      },
+      {
+        name: "mismatched outer submission_kind",
+        payload: {
+          scenario: "pr02",
+          submission_kind: "fix",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: {
+            kind: "spec",
+            scenario: "pr02",
+            defects_caught: 11,
+            defects_total: 11,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+        },
+      },
+      {
+        name: "mismatched report.kind",
+        payload: {
+          scenario: "pr02",
+          submission_kind: "spec",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          ok: true,
+          passed: true,
+          timed_out: false,
+          wall_time_ms: 100,
+          report: {
+            kind: "fix",
+            schedules: [],
+          },
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const result = await submitToGraderApi(
+        "http://127.0.0.1:8787",
+        {
+          scenarioId: "PR-02",
+          kind: "spec",
+          label: tc.name,
+          content: PR02_SCENARIO.samplePassingSpecPy,
+        },
+        async () => jsonResponse(tc.payload),
+      );
+      expect(result.online, tc.name).toBe(true);
+      expect(result.ok, tc.name).toBe(false);
+      expect(result.passed, tc.name).toBe(false);
+      expect(result.report, tc.name).toBeNull();
+      expect(result.error, tc.name).toBe("Invalid grader response payload.");
+    }
+  });
+
+  it("keeps timeout active through body reads and converts stream errors to structured results", async () => {
+    vi.useFakeTimers();
+
+    const healthPromise = fetchGraderHealth("http://127.0.0.1:8787", async () => stalledBody("application/json"));
+    await vi.advanceTimersByTimeAsync(HEALTH_TIMEOUT_MS);
+    const healthTimeout = await healthPromise;
+    expect(healthTimeout.online).toBe(false);
+    if (!healthTimeout.online) {
+      expect(healthTimeout.error).toContain("Timed out");
+    }
+
+    const gradePromise = submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "stalled-grade",
+        content: PR01_SCENARIO.samplePassingSpecPy,
+      },
+      async () => stalledBody("application/json"),
+    );
+    await vi.advanceTimersByTimeAsync(GRADE_TIMEOUT_MS);
+    const gradeTimeout = await gradePromise;
+    expect(gradeTimeout.online).toBe(false);
+    expect(gradeTimeout.ok).toBe(false);
+    expect(gradeTimeout.passed).toBe(false);
+    expect(gradeTimeout.timedOut).toBe(true);
+    expect(gradeTimeout.error).toContain("65s timeout");
+    expect(gradeTimeout.error).not.toContain(START_GRADER_COMMAND);
+
+    const starterPromise = fetchStarterArchive("http://127.0.0.1:8787", "PR-02", async () =>
+      stalledBody("application/gzip"),
+    );
+    await vi.advanceTimersByTimeAsync(STARTER_TIMEOUT_MS);
+    const starterTimeout = await starterPromise;
+    expect(starterTimeout.ok).toBe(false);
+    if (!starterTimeout.ok) {
+      expect(starterTimeout.online).toBe(false);
+      expect(starterTimeout.error).toContain("Timed out");
+    }
+
+    const streamErrHealth = await fetchGraderHealth("http://127.0.0.1:8787", brokenStreamFetch);
+    expect(streamErrHealth.online).toBe(false);
+    if (!streamErrHealth.online) {
+      expect(streamErrHealth.error).toContain("stream reset");
+    }
+
+    const streamErrGrade = await submitToGraderApi(
+      "http://127.0.0.1:8787",
+      {
+        scenarioId: "PR-01",
+        kind: "spec",
+        label: "stream-err",
+        content: PR01_SCENARIO.samplePassingSpecPy,
+      },
+      brokenStreamFetch,
+    );
+    expect(streamErrGrade.online).toBe(false);
+    expect(streamErrGrade.ok).toBe(false);
+    expect(streamErrGrade.timedOut).toBe(false);
+    expect(streamErrGrade.error).toContain("stream reset");
+  });
+
+  it("downloads starter archives as base64 and surfaces offline and HTTP errors", async () => {
+    const rawBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const ok = await fetchStarterArchive("http://127.0.0.1:8787/", "PR-02", async (url, init) => {
+      expect(url).toBe("http://127.0.0.1:8787/api/starters/pr02.tar.gz");
+      expect(init?.method).toBe("GET");
+      return new Response(rawBytes, { status: 200, headers: { "Content-Type": "application/gzip" } });
     });
-    expect(leaked.status).toBe("preview_completed");
-    if (leaked.status === "preview_completed") {
-      expect(leaked.leakageViolation).toBe(true);
-      expect(leaked.simulatedCoverage.defectsCaught).toBe(0);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.filename).toBe("proofrig-pr02-starter.tar.gz");
+      expect(Array.from(base64ToBytes(ok.base64))).toEqual(Array.from(rawBytes));
+    }
+
+    const missing = await fetchStarterArchive("http://127.0.0.1:8787", "PR-02", async () =>
+      jsonResponse({ ok: false, error: "Starter not found." }, 404),
+    );
+    expect(missing).toEqual({ ok: false, online: true, error: "Starter not found." });
+
+    const offline = await fetchStarterArchive("http://127.0.0.1:8787", "PR-02", networkOfflineFetch);
+    expect(offline.ok).toBe(false);
+    if (!offline.ok) {
+      expect(offline.online).toBe(false);
+      expect(offline.error).toContain(START_GRADER_COMMAND);
     }
   });
 });
 
-describe("Offline authoring pack POSIX tar archives", () => {
-  it("extracts cleanly with real system tar and excludes hidden mutant classifications", () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "proofrig-tar-test-"));
-    try {
-      for (const scenario of SCENARIOS) {
-        const tarBytes = buildStarterTar(scenario);
-        const tarPath = join(tempDir, `${scenario.id}.tar`);
-        const extractDir = join(tempDir, `extract-${scenario.id}`);
-        writeFileSync(tarPath, tarBytes);
+describe("Starter repository links and CLI workflow helpers", () => {
+  it("points downloads and CLI commands at the real grader API without cd-ing away", () => {
+    expect(getStarterDownloadUrl("http://127.0.0.1:8787/", "PR-01")).toBe(
+      "http://127.0.0.1:8787/api/starters/pr01.tar.gz",
+    );
+    expect(getStarterDownloadFilename("PR-02")).toBe("proofrig-pr02-starter.tar.gz");
 
-        const listed = execFileSync("tar", ["-tf", tarPath], { encoding: "utf8" }).trim().split("\n");
-        const prefix = `proofrig-${scenario.id.toLowerCase()}-authoring-pack`;
-        expect(listed).toEqual([
-          `${prefix}/README.md`,
-          `${prefix}/spec.py`,
-          `${prefix}/pr_buggy.diff`,
-          `${prefix}/public_probes.json`,
-        ]);
-
-        execFileSync("mkdir", ["-p", extractDir]);
-        execFileSync("tar", ["-xf", tarPath, "-C", extractDir]);
-
-        const diffText = readFileSync(join(extractDir, prefix, "pr_buggy.diff"), "utf8");
-        expect(validateUnifiedDiffText(diffText), `${scenario.id} archived diff`).toEqual([]);
-
-        const probesJson = readFileSync(join(extractDir, prefix, "public_probes.json"), "utf8");
-        expect(probesJson).not.toContain("expected_safe");
-        expect(probesJson).not.toContain("implementations");
-        expect(probesJson).not.toContain("shortMechanism");
-        expect(probesJson).not.toContain("postReplayNote");
-        for (const impl of scenario.implementations) {
-          expect(probesJson).not.toContain(impl.id);
-        }
-
-        const cmd = getCliWorkflowCommand(scenario.id, "claude");
-        expect(cmd).not.toContain("engine.pr01_checkout.grader");
-        expect(cmd).not.toContain("python3 -m engine.sandbox.cli");
-        expect(cmd).toContain("public_probes.json");
-        expect(cmd).toContain("web static signal preview");
-      }
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    const cmd = getCliWorkflowCommand("PR-02", "claude", "http://127.0.0.1:8787");
+    expect(cmd).toContain("python3 -m engine.cli init pr02");
+    expect(cmd).toContain("(cd proofrig-pr02 && python3 -m unittest discover -s tests -v)");
+    expect(cmd).toContain(
+      "python3 -m engine.cli grade --scenario pr02 --kind fix --file proofrig-pr02/scheduler.py --server http://127.0.0.1:8787",
+    );
+    expect(cmd).not.toMatch(/^cd proofrig-pr02$/m);
+    expect(cmd).not.toContain("static signal preview");
   });
 });
 
 describe("BYOP form transport safety", () => {
-  it("declares explicit POST method and guards submission until hydration", () => {
+  it("declares explicit POST method, routes starter downloads through the server fn, and guards submission until hydration", () => {
     const byopSource = readFileSync(join(process.cwd(), "src/components/ByopView.tsx"), "utf8");
     expect(byopSource).toContain('method="post"');
     expect(byopSource).toContain("disabled={!hydrated || isPending}");
+    expect(byopSource).toContain("downloadStarterArchiveFn");
+    expect(byopSource).not.toContain("getStarterDownloadUrl");
     expect(byopSource).toContain("<noscript>");
+    expect(byopSource).not.toContain("static-signal-preview");
+    expect(byopSource).not.toContain("buildStarterTar");
   });
 });

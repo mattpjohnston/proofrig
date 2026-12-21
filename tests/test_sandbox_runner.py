@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import unittest
 
@@ -78,12 +79,16 @@ def check(t):
 
 STDOUT_FLOOD_SPEC = """
 def check(t):
-    print("A" * 2_000_000)
+    print("A" * 2_000_000 + "TAIL_SENTINEL_XYZ")
     return False
 """
 
 HANG_SPEC = """
+import sys
 import time
+
+sys.stderr.write("HANG_WORKLOAD_STARTED\\n")
+sys.stderr.flush()
 
 def check(t):
     time.sleep(60)
@@ -98,12 +103,14 @@ class LearnerCheckoutService(SafeOutboxService):
     name = "learner_outbox_fix"
 """
 
-DEFECTIVE_PR01_FIX = """
-from engine.pr01_checkout.implementations import InMemoryReconLostOnCrashService
+IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX = """
+from engine.pr01_checkout.implementations import SafeOutboxService, InMemoryReconLostOnCrashService
+
+_ref = SafeOutboxService
 
 
-class LearnerCheckoutService(InMemoryReconLostOnCrashService):
-    name = "learner_ram_recon_buggy"
+class MyBuggyAttempt(InMemoryReconLostOnCrashService):
+    name = "my_buggy_attempt"
 """
 
 
@@ -164,7 +171,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
         assert result.ok, result
         assert not result.passed
 
-    def test_stdout_flood_is_bounded_without_host_failure(self) -> None:
+    def test_stdout_flood_retains_actual_tail_and_bounds_memory(self) -> None:
         result = grade_submission_in_sandbox(
             scenario="pr01",
             submission_kind="spec",
@@ -173,19 +180,22 @@ class SandboxRunnerContractTests(unittest.TestCase):
         )
         assert result.ok, result
         assert not result.passed
+        assert result.stderr_truncated
         assert len(result.stderr_tail) <= 2000
+        assert "TAIL_SENTINEL_XYZ" in result.stderr_tail
 
-    def test_timeout_kills_and_removes_container(self) -> None:
+    def test_timeout_kills_and_removes_specific_container(self) -> None:
         _, runtime_bin = detect_runtime()
         result = grade_submission_in_sandbox(
             scenario="pr01",
             submission_kind="spec",
             submission_source=HANG_SPEC,
-            config=SandboxConfig(timeout_sec=3.0),
+            config=SandboxConfig(timeout_sec=5.0, cleanup_timeout_sec=4.0),
         )
         assert not result.ok
         assert not result.passed
         assert result.timed_out
+        assert "HANG_WORKLOAD_STARTED" in result.stderr_tail
 
         ps = subprocess.run(
             [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
@@ -193,30 +203,35 @@ class SandboxRunnerContractTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        leaked = [line for line in ps.stdout.splitlines() if line.startswith("proofrig-grade-")]
-        assert leaked == []
+        assert result.container_name not in ps.stdout.splitlines()
 
-    def test_pr01_valid_and_defective_fix_submissions(self) -> None:
-        good = grade_submission_in_sandbox(
-            scenario="pr01",
-            submission_kind="fix",
-            submission_source=VALID_PR01_FIX,
-        )
-        assert good.ok, good
-        assert good.passed, good
-        assert len(good.report["schedules"]) == 3
+    def test_pr01_valid_fix_and_imported_class_isolation_under_strict_umask(self) -> None:
+        prev_umask = os.umask(0o077)
+        try:
+            good = grade_submission_in_sandbox(
+                scenario="pr01",
+                submission_kind="fix",
+                submission_source=VALID_PR01_FIX,
+            )
+            assert good.ok, good
+            assert good.passed, good
+            assert len(good.report["schedules"]) == 3
 
-        bad = grade_submission_in_sandbox(
-            scenario="pr01",
-            submission_kind="fix",
-            submission_source=DEFECTIVE_PR01_FIX,
-        )
-        assert bad.ok, bad
-        assert not bad.passed, bad
-        by_sched = {item["schedule"]: item["passed"] for item in bad.report["schedules"]}
-        assert by_sched["visible_dev"]
-        assert by_sched["withheld_eval"]
-        assert not by_sched["crash_restart"]
+            # Must grade locally-defined MyBuggyAttempt, NOT the imported SafeOutboxService.
+            bad = grade_submission_in_sandbox(
+                scenario="pr01",
+                submission_kind="fix",
+                submission_source=IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX,
+            )
+            assert bad.ok, bad
+            assert not bad.passed, bad
+            assert bad.report["implementation"] == "my_buggy_attempt"
+            by_sched = {item["schedule"]: item["passed"] for item in bad.report["schedules"]}
+            assert by_sched["visible_dev"]
+            assert by_sched["withheld_eval"]
+            assert not by_sched["crash_restart"]
+        finally:
+            os.umask(prev_umask)
 
     def test_validation_rejects_nul_bytes_and_bad_image(self) -> None:
         try:

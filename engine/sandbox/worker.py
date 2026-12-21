@@ -35,6 +35,38 @@ def _extract_spec_fn(module: ModuleType) -> Callable[[Any], bool]:
     raise ValueError("Spec submission must define a callable `check(telemetry) -> bool` (or `spec(telemetry)`).")
 
 
+def _select_submitted_subclass(
+    module: ModuleType,
+    *,
+    base_cls: type[Any],
+    explicit_names: tuple[str, ...],
+    label: str,
+) -> type[Any]:
+    """Select an explicitly named class or a unique locally-defined subclass (never an imported class)."""
+    for name in explicit_names:
+        explicit = getattr(module, name, None)
+        if isinstance(explicit, type) and issubclass(explicit, base_cls) and explicit.__module__ == module.__name__:
+            return explicit
+
+    local_candidates = [
+        obj
+        for obj in vars(module).values()
+        if isinstance(obj, type)
+        and issubclass(obj, base_cls)
+        and obj is not base_cls
+        and obj.__module__ == module.__name__
+    ]
+    if len(local_candidates) == 1:
+        return local_candidates[0]
+    if len(local_candidates) > 1:
+        names = ", ".join(sorted(c.__name__ for c in local_candidates))
+        raise ValueError(
+            f"Ambiguous {label} submission defines multiple subclasses ({names}); "
+            f"name the target class {explicit_names[0]!r}."
+        )
+    raise ValueError(f"Fix submission for {label} must define a {base_cls.__name__} subclass in the submitted module.")
+
+
 def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     # Prevent listen(5) SYN-backlog drops (+1000ms TCP RTO) under 18-thread bursts
     # inside fresh --network=none container namespaces.
@@ -76,17 +108,12 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             },
         }
 
-    candidate_cls: type[Any] | None = None
-    explicit = getattr(module, "LearnerCheckoutService", None)
-    if isinstance(explicit, type) and issubclass(explicit, checkout_base) and explicit is not checkout_base:
-        candidate_cls = explicit
-    else:
-        for obj in vars(module).values():
-            if isinstance(obj, type) and issubclass(obj, checkout_base) and obj is not checkout_base:
-                candidate_cls = obj
-                break
-    if candidate_cls is None:
-        raise ValueError("Fix submission for pr01 must define a CheckoutService subclass.")
+    candidate_cls = _select_submitted_subclass(
+        module,
+        base_cls=checkout_base,
+        explicit_names=("LearnerCheckoutService",),
+        label="pr01",
+    )
 
     runs = [pr01_grader.run_blackbox_workload(candidate_cls, sched) for sched in schedules]
     runs.append(pr01_grader.run_crash_restart_workload(candidate_cls))
@@ -140,17 +167,12 @@ def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             },
         }
 
-    candidate_cls: type[Any] | None = None
-    explicit = getattr(module, "LearnerScheduler", None) or getattr(module, "Scheduler", None)
-    if isinstance(explicit, type) and issubclass(explicit, sched_base):
-        candidate_cls = explicit
-    else:
-        for obj in vars(module).values():
-            if isinstance(obj, type) and issubclass(obj, sched_base) and obj is not sched_base:
-                candidate_cls = obj
-                break
-    if candidate_cls is None:
-        raise ValueError("Fix submission for pr02 must define a Scheduler class or subclass.")
+    candidate_cls = _select_submitted_subclass(
+        module,
+        base_cls=sched_base,
+        explicit_names=("LearnerScheduler", "Scheduler"),
+        label="pr02",
+    )
 
     schedule_results: list[dict[str, Any]] = []
     all_passed = True
@@ -181,25 +203,67 @@ def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
 
 def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     pr03_grader = importlib.import_module("engine.pr03_checkpoint_fanout.grader")
-    module = _load_module(submission_path, "proofrig_learner_submission")
+    pr03_impl = importlib.import_module("engine.pr03_checkpoint_fanout.implementations")
+    fanout_base = pr03_impl.FanoutImplementation
 
+    module = _load_module(submission_path, "proofrig_learner_submission")
     if submission_kind == "spec":
         raw_spec = _extract_spec_fn(module)
 
         def safe_spec(t: Any) -> bool:
             return bool(raw_spec(t))
 
-        grade_fn = getattr(pr03_grader, "grade_learner_spec", None)
-        if callable(grade_fn):
-            res = grade_fn(safe_spec)
-            return {"ok": True, "passed": bool(res["passed"]), "report": {"scenario": "pr03", "kind": "spec", **res}}
-        raise RuntimeError("PR-03 grader adapter not wired yet.")
+        runs_by_impl = pr03_grader.evaluate_all()
+        report = pr03_grader.grade_spec_across_mutants("learner_spec", safe_spec, runs_by_impl)
+        return {
+            "ok": True,
+            "passed": bool(report.passed),
+            "report": {
+                "scenario": "pr03",
+                "kind": "spec",
+                "defects_caught": report.defects_caught,
+                "defects_total": report.defects_total,
+                "valid_accepted": report.valid_accepted,
+                "valid_total": report.valid_total,
+                "false_approvals": list(report.false_approvals),
+                "false_rejections": list(report.false_rejections),
+            },
+        }
 
-    grade_fix = getattr(pr03_grader, "grade_learner_fix", None)
-    if callable(grade_fix):
-        res = grade_fix(module)
-        return {"ok": True, "passed": bool(res["passed"]), "report": {"scenario": "pr03", "kind": "fix", **res}}
-    raise RuntimeError("PR-03 fix grader adapter not wired yet.")
+    candidate_cls = _select_submitted_subclass(
+        module,
+        base_cls=fanout_base,
+        explicit_names=("LearnerFanout", "CheckpointFanout"),
+        label="pr03",
+    )
+    schedules = (
+        pr03_grader.make_visible_dev_schedule(),
+        pr03_grader.make_withheld_bandwidth_straggler_schedule(),
+        pr03_grader.make_withheld_crash_restart_schedule(),
+    )
+    schedule_results: list[dict[str, Any]] = []
+    all_passed = True
+    for sched in schedules:
+        run = pr03_grader.run_schedule(candidate_cls, sched)
+        sched_ok = bool(pr03_grader.spec_complete_fanout(run.telemetry))
+        all_passed = all_passed and sched_ok
+        schedule_results.append(
+            {
+                "schedule": run.telemetry.schedule_name,
+                "passed": sched_ok,
+                "telemetry": asdict(run.telemetry),
+            }
+        )
+    return {
+        "ok": True,
+        "passed": all_passed,
+        "report": {
+            "scenario": "pr03",
+            "kind": "fix",
+            "implementation": getattr(candidate_cls, "name", candidate_cls.__name__),
+            "schedules": schedule_results,
+        },
+    }
 
 
 def main() -> int:

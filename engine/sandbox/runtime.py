@@ -23,7 +23,9 @@ DEFAULT_IMAGE = "docker.io/library/python:3.14-slim"
 MAX_SUBMISSION_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 DEFAULT_TIMEOUT_SEC = 45.0
-CLEANUP_TIMEOUT_SEC = 10.0
+DEFAULT_CLEANUP_TIMEOUT_SEC = 5.0
+RUNTIME_PROBE_TIMEOUT_SEC = 10.0
+STDERR_TAIL_CHARS = 2000
 
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
@@ -45,9 +47,10 @@ class SandboxValidationError(ValueError):
 class SandboxConfig:
     """Hardened OCI execution configuration shared by Podman and Docker."""
 
-    runtime: RuntimeKind = "auto"
+    runtime: RuntimeKind | None = None
     image: str = DEFAULT_IMAGE
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
+    cleanup_timeout_sec: float = DEFAULT_CLEANUP_TIMEOUT_SEC
     memory_limit: str = "512m"
     cpus: str = "2"
     pids_limit: int = 256
@@ -63,6 +66,7 @@ class SandboxGradeResult:
     submission_kind: SubmissionKind
     runtime: str
     image: str
+    container_name: str
     ok: bool
     passed: bool
     timed_out: bool
@@ -71,10 +75,17 @@ class SandboxGradeResult:
     report: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     stderr_tail: str = ""
+    stderr_truncated: bool = False
 
 
 def _repo_engine_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def available_scenarios() -> tuple[ScenarioId, ...]:
+    """Return scenarios whose engine packages are installed in this checkout."""
+    engine_root = _repo_engine_root()
+    return tuple(sid for sid, pkg in _SCENARIO_PACKAGES.items() if (engine_root / pkg).is_dir())
 
 
 def is_selinux_enforcing() -> bool:
@@ -86,20 +97,48 @@ def is_selinux_enforcing() -> bool:
         return False
 
 
+def _runtime_is_ready(runtime_bin: str) -> bool:
+    """Bounded readiness check used only during automatic runtime discovery."""
+    try:
+        proc = subprocess.run(
+            [runtime_bin, "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=RUNTIME_PROBE_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def detect_runtime(choice: RuntimeKind | None = None) -> tuple[str, str]:
-    """Resolve an OCI CLI runtime binary (`podman` or `docker`)."""
-    raw = choice or os.environ.get("PROOFRIG_CONTAINER_RUNTIME", "auto").strip().lower()
+    """Resolve an OCI CLI runtime binary (`podman` or `docker`).
+
+    Precedence: explicit `choice` -> `PROOFRIG_CONTAINER_RUNTIME` env -> `"auto"`.
+    """
+    raw = choice if choice is not None else os.environ.get("PROOFRIG_CONTAINER_RUNTIME", "auto").strip().lower()
     if raw not in {"auto", "podman", "docker"}:
         raise SandboxValidationError(f"Unsupported container runtime: {raw!r}")
 
-    candidates = ("podman", "docker") if raw == "auto" else (raw,)
-    for name in candidates:
+    if raw != "auto":
+        resolved = shutil.which(raw)
+        if resolved is None:
+            raise SandboxError(f"Requested container runtime {raw!r} was not found on PATH.")
+        return raw, resolved
+
+    installed: list[tuple[str, str]] = []
+    for name in ("podman", "docker"):
         resolved = shutil.which(name)
         if resolved is not None:
-            return name, resolved
+            installed.append((name, resolved))
+            if _runtime_is_ready(resolved):
+                return name, resolved
 
-    joined = ", ".join(candidates)
-    raise SandboxError(f"No supported container runtime found on PATH (checked: {joined}).")
+    if installed:
+        names = ", ".join(name for name, _ in installed)
+        raise SandboxError(f"Installed container runtime(s) ({names}) are not operational.")
+    raise SandboxError("No supported container runtime found on PATH (checked: podman, docker).")
 
 
 def _validate_image(image: str) -> str:
@@ -146,7 +185,7 @@ def _stage_bundle(
     submission_kind: SubmissionKind,
     submission_source: str,
 ) -> None:
-    """Create a disposable read-only bundle for SELinux-safe container mounting."""
+    """Create a disposable read-only bundle with explicit umask-independent permissions."""
     engine_root = _repo_engine_root()
     pkg_name = _SCENARIO_PACKAGES[scenario]
     scenario_src = engine_root / pkg_name
@@ -155,7 +194,8 @@ def _stage_bundle(
 
     stage_root.chmod(0o755)
     staged_engine = stage_root / "engine"
-    staged_engine.mkdir(mode=0o755)
+    staged_engine.mkdir()
+    staged_engine.chmod(0o755)
     init_file = staged_engine / "__init__.py"
     init_file.write_text('"""Staged ProofRig sandbox engine."""\n', encoding="utf-8")
     init_file.chmod(0o644)
@@ -164,7 +204,8 @@ def _stage_bundle(
     _copy_clean_python_tree(scenario_src, staged_engine / pkg_name)
 
     submission_dir = stage_root / "submission"
-    submission_dir.mkdir(mode=0o755)
+    submission_dir.mkdir()
+    submission_dir.chmod(0o755)
     sub_file = submission_dir / ("spec.py" if submission_kind == "spec" else "fix.py")
     sub_file.write_text(submission_source, encoding="utf-8")
     sub_file.chmod(0o644)
@@ -232,9 +273,10 @@ def _build_container_args(
     ]
 
 
-def _read_bounded_stream(stream: Any, max_bytes: int, sink: list[bytes]) -> None:
-    """Drain a pipe while capping retained bytes in memory."""
+def _read_bounded_head(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool]]) -> None:
+    """Drain stdout while retaining only the first `max_bytes` bytes."""
     kept = bytearray()
+    truncated = False
     try:
         while True:
             chunk = stream.read(16384)
@@ -243,19 +285,44 @@ def _read_bounded_stream(stream: Any, max_bytes: int, sink: list[bytes]) -> None
             remaining = max_bytes - len(kept)
             if remaining > 0:
                 kept.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated = True
     finally:
         stream.close()
-    sink.append(bytes(kept))
+    sink.append((bytes(kept), truncated))
 
 
-def _force_remove_container(runtime_bin: str, container_name: str) -> None:
-    """Unconditionally force-remove a named container after exit or timeout."""
+def _read_bounded_tail(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool]]) -> None:
+    """Drain stderr while retaining a rolling tail of the final `max_bytes` bytes."""
+    kept = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(16384)
+            if not chunk:
+                break
+            if len(chunk) >= max_bytes:
+                kept = bytearray(chunk[-max_bytes:])
+                truncated = True
+            else:
+                kept.extend(chunk)
+                overflow = len(kept) - max_bytes
+                if overflow > 0:
+                    del kept[:overflow]
+                    truncated = True
+    finally:
+        stream.close()
+    sink.append((bytes(kept), truncated))
+
+
+def _force_remove_container(runtime_bin: str, container_name: str, timeout_sec: float) -> None:
+    """Force-remove a named container after a timeout or abnormal exit."""
     try:
         subprocess.run(
             [runtime_bin, "rm", "-f", container_name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=CLEANUP_TIMEOUT_SEC,
+            timeout=timeout_sec,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -268,12 +335,14 @@ def _execute_container(
     runtime_bin: str,
     container_name: str,
     timeout_sec: float,
+    cleanup_timeout_sec: float,
     max_output_bytes: int,
-) -> tuple[bool, int, str, str]:
-    """Run the container command with bounded stream readers and forced cleanup."""
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
+) -> tuple[bool, int, str, str, bool]:
+    """Run the container command with bounded stream readers and bounded teardown."""
+    stdout_sink: list[tuple[bytes, bool]] = []
+    stderr_sink: list[tuple[bytes, bool]] = []
     timed_out = False
+    removed = False
     exit_code = -1
 
     proc = subprocess.Popen(
@@ -286,13 +355,13 @@ def _execute_container(
     assert proc.stderr is not None
 
     t_out = threading.Thread(
-        target=_read_bounded_stream,
-        args=(proc.stdout, max_output_bytes, stdout_chunks),
+        target=_read_bounded_head,
+        args=(proc.stdout, max_output_bytes, stdout_sink),
         daemon=True,
     )
     t_err = threading.Thread(
-        target=_read_bounded_stream,
-        args=(proc.stderr, max_output_bytes, stderr_chunks),
+        target=_read_bounded_tail,
+        args=(proc.stderr, max_output_bytes, stderr_sink),
         daemon=True,
     )
     t_out.start()
@@ -302,20 +371,27 @@ def _execute_container(
             exit_code = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _force_remove_container(runtime_bin, container_name)
+            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+            removed = True
             proc.kill()
             try:
-                exit_code = proc.wait(timeout=5.0)
+                exit_code = proc.wait(timeout=min(cleanup_timeout_sec, 3.0))
             except subprocess.TimeoutExpired:
                 exit_code = -9
     finally:
-        _force_remove_container(runtime_bin, container_name)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+        if (timed_out or exit_code != 0) and not removed:
+            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+        t_out.join(timeout=1.5)
+        t_err.join(timeout=1.5)
 
-    raw_stdout = (stdout_chunks[0] if stdout_chunks else b"").decode("utf-8", errors="replace").strip()
-    raw_stderr = (stderr_chunks[0] if stderr_chunks else b"").decode("utf-8", errors="replace").strip()
-    return timed_out, exit_code, raw_stdout, raw_stderr[-2000:]
+    out_bytes, _ = stdout_sink[0] if stdout_sink else (b"", False)
+    err_bytes, err_truncated = stderr_sink[0] if stderr_sink else (b"", False)
+    raw_stdout = out_bytes.decode("utf-8", errors="replace").strip()
+    raw_stderr = err_bytes.decode("utf-8", errors="replace").strip()
+    if len(raw_stderr) > STDERR_TAIL_CHARS:
+        raw_stderr = raw_stderr[-STDERR_TAIL_CHARS:]
+        err_truncated = True
+    return timed_out, exit_code, raw_stdout, raw_stderr, err_truncated
 
 
 def _parse_worker_verdict(
@@ -324,11 +400,13 @@ def _parse_worker_verdict(
     submission_kind: SubmissionKind,
     runtime_name: str,
     image: str,
+    container_name: str,
     timed_out: bool,
     exit_code: int,
     wall_ms: float,
     raw_stdout: str,
     stderr_tail: str,
+    stderr_truncated: bool,
     timeout_sec: float,
 ) -> SandboxGradeResult:
     if timed_out:
@@ -337,6 +415,7 @@ def _parse_worker_verdict(
             submission_kind=submission_kind,
             runtime=runtime_name,
             image=image,
+            container_name=container_name,
             ok=False,
             passed=False,
             timed_out=True,
@@ -344,6 +423,7 @@ def _parse_worker_verdict(
             wall_time_ms=wall_ms,
             error=f"Sandbox execution exceeded {timeout_sec:.1f}s timeout.",
             stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
         )
 
     if not raw_stdout:
@@ -352,6 +432,7 @@ def _parse_worker_verdict(
             submission_kind=submission_kind,
             runtime=runtime_name,
             image=image,
+            container_name=container_name,
             ok=False,
             passed=False,
             timed_out=False,
@@ -359,6 +440,7 @@ def _parse_worker_verdict(
             wall_time_ms=wall_ms,
             error=f"Sandbox worker exited with code {exit_code} without JSON verdict.",
             stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
         )
 
     try:
@@ -369,6 +451,7 @@ def _parse_worker_verdict(
             submission_kind=submission_kind,
             runtime=runtime_name,
             image=image,
+            container_name=container_name,
             ok=False,
             passed=False,
             timed_out=False,
@@ -376,6 +459,7 @@ def _parse_worker_verdict(
             wall_time_ms=wall_ms,
             error=f"Malformed JSON from sandbox worker: {exc.msg}",
             stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
         )
 
     if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
@@ -384,6 +468,7 @@ def _parse_worker_verdict(
             submission_kind=submission_kind,
             runtime=runtime_name,
             image=image,
+            container_name=container_name,
             ok=False,
             passed=False,
             timed_out=False,
@@ -391,6 +476,7 @@ def _parse_worker_verdict(
             wall_time_ms=wall_ms,
             error="Sandbox worker JSON missing required 'ok' boolean.",
             stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
         )
 
     worker_ok = bool(payload["ok"])
@@ -405,6 +491,7 @@ def _parse_worker_verdict(
         submission_kind=submission_kind,
         runtime=runtime_name,
         image=image,
+        container_name=container_name,
         ok=worker_ok,
         passed=passed,
         timed_out=False,
@@ -413,6 +500,7 @@ def _parse_worker_verdict(
         report=report,
         error=error_str,
         stderr_tail=stderr_tail,
+        stderr_truncated=stderr_truncated,
     )
 
 
@@ -429,8 +517,8 @@ def grade_submission_in_sandbox(
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind not in {"spec", "fix"}:
         raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
-    if cfg.timeout_sec <= 0:
-        raise SandboxValidationError("timeout_sec must be positive.")
+    if cfg.timeout_sec <= 0 or cfg.cleanup_timeout_sec <= 0:
+        raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be positive.")
 
     validated_source = _validate_submission_source(submission_source)
     image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image))
@@ -454,11 +542,12 @@ def grade_submission_in_sandbox(
             config=cfg,
             selinux_enforcing=is_selinux_enforcing(),
         )
-        timed_out, exit_code, raw_stdout, stderr_tail = _execute_container(
+        timed_out, exit_code, raw_stdout, stderr_tail, stderr_truncated = _execute_container(
             cmd,
             runtime_bin=runtime_bin,
             container_name=container_name,
             timeout_sec=cfg.timeout_sec,
+            cleanup_timeout_sec=cfg.cleanup_timeout_sec,
             max_output_bytes=cfg.max_output_bytes,
         )
 
@@ -468,10 +557,12 @@ def grade_submission_in_sandbox(
         submission_kind=submission_kind,
         runtime_name=runtime_name,
         image=image,
+        container_name=container_name,
         timed_out=timed_out,
         exit_code=exit_code,
         wall_ms=wall_ms,
         raw_stdout=raw_stdout,
         stderr_tail=stderr_tail,
+        stderr_truncated=stderr_truncated,
         timeout_sec=cfg.timeout_sec,
     )

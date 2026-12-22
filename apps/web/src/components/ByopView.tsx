@@ -25,6 +25,7 @@ import {
   MAX_LABEL_CHARS,
   MAX_SUBMISSION_BYTES,
   START_GRADER_COMMAND,
+  toGraderScenarioSlug,
   SubmissionInputSchema,
   utf8ByteLength,
   type ContainerGradeResponse,
@@ -44,15 +45,18 @@ export interface ByopFieldErrors {
   readonly form?: string;
 }
 
-export interface ByopScenarioState {
-  readonly agentTool: LocalAgentTool;
-  readonly kind: SubmissionKind;
+interface Draft {
   readonly label: string;
   readonly content: string;
+}
+
+export interface ByopScenarioState extends Draft {
+  readonly agentTool: LocalAgentTool;
+  readonly kind: SubmissionKind;
+  readonly alternateDraft: Draft;
   readonly draftRevision: number;
   readonly inFlightRequestId: number | null;
-  readonly report: ContainerGradeResponse | null;
-  readonly reportRevision: number | null;
+  readonly report: (ContainerGradeResponse & { readonly draft: Draft }) | null;
   readonly fieldErrors: ByopFieldErrors;
   readonly errorFocusTarget: ByopErrorFocusTarget;
   readonly errorFocusTick: number;
@@ -210,6 +214,13 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const [health, setHealth] = useState<GraderHealthSnapshot | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
+  const reportHeading = useRef<HTMLHeadingElement>(null);
+  const previousReport = useRef(state.report);
+  useEffect(() => {
+    if (state.report && state.report !== previousReport.current) reportHeading.current?.focus();
+    previousReport.current = state.report;
+  }, [state.report]);
+
   const labelInputRef = useRef<HTMLInputElement | null>(null);
   const contentInputRef = useRef<HTMLTextAreaElement | null>(null);
   const errorSummaryRef = useRef<HTMLDivElement | null>(null);
@@ -308,10 +319,10 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const starterDownloadFilename = getStarterDownloadFilename(scenario.id);
   const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin);
   const isReportStale =
-    state.report !== null && (state.reportRevision === null || state.reportRevision !== state.draftRevision);
+    state.report !== null && (state.report.draft.label !== state.label || state.report.draft.content !== state.content);
 
   function bumpRevision(
-    patch: Partial<Pick<ByopScenarioState, "kind" | "label" | "content">>,
+    patch: Partial<Pick<ByopScenarioState, "kind" | "label" | "content" | "alternateDraft">>,
     clearFields?: readonly ("label" | "content" | "form")[],
   ): void {
     fileLoadTokenRef.current += 1;
@@ -438,8 +449,24 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     }
   }
 
+  function switchKind(kind: SubmissionKind) {
+    setFileError(null);
+    bumpRevision({
+      ...state.alternateDraft,
+      kind,
+      alternateDraft: { label: state.label, content: state.content },
+    });
+  }
+
   function handleLoadSpecSample(variant: "starter" | "complete"): void {
-    const slug = scenario.id.toLowerCase().replace("-", "");
+    if (
+      state.content !== scenario.sampleStarterSpecPy &&
+      state.content !== scenario.samplePassingSpecPy &&
+      state.content.trim() &&
+      !window.confirm("Replace your edits with the example?")
+    )
+      return;
+    const slug = toGraderScenarioSlug(scenario.id);
     if (variant === "complete") {
       bumpRevision({
         kind: "spec",
@@ -490,7 +517,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
               ...prev,
               inFlightRequestId: null,
               report: null,
-              reportRevision: null,
               fieldErrors: nextErrors,
               errorFocusTarget,
               errorFocusTick: prev.errorFocusTick + 1,
@@ -515,8 +541,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         return {
           ...prev,
           inFlightRequestId: null,
-          report: result,
-          reportRevision: submittedRevision,
+          report: { ...result, draft: parsed.data },
           fieldErrors: {},
           errorFocusTarget: null,
           errorFocusTick: 0,
@@ -554,7 +579,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           ...prev,
           inFlightRequestId: null,
           report: null,
-          reportRevision: null,
           fieldErrors: { form: message },
           errorFocusTarget: null,
           errorFocusTick: 1 + prev.errorFocusTick,
@@ -568,87 +592,33 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     state.fieldErrors.content !== undefined ||
     state.fieldErrors.form !== undefined;
   const contentBytes = utf8ByteLength(state.content);
-  const verdictBadge = state.report !== null ? getVerdictBadge(state.report) : null;
+  const verdictBadge = state.report?.submissionKind === state.kind ? getVerdictBadge(state.report) : null;
 
   return (
     <div className="byop-stack">
-      <section className="panel grader-status-panel" aria-labelledby={`${idBase}-status-heading`}>
-        <div className="grader-status-row">
-          <div className="grader-status-info">
-            <h2 id={`${idBase}-status-heading`} className="grader-status-title">
-              Container grader status
-            </h2>
-            {health === null ? (
-              <div className="grader-status-meta">
-                <span className="badge badge-neutral mono">CHECKING</span>
-                <span className="muted-sm mono">Probing {graderOrigin}/api/health</span>
-              </div>
-            ) : health.online ? (
-              <div className="grader-status-meta">
-                <span className="badge badge-ok mono">ONLINE</span>
-                <span className="mono grader-status-text">
-                  {health.runtime} · {shortImageName(health.image)} · offline
-                </span>
-              </div>
-            ) : (
-              <div className="grader-status-meta">
-                <span className="badge badge-fail mono">OFFLINE</span>
-                <span className="muted-sm">{health.error}</span>
-                <span className="grader-start-cmd">
-                  <code className="mono">{health.startCommand}</code>
-                  <CopyButton
-                    text={health.startCommand}
-                    label="Copy command"
-                    accessibleLabel="Copy command to start local grader API"
-                  />
-                </span>
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-compact"
-            disabled={!hydrated || checkingHealth}
-            onClick={() => {
-              void refreshHealth();
-            }}
-          >
-            {checkingHealth ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-      </section>
-
-      <div className="byop-top-grid">
-        <section className="panel" aria-labelledby={`${idBase}-starter-heading`}>
-          <div className="panel-head">
-            <div>
-              <h2 id={`${idBase}-starter-heading`} className="panel-title">
-                Step 1: Get runnable starter repo
-              </h2>
-              <p className="panel-subtitle">
-                Download the Python repository for {scenario.code} and edit it with your local agent.
-              </p>
-            </div>
-            <span className="badge badge-neutral mono">{scenario.code}</span>
-          </div>
-
-          <p className="byop-prose">
-            The archive includes runnable unit tests, <code>{starterFixFile}</code>, and the scenario README. Hidden
-            grader classifications stay inside the container runner.
+      <div className="spread challenge">
+        <div>
+          <h1 tabIndex={-1}>Try your own code</h1>
+          <p className="intro">
+            Write a Python check or fix <code>{starterFixFile}</code>. The local grader runs your file in a container
+            with no network access.
           </p>
-
+          <p className="hint">
+            Start with the sample here or download the project and its tests. Save your edits locally before reloading
+            this page.
+          </p>
           <div className="download-actions">
             <a
               href={starterDownloadPath}
               download={starterDownloadFilename}
-              className="btn btn-primary"
+              className="btn btn-secondary"
               aria-disabled={downloadingStarter ? "true" : undefined}
               onClick={handleStarterLinkClick}
             >
-              {downloadingStarter ? "Downloading starter..." : "Download starter repo (.tar.gz)"}
+              {downloadingStarter ? "Downloading starter..." : "Starter project (.tar.gz)"}
             </a>
             <button type="button" className="btn btn-secondary" onClick={handleDownloadPublicProbes}>
-              Download public probes (.json)
+              Evidence (.json)
             </button>
           </div>
           {starterError !== null ? (
@@ -657,53 +627,100 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
             </p>
           ) : null}
 
-          <div className="cli-block-wrap">
-            <div className="cli-toolbar">
-              <div className="cli-tool-switch" role="group" aria-label="Select local coding agent CLI">
-                {AGENT_TOOLS.map((tool) => {
-                  const isActive = state.agentTool === tool.id;
-                  return (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      className="btn btn-compact cli-tool-btn mono"
-                      aria-pressed={isActive}
-                      onClick={() => onUpdateStateForScenario(scenario.id, (prev) => ({ ...prev, agentTool: tool.id }))}
-                    >
-                      {isActive ? "✓ " : ""}
-                      {tool.label}
-                    </button>
-                  );
-                })}
+          <details className="disclosure">
+            <summary>Work with a coding agent</summary>
+            <p>Run these commands from the ProofRig repository.</p>
+            <div className="cli-block-wrap">
+              <div className="cli-toolbar">
+                <div className="cli-tool-switch" role="group" aria-label="Select local coding agent CLI">
+                  {AGENT_TOOLS.map((tool) => {
+                    const isActive = state.agentTool === tool.id;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        className="btn btn-compact cli-tool-btn mono"
+                        aria-pressed={isActive}
+                        onClick={() =>
+                          onUpdateStateForScenario(scenario.id, (prev) => ({ ...prev, agentTool: tool.id }))
+                        }
+                      >
+                        {isActive ? "✓ " : ""}
+                        {tool.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <CopyButton
+                  text={cliCommand}
+                  label="Copy commands"
+                  accessibleLabel={`Copy commands for ${state.agentTool}`}
+                />
               </div>
-              <CopyButton
-                text={cliCommand}
-                label="Copy commands"
-                accessibleLabel={`Copy ${state.agentTool} commands`}
-              />
+              <pre
+                className="cli-pre mono"
+                role="region"
+                aria-label={`CLI workflow commands for ${state.agentTool}`}
+                tabIndex={0}
+              >
+                <code>{cliCommand}</code>
+              </pre>
             </div>
-            <pre
-              className="cli-pre mono"
-              role="region"
-              aria-label={`CLI workflow commands for ${state.agentTool}`}
-              tabIndex={0}
-            >
-              <code>{cliCommand}</code>
-            </pre>
-          </div>
-        </section>
-
-        <section className="panel" aria-labelledby={`${idBase}-submit-heading`}>
-          <div className="panel-head">
-            <div>
-              <h2 id={`${idBase}-submit-heading`} className="panel-title">
-                Step 2: Execute submission in offline container
-              </h2>
-              <p className="panel-subtitle">Runs Python inside a network-disabled OCI container on this machine.</p>
+          </details>
+          <section className="grader-status-panel" aria-labelledby={`${idBase}-status-heading`}>
+            <div className="grader-status-row">
+              <div className="grader-status-info">
+                <h2 id={`${idBase}-status-heading`} className="grader-status-title">
+                  Local grader
+                </h2>
+                {health === null ? (
+                  <div className="grader-status-meta">
+                    <span className="badge badge-neutral mono">CHECKING</span>
+                    <span className="muted-sm mono">Checking connection…</span>
+                  </div>
+                ) : health.online ? (
+                  <div className="grader-status-meta">
+                    <span className="badge badge-ok mono">ONLINE</span>
+                    <span className="mono grader-status-text">
+                      {health.runtime} · {shortImageName(health.image)}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="grader-status-meta">
+                    <span className="badge badge-fail mono">OFFLINE</span>
+                    <span>Start the grader from the ProofRig repository, then refresh.</span>
+                    <details>
+                      <summary>Connection details</summary>
+                      <p className="muted-sm">{health.error}</p>
+                    </details>
+                    <span className="grader-start-cmd">
+                      <code className="mono">{health.startCommand}</code>
+                      <CopyButton
+                        text={health.startCommand}
+                        label="Copy command"
+                        accessibleLabel="Copy command to start local grader API"
+                      />
+                    </span>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                disabled={!hydrated || checkingHealth}
+                onClick={() => {
+                  void refreshHealth();
+                }}
+              >
+                {checkingHealth ? "Refreshing..." : "Refresh"}
+              </button>
             </div>
-            <span className="badge badge-neutral mono">OFFLINE OCI</span>
-          </div>
-
+          </section>
+        </div>
+        <section aria-labelledby={`${idBase}-submit-heading`}>
+          <h2 id={`${idBase}-submit-heading`} className="visually-hidden">
+            Test your Python file
+          </h2>
           <form
             method="post"
             noValidate
@@ -721,7 +738,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
             ) : null}
 
             <fieldset className="radio-fieldset">
-              <legend className="field-label">Submission kind</legend>
+              <legend className="field-label">What are you testing?</legend>
               <div className="radio-row">
                 <label className="radio-label">
                   <input
@@ -729,9 +746,9 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                     name="submissionKind"
                     value="spec"
                     checked={state.kind === "spec"}
-                    onChange={() => bumpRevision({ kind: "spec" }, ["content", "form"])}
+                    onChange={() => switchKind("spec")}
                   />
-                  <span>Invariant spec (spec.py)</span>
+                  <span>Checks (spec.py)</span>
                 </label>
                 <label className="radio-label">
                   <input
@@ -739,9 +756,9 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                     name="submissionKind"
                     value="fix"
                     checked={state.kind === "fix"}
-                    onChange={() => bumpRevision({ kind: "fix" }, ["content", "form"])}
+                    onChange={() => switchKind("fix")}
                   />
-                  <span>Service fix (checkout.py / scheduler.py / fanout.py)</span>
+                  <span>Service fix ({starterFixFile})</span>
                 </label>
               </div>
             </fieldset>
@@ -776,24 +793,26 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
             <div className="field-group">
               <div className="textarea-head">
                 <label htmlFor={`${idBase}-content`} className="field-label">
-                  {state.kind === "spec" ? "Python invariant spec (spec.py)" : `Python service fix (${starterFixFile})`}
+                  {state.kind === "spec" ? "Python checks (spec.py)" : `Python service fix (${starterFixFile})`}
                 </label>
-                <div className="sample-btn-row">
-                  <button
-                    type="button"
-                    className="btn btn-link btn-compact"
-                    onClick={() => handleLoadSpecSample("starter")}
-                  >
-                    Load starter spec
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-link btn-compact"
-                    onClick={() => handleLoadSpecSample("complete")}
-                  >
-                    Load complete spec
-                  </button>
-                </div>
+                {state.kind === "spec" && (
+                  <div className="sample-btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-link btn-compact"
+                      onClick={() => handleLoadSpecSample("starter")}
+                    >
+                      Load starter
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-link btn-compact"
+                      onClick={() => handleLoadSpecSample("complete")}
+                    >
+                      Load passing example
+                    </button>
+                  </div>
+                )}
               </div>
               <textarea
                 ref={contentInputRef}
@@ -801,6 +820,9 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                 name="content"
                 required
                 rows={11}
+                placeholder={
+                  state.kind === "fix" ? `Paste your edited ${starterFixFile} or load the file below.` : undefined
+                }
                 value={state.content}
                 autoCorrect="off"
                 autoCapitalize="none"
@@ -815,8 +837,16 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                 onChange={(e) => bumpRevision({ content: e.target.value }, ["content", "form"])}
               />
               <span id={`${idBase}-content-help`} className="muted-sm mono">
-                {contentBytes} / {MAX_SUBMISSION_BYTES} UTF-8 bytes. Specs define <code>def spec(t)</code> or{" "}
-                <code>def check(t)</code>. Fixes define the starter service class in <code>{starterFixFile}</code>.
+                {contentBytes} / {MAX_SUBMISSION_BYTES} UTF-8 bytes.{" "}
+                {state.kind === "spec" ? (
+                  <>
+                    Define <code>def spec(t)</code> or <code>def check(t)</code>.
+                  </>
+                ) : (
+                  <>
+                    Keep the original service class name in <code>{starterFixFile}</code>.
+                  </>
+                )}
               </span>
               {state.fieldErrors.content !== undefined ? (
                 <span id={`${idBase}-content-err`} className="field-error">
@@ -827,7 +857,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
             <div className="file-load-row">
               <label htmlFor={`${idBase}-file`} className="field-label">
-                Upload local Python file (.py)
+                Or load a Python file (.py)
               </label>
               <input
                 id={`${idBase}-file`}
@@ -849,7 +879,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
             <div className="builder-actions">
               <button type="submit" className="btn btn-primary" disabled={!hydrated || isPending}>
-                {isPending ? "Running in container..." : "Run in offline container"}
+                {isPending ? "Grading…" : "Run local grader"}
               </button>
             </div>
             <noscript>
@@ -866,13 +896,14 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         <section className="panel" aria-labelledby={`${idBase}-report-heading`} role="status" aria-live="polite">
           <div className="panel-head">
             <div>
-              <h2 id={`${idBase}-report-heading`} className="panel-title">
-                Step 3: Container verdict
+              <h2 tabIndex={-1} ref={reportHeading} id={`${idBase}-report-heading`} className="panel-title">
+                Local grader result
               </h2>
               <p className="panel-subtitle mono">
-                scenario: {state.report.scenario} · kind: {state.report.submissionKind} · runtime:{" "}
-                {state.report.runtime ?? "unavailable"} · image: {state.report.image ?? "n/a"} · wall_time_ms:{" "}
-                {state.report.wallTimeMs === null ? "n/a" : state.report.wallTimeMs.toFixed(1)}
+                {scenario.id} · {state.report.submissionKind === "spec" ? "Python checks" : "Service fix"}
+                {state.report.runtime && ` · ${state.report.runtime}`}
+                {state.report.image && ` · ${state.report.image}`}
+                {state.report.wallTimeMs !== null && ` · ${state.report.wallTimeMs.toFixed(1)} ms`}
               </p>
             </div>
             <div className="panel-meta-row">
@@ -890,7 +921,15 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
           {!state.report.online && !state.report.timedOut ? (
             <div className="callout callout-fail verdict-error-box">
-              <p className="verdict-error-text">{state.report.error ?? "Local grader API is offline."}</p>
+              <p className="verdict-error-text">
+                The grader did not respond. Start it locally and run the same file again.
+              </p>
+              {state.report.error && (
+                <details>
+                  <summary>Connection details</summary>
+                  <p>{state.report.error}</p>
+                </details>
+              )}
               <div className="grader-start-cmd">
                 <code className="mono">{START_GRADER_COMMAND}</code>
                 <CopyButton

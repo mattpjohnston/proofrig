@@ -16,7 +16,6 @@ interface ScrubMotionState {
   readonly active: boolean;
 }
 
-const SVG_WIDTH = 680;
 const SVG_HEIGHT = 250;
 const PAD_LEFT = 54;
 const PAD_RIGHT = 20;
@@ -112,6 +111,18 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
   const maxIndex = Math.max(0, chart.xValues.length - 1);
   const initialCursor = Math.min(maxIndex, chart.markers[chart.markers.length - 1]?.index ?? Math.floor(maxIndex / 2));
 
+  const frame = useRef<HTMLDivElement>(null);
+  const [svgWidth, setSvgWidth] = useState(680);
+  useEffect(() => {
+    const element = frame.current;
+    if (!element) return undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry && entry.contentRect.width > 0) setSvgWidth(Math.max(300, entry.contentRect.width));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
   const [cursorIndex, setCursorIndex] = useState(initialCursor);
   const [hiddenSeriesIds, setHiddenSeriesIds] = useState<readonly string[]>([]);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
@@ -119,7 +130,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clampedCursor = Math.min(cursorIndex, maxIndex);
-  const plotWidth = SVG_WIDTH - PAD_LEFT - PAD_RIGHT;
+  const plotWidth = svgWidth - PAD_LEFT - PAD_RIGHT;
   const plotHeight = SVG_HEIGHT - PAD_TOP - PAD_BOTTOM;
   const ySpan = Math.max(1, chart.yMax - chart.yMin);
 
@@ -207,7 +218,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
   function updateCursorFromPointer(event: PointerEvent<SVGSVGElement>): void {
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const svgX = ((event.clientX - rect.left) / rect.width) * SVG_WIDTH;
+    const svgX = ((event.clientX - rect.left) / rect.width) * svgWidth;
     const ratio = (svgX - PAD_LEFT) / plotWidth;
     const nearest = Math.round(ratio * maxIndex);
     moveCursor(nearest);
@@ -262,7 +273,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
 
   const thresholdUnitsMatch = chart.yUnit === scenario.threshold.unit;
   const thresholdChanged = activeThresholdValue !== scenario.threshold.defaultValue;
-  const showDraftThreshold = thresholdUnitsMatch && thresholdChanged;
+  const showDraftThreshold = thresholdUnitsMatch && thresholdChanged && activeThresholdValue <= chart.yMax;
   const activeReadingsSummary = visibleSeries
     .map((series) => {
       const value = series.points[clampedCursor];
@@ -341,6 +352,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
       </div>
 
       <div
+        ref={frame}
         className="chart-focus-frame"
         tabIndex={0}
         role="group"
@@ -350,7 +362,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
         onPointerLeave={clearScrubEffect}
       >
         <svg
-          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+          viewBox={`0 0 ${svgWidth} ${SVG_HEIGHT}`}
           className="replay-svg"
           role="img"
           aria-labelledby={`${idBase}-svg-title ${idBase}-svg-desc`}
@@ -385,7 +397,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             const y = yForValue(val);
             return (
               <g key={`y-${val}`}>
-                <line x1={PAD_LEFT} x2={SVG_WIDTH - PAD_RIGHT} y1={y} y2={y} className="chart-grid-line" />
+                <line x1={PAD_LEFT} x2={svgWidth - PAD_RIGHT} y1={y} y2={y} className="chart-grid-line" />
                 <text x={PAD_LEFT - 8} y={y + 4} textAnchor="end" className="chart-axis-label mono">
                   {val}
                 </text>
@@ -399,7 +411,12 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             return (
               <g key={`x-${idx}`}>
                 <line x1={x} x2={x} y1={PAD_TOP} y2={SVG_HEIGHT - PAD_BOTTOM} className="chart-grid-line-v" />
-                <text x={x} y={SVG_HEIGHT - 12} textAnchor="middle" className="chart-axis-label mono">
+                <text
+                  x={x}
+                  y={SVG_HEIGHT - 12}
+                  textAnchor={idx === maxIndex ? "end" : "middle"}
+                  className="chart-axis-label mono"
+                >
                   {labelVal} {chart.xUnit}
                 </text>
               </g>
@@ -410,13 +427,13 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             <g>
               <line
                 x1={PAD_LEFT}
-                x2={SVG_WIDTH - PAD_RIGHT}
+                x2={svgWidth - PAD_RIGHT}
                 y1={yForValue(chart.threshold.value)}
                 y2={yForValue(chart.threshold.value)}
                 className="chart-threshold-line"
               />
               <text
-                x={SVG_WIDTH - PAD_RIGHT}
+                x={svgWidth - PAD_RIGHT}
                 y={Math.max(14, yForValue(chart.threshold.value) - 6)}
                 textAnchor="end"
                 className="chart-threshold-label mono"
@@ -430,7 +447,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             <g>
               <line
                 x1={PAD_LEFT}
-                x2={SVG_WIDTH - PAD_RIGHT}
+                x2={svgWidth - PAD_RIGHT}
                 y1={yForValue(activeThresholdValue)}
                 y2={yForValue(activeThresholdValue)}
                 className="chart-draft-threshold-line"
@@ -522,7 +539,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
           <label htmlFor={`${idBase}-scrub`} className="scrubber-label mono">
             Scrub cursor ({currentX} {chart.xUnit})
           </label>
-          {thresholdChanged && !thresholdUnitsMatch ? (
+          {thresholdChanged && !showDraftThreshold ? (
             <span className="muted-sm mono">
               Draft {scenario.threshold.label.toLowerCase()}: {activeThresholdValue} {scenario.threshold.unit}
             </span>

@@ -76,16 +76,25 @@ export function CopyButton({ text, label, accessibleLabel }: CopyButtonProps) {
       <button
         type="button"
         className="btn btn-secondary btn-compact copy-btn"
-        aria-label={accessibleLabel}
+        aria-label={status === "idle" ? accessibleLabel : undefined}
         data-copied={status === "copied" ? "" : undefined}
         data-failed={status === "failed" ? "" : undefined}
         onClick={() => {
           void handleCopy();
         }}
       >
-        <span className="copy-glyph" aria-hidden="true">
-          {status === "copied" ? "OK" : status === "failed" ? "!" : "CP"}
-        </span>
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+        >
+          <rect x="5" y="5" width="9" height="9" rx="1" />
+          <path d="M10 3V1.5H1.5V10H3" />
+        </svg>
         <span>{status === "copied" ? "Copied" : status === "failed" ? "Copy failed" : label}</span>
       </button>
       <span className="copy-status visually-hidden" role="status" aria-live="polite">

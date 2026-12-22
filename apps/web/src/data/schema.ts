@@ -28,6 +28,7 @@ export interface DiffLine {
   readonly newLineNo: number | null;
   readonly text: string;
   readonly postReplayNote?: string;
+  readonly featured?: boolean;
 }
 
 export interface ProbeReading {
@@ -113,6 +114,7 @@ export interface InvariantRule {
   readonly gatedScheduleId?: string;
   readonly predicates: readonly MetricPredicate[];
   readonly relaxedPredicates?: readonly MetricPredicate[];
+  readonly relaxedDescription?: string;
 }
 
 export interface ThresholdConfig {
@@ -146,6 +148,7 @@ export interface ImplementationRecord {
   readonly id: string;
   readonly label: string;
   readonly expectedSafe: boolean;
+  readonly failure?: string;
   readonly shortMechanism: string;
   readonly runs: readonly ScheduleRun[];
 }
@@ -169,6 +172,11 @@ export interface CausalBreakdownData {
   readonly architectures: readonly [ArchitectureComparison, ArchitectureComparison];
 }
 
+export interface TestPlan extends UserInvariantSelection {
+  readonly title: string;
+  readonly description: string;
+}
+
 export interface ScenarioFixture {
   readonly schemaVersion: 1;
   readonly id: ScenarioId;
@@ -181,6 +189,10 @@ export interface ScenarioFixture {
   readonly probeCaptureLabel: string;
   readonly sourceNote: string;
   readonly briefing: string;
+  readonly investigate: string;
+  readonly finding: string;
+  readonly change: string;
+  readonly clues: readonly { readonly traceId: string; readonly title: string; readonly detail: string }[];
   readonly prTitle: string;
   readonly prBranch: string;
   readonly prFilePath: string;
@@ -189,6 +201,8 @@ export interface ScenarioFixture {
   readonly probes: readonly ProbeDefinition[];
   readonly chart: ReplayChartSpec;
   readonly threshold: ThresholdConfig;
+  readonly planContext: string;
+  readonly plans: readonly [TestPlan, TestPlan, TestPlan];
   readonly invariants: readonly InvariantRule[];
   readonly metricColumns: readonly TelemetryMetricColumn[];
   readonly implementations: readonly ImplementationRecord[];

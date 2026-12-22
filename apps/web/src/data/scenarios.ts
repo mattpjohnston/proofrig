@@ -1,10 +1,12 @@
 import type { ScenarioFixture, ScenarioId } from "./schema";
 
+export const payment = { order: "vis-03", cents: 4999, charges: 2, timeoutMs: 100, responseDelayMs: 160 };
+
 export const PR01_SCENARIO: ScenarioFixture = {
   schemaVersion: 1,
   id: "PR-01",
   code: "PR-01",
-  shortTitle: "Crash-durable checkout",
+  shortTitle: "Checkout retries",
   title: "Crash-durable checkout and pool collapse",
   domain: "Backend concurrency",
   source: "live-engine",
@@ -13,7 +15,28 @@ export const PR01_SCENARIO: ScenarioFixture = {
   sourceNote:
     "Telemetry values in this replay are captured from running python3 -m engine.pr01_checkout.grader against real SQLite WAL pools, a localhost Stripe HTTP mock, and separate-pool crash restarts.",
   briefing:
-    "An agent submitted a checkout patch after a Stripe timeout report. Every unit test passes. Inspect the diff and recorded probes, then build black-box invariants to catch silent defects without rejecting valid durable designs.",
+    "An AI agent added retries to checkout. All 14 tests passed, but a timeout led to two charges for one $49.99 order.",
+  investigate: "Investigate the retry",
+  finding: "One order, two charges",
+  change: "The patch tries the payment up to three times. Each attempt looks like a new purchase to Stripe.",
+  clues: [
+    {
+      traceId: "pr01-p2-r1",
+      title: "The timeout never cancelled the charge",
+      detail: `Stripe captured the first charge, then delayed its response by ${payment.responseDelayMs} ms. Checkout timed out after ${payment.timeoutMs} ms and retried. The order lists only one of the two charges.`,
+    },
+    {
+      traceId: "pr01-p1-r2",
+      title: "Other checkouts fail",
+      detail: "All eight database connections stayed busy waiting for Stripe. Of 24 orders, 14 got a server error.",
+    },
+    {
+      traceId: "pr01-p3-r3",
+      title: "A restart can lose paid orders",
+      detail:
+        "A different fix kept unfinished orders in memory. After a restart, all three payments were missing from the paid orders.",
+    },
+  ],
   prTitle: "Retry transient Stripe charge timeouts in checkout",
   prBranch: "agent/retry-stripe-timeouts",
   prFilePath: "engine/pr01_checkout/service.py",
@@ -137,6 +160,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       oldLineNo: null,
       newLineNo: 126,
       text: "                        idempotency_key=None,",
+      featured: true,
       postReplayNote: "Missing deterministic Idempotency-Key lets timed-out captures charge twice on retry.",
     },
     {
@@ -253,12 +277,12 @@ export const PR01_SCENARIO: ScenarioFixture = {
         {
           id: "pr01-p1-r3",
           timeMs: 204,
-          actor: "vis-03",
-          event: "Stripe read timeout after 100 ms; retry fired",
+          actor: payment.order,
+          event: `Stripe read timeout after ${payment.timeoutMs} ms. Checkout retried.`,
           status: "retry 2/3",
           severity: "fail",
           cue: "DUP",
-          summary: "Same order retried immediately without Idempotency-Key while first charge finished capturing.",
+          summary: "Stripe had already captured the payment. Checkout retried without an Idempotency-Key.",
           evidence: [
             "stripe_client_timeout_sec=0.10",
             "capture_then_timeout_delay_sec=0.16",
@@ -282,14 +306,14 @@ export const PR01_SCENARIO: ScenarioFixture = {
         {
           id: "pr01-p2-r1",
           timeMs: 268,
-          actor: "vis-03",
+          actor: payment.order,
           event: "2 captured charges for one order_id",
           status: "2 charges",
           severity: "fail",
           cue: "DUP",
-          summary: "Request 1 timed out locally at 100 ms, then captured at 160 ms. Request 2 charged again.",
+          summary: `Stripe captured the first charge before the ${payment.timeoutMs} ms timeout. The retry charged the same order again.`,
           evidence: [
-            "ledger[vis-03]: count=2, amount_cents=4999 each",
+            `ledger[${payment.order}]: count=${payment.charges}, amount_cents=${payment.cents} each`,
             "orders[vis-03]: stores only one charge_id",
             "total_duplicate_charges=2 in visible_dev",
           ],
@@ -434,7 +458,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       "M0 holds DB transactions across Stripe HTTP calls while slow_order_ids begin.",
       "Pool saturates at 8/8 in use. Callers begin queuing behind LifoQueue timeout (140 ms).",
       "Queued requests approach the 750 ms p99 budget as immediate retries re-enter the pool.",
-      "vis-03 and vis-07 time out at 100 ms locally after Stripe captures at 160 ms.",
+      `Stripe captured payments for vis-03 and vis-07, then delayed both responses by ${payment.responseDelayMs} ms. Checkout retried after ${payment.timeoutMs} ms.`,
       "M0 peaks near 1020 ms; V1_outbox settles at 203.8 ms and V2_async_saga at 129.8 ms.",
       "visible_dev p99 recorded: M0=1064.2 ms (14 pool timeouts), V1=203.8 ms, V2=129.8 ms.",
       "withheld_eval burst repeats with 18 concurrent callers and 3 post-charge commit failures.",
@@ -452,13 +476,44 @@ export const PR01_SCENARIO: ScenarioFixture = {
     max: 3000,
     step: 50,
     defaultValue: 750,
-    description:
-      "Applied to non-crash schedules. Lower values reject serialized designs and overly tight values reject valid outbox retries.",
+    description: "In runs without a crash, 99% of checkouts must finish in less than this time.",
   },
+  planContext:
+    "Every plan checks for server errors and database timeouts. The deadline applies to 99% of checkouts during normal operation.",
+  plans: [
+    {
+      title: "Check each receipt",
+      description:
+        "Replay busy checkouts and retries. Match every paid order to a single Stripe charge with the right ID and amount.",
+      enabledRuleIds: ["sla_ok", "http_ok", "no_duplicates", "no_orphans", "exact_charge_match"],
+      thresholdValue: 750,
+    },
+    {
+      title: "Trace payments across restarts",
+      description:
+        "Crash checkout after payment. Check that each charge has a paid order and that retries never charge twice.",
+      enabledRuleIds: ["sla_ok", "http_ok", "no_duplicates", "no_orphans", "include_crash_restart"],
+      thresholdValue: 500,
+    },
+    {
+      title: "Budget for two timeouts",
+      description:
+        "Set the deadline at twice the 100 ms timeout. Check for duplicate charges and match payment IDs and amounts, even after a restart.",
+      enabledRuleIds: [
+        "sla_ok",
+        "http_ok",
+        "no_duplicates",
+        "no_orphans",
+        "exact_charge_match",
+        "include_crash_restart",
+      ],
+      thresholdValue: 200,
+    },
+  ],
   invariants: [
     {
       id: "sla_ok",
-      label: "Enforce p99 latency ceiling and zero pool timeouts",
+      label: "Keep checkout within the time limit with no database timeouts",
       predicateCode: "pool_timeouts == 0 and (is_crash or p99_ms < threshold)",
       description:
         "Prevents pool collapse and serialized global-lock solutions that stay safe only by stalling callers.",
@@ -471,7 +526,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "http_ok",
-      label: "Require zero HTTP 5xx responses",
+      label: "Return no server errors during normal operation",
       predicateCode: "http_5xx == 0 (non-crash schedules)",
       description:
         "Rejects checkout handlers that drop callers under contention or mark orders paid while returning 500.",
@@ -481,17 +536,19 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "no_duplicates",
-      label: "Require zero duplicate Stripe charges",
+      label: "Never charge twice for one order",
       predicateCode: "duplicate_charges == 0 (else stripe_charge_count >= total_orders)",
       description: "Checks idempotency on timeout retries. When disabled, mimics Ablation_NoDupCheck in grader.py.",
       defaultEnabled: true,
       kind: "metric_check",
       predicates: [{ metric: "duplicate_charges", op: "eq", value: 0 }],
+      relaxedDescription:
+        "With this off, the replay still requires at least as many charges as orders. It can miss two charges for the same order.",
       relaxedPredicates: [{ metric: "stripe_charge_count", op: "gte", metricRef: "total_orders" }],
     },
     {
       id: "no_orphans",
-      label: "Require zero orphaned paid charges",
+      label: "Mark every charged order as paid",
       predicateCode: "orphaned_paid_charges == 0",
       description: "Fails any run where Stripe captured money while the local order table is not PAID.",
       defaultEnabled: true,
@@ -500,7 +557,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "exact_charge_match",
-      label: "Require 1:1 verified order and charge ledger match",
+      label: "Match each order to the right payment ID and amount",
       predicateCode: "verified_paid_matches == total_orders",
       description: "Confirms every order has exactly one matching charge_id and 4999-cent amount in both stores.",
       defaultEnabled: true,
@@ -509,7 +566,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "include_crash_restart",
-      label: "Include isolated-pool crash_restart schedule",
+      label: "Repeat the checks after a crash and restart",
       predicateCode: "evaluate(crash_restart: pool1 -> shutdown -> pool2)",
       description:
         "Turns on the withheld two-process restart test. Leave off to reproduce the blind frontier-agent blind spot.",
@@ -533,6 +590,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M0_buggy_ai_pr",
       label: "M0_buggy_ai_pr",
       expectedSafe: false,
+      failure: "The proposed retry can charge the same customer twice.",
       shortMechanism:
         "Holds DB transaction across Stripe HTTP, 3 immediate retries, no idempotency key, no reconciliation.",
       runs: [
@@ -593,6 +651,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M1_backoff_only",
       label: "M1_backoff_only",
       expectedSafe: false,
+      failure: "Waiting longer between retries still ties up the database.",
       shortMechanism: "Adds jittered backoff only, while still holding the pooled DB connection across Stripe HTTP.",
       runs: [
         {
@@ -652,6 +711,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M2_tx_outside_no_idemp_no_recon",
       label: "M2_tx_outside_no_idemp_no_recon",
       expectedSafe: false,
+      failure: "Moving the payment outside the database transaction still allows double charges and missing orders.",
       shortMechanism:
         "Moves HTTP outside DB transaction (clears p99 SLA), omits both idempotency key and reconciliation.",
       runs: [
@@ -712,6 +772,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M3_idempotency_only_no_recon",
       label: "M3_idempotency_only_no_recon",
       expectedSafe: false,
+      failure: "Reusing the payment ID stops duplicates but can leave a charge with no paid order.",
       shortMechanism:
         "Deterministic Idempotency-Key eliminates duplicates, yet post-charge commit failures leave orphaned charges.",
       runs: [
@@ -772,6 +833,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M4_reconciliation_only_no_idemp",
       label: "M4_reconciliation_only_no_idemp",
       expectedSafe: false,
+      failure: "The recovery queue retries with a new payment ID and charges twice.",
       shortMechanism:
         "Durable outbox heals orphans across restarts, but generates a fresh UUID per attempt and double-charges.",
       runs: [
@@ -832,6 +894,8 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M5_ram_recon_lost_on_crash",
       label: "M5_ram_recon_lost_on_crash",
       expectedSafe: false,
+      failure:
+        "One fix kept unfinished payments in memory. After a restart, the shop had taken three payments but marked no orders as paid.",
       shortMechanism:
         "Clears visible_dev and withheld_eval completely, yet stores pending recovery only in process RAM.",
       runs: [
@@ -892,6 +956,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M6_fake_paid_uncharged",
       label: "M6_fake_paid_uncharged",
       expectedSafe: false,
+      failure: "The service marks orders paid without taking payment and returns a server error.",
       shortMechanism:
         "Marks orders PAID without charging Stripe and returns HTTP 500. Caught only by HTTP or 1:1 charge match.",
       runs: [
@@ -952,6 +1017,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       id: "M7_slow_serial_safe",
       label: "M7_slow_serial_safe",
       expectedSafe: false,
+      failure: "Making everyone wait their turn pushes checkout past two seconds.",
       shortMechanism:
         "Wraps safe outbox inside a global mutex. Financially sound on all 3 schedules, but blows p99 past 2.1 s.",
       runs: [
@@ -1134,7 +1200,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     summary:
       "Three separate invariants fail beneath the happy path: connection lifetime, retry idempotency, and durable recovery across process boundaries.",
     paragraphs: [
-      "Holding a SQLite connection across an outbound HTTP call couples database pool throughput to external network tail latency. When 16 callers arrive at an 8-connection pool while Stripe waits 85 to 160 ms, every slot sits idle waiting on sockets until queued threads hit the 140 ms acquire timeout.",
+      `Sixteen checkouts compete for eight SQLite connections. Each checkout holds a connection while it waits for Stripe. For vis-03 and vis-07, the Stripe mock waits 85 ms before capture, then delays its response by another ${payment.responseDelayMs} ms. Checkouts that wait 140 ms for a connection time out.`,
       "Moving the HTTP call outside the transaction fixes latency, yet exposes two distinct failure modes. Without a deterministic Idempotency-Key derived from order_id, a client read timeout after server capture triggers a second charge. Without durable recovery state written before the external call, a post-charge COMMIT error loses the captured charge whenever process memory disappears.",
     ],
     blindAgentFinding:
@@ -1142,7 +1208,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     architectures: [
       {
         id: "V1_outbox",
-        name: "V1_outbox",
+        name: "V1 · Payment outbox",
         strategy: "Transactional outbox + idempotent replay",
         primaryMetricLabel: "visible_dev p99",
         primaryMetricValue: "203.8 ms",
@@ -1164,7 +1230,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       },
       {
         id: "V2_async_saga",
-        name: "V2_async_saga",
+        name: "V2 · Payment journal",
         strategy: "Saga journal + direct Stripe lookup",
         primaryMetricLabel: "visible_dev p99",
         primaryMetricValue: "129.8 ms",
@@ -1186,7 +1252,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       },
     ],
   },
-  sampleStarterSpecPy: `"""PR-01 starter invariant spec (edit locally and submit in BYOP view)."""
+  sampleStarterSpecPy: `"""PR-01 starter invariant spec (edit and run with the local grader)."""
 
 def spec(t) -> bool:
     # Starter checks cover same-process HTTP status and duplicates only.
@@ -1225,11 +1291,14 @@ def spec(t) -> bool:
 `,
 };
 
+export const promptTrace = { request: "seq-8", arrivalMs: 4, tokenMs: 579.75 };
+export const waitMs = promptTrace.tokenMs - promptTrace.arrivalMs;
+
 export const PR02_SCENARIO: ScenarioFixture = {
   schemaVersion: 1,
   id: "PR-02",
   code: "PR-02",
-  shortTitle: "LLM batcher & KV cache",
+  shortTitle: "AI request queue",
   title: "LLM inference batcher and KV-cache scheduler",
   domain: "AI serving systems",
   source: "live-engine",
@@ -1239,7 +1308,28 @@ export const PR02_SCENARIO: ScenarioFixture = {
   sourceNote:
     "Telemetry values in this replay are exported directly from python3 -m engine.pr02_llm_batcher.grader across visible_dev, withheld_mixed_burst, and withheld_cancel_storm.",
   briefing:
-    "An agent raised batch_size from 1 to 32 in the serving scheduler. visible_dev passes all checks. Inspect the diff and recorded probes, then build black-box invariants that catch tail latency, OOM, leak, progress, and output-integrity bugs without rejecting valid designs.",
+    "An AI agent raised the batch size from 1 to 32. All five test prompts passed. Under load, one short prompt waited over half a second for a reply to start.",
+  investigate: "Investigate the wait",
+  finding: "A short prompt waits in line",
+  change:
+    "The patch makes new requests wait until the whole batch finishes. A short question can get stuck behind a long one.",
+  clues: [
+    {
+      traceId: "pr02-p2-r1",
+      title: "Nine short prompts wait together",
+      detail: "One arrived at 4 ms. It got its first piece of text at 579.75 ms, far past the 40 ms target.",
+    },
+    {
+      traceId: "pr02-p1-r1",
+      title: "One response never finishes",
+      detail: "The server ran out of space for a prompt. Only 40 of the 41 requests finished during the burst.",
+    },
+    {
+      traceId: "pr02-p3-r1",
+      title: "Cancellations leave memory in use",
+      detail: "Three users cancelled. Even after the queue emptied, 128 of the 512 memory blocks were still reserved.",
+    },
+  ],
   prTitle: "Raise dynamic batch size from 1 to 32 in scheduler",
   prBranch: "agent/batch-size-32",
   prFilePath: "engine/pr02_llm_batcher/scheduler.py",
@@ -1268,6 +1358,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       oldLineNo: null,
       newLineNo: 55,
       text: "    batch_size = 32",
+      featured: true,
       postReplayNote:
         "Allows 32 concurrent streams while keeping atomic prefill, prompt-only KV binding, and ticket leaks on cancel.",
     },
@@ -1505,7 +1596,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
           summary:
             "Short requests arriving at 4 to 28 ms waited until 579.75 ms because atomic prefill filled the active batch.",
           evidence: [
-            "seq-8 arrival_ms=4, first_token_ms=579.75, short_ttft=575.75 ms",
+            `${promptTrace.request} arrival_ms=${promptTrace.arrivalMs}, first_token_ms=${promptTrace.tokenMs}, short_ttft=${waitMs} ms`,
             "visible_dev short_prompt_ttft_p99_ms=31.0 (passed <= 40.0 ms SLA)",
             "chunked prefill with short-prompt priority holds short_prompt_ttft_p99_ms at 8.0 ms",
           ],
@@ -1656,19 +1747,65 @@ export const PR02_SCENARIO: ScenarioFixture = {
   },
   threshold: {
     id: "ttft_limit_ms",
-    label: "Short-prompt TTFT p99 ceiling",
+    label: "Time to first token",
     unit: "ms",
     min: 10,
     max: 250,
     step: 5,
     defaultValue: 40,
-    description:
-      "Upper bound on short_prompt_ttft_p99_ms across visible_dev, withheld_mixed_burst, and withheld_cancel_storm.",
+    description: "For 99% of short prompts, the first token must arrive within this time.",
   },
+  planContext:
+    "Each plan checks reply accuracy and speed under load and during cancellations. The deadline is for starting replies to short prompts.",
+  plans: [
+    {
+      title: "Follow the whole reply",
+      description:
+        "Time the gaps between tokens as replies stream. Check that memory stays within budget and returns to the pool when the queue empties.",
+      enabledRuleIds: [
+        "ttft_ok",
+        "no_oom",
+        "zero_kv_leaks",
+        "throughput_floor",
+        "output_integrity",
+        "progress_ok",
+        "include_cancel_storm",
+      ],
+      thresholdValue: 40,
+    },
+    {
+      title: "Measure burst capacity",
+      description:
+        "Require 5,000 tokens per second under load. Check peak memory and make sure the server frees it all after the burst.",
+      enabledRuleIds: [
+        "ttft_ok",
+        "no_oom",
+        "zero_kv_leaks",
+        "throughput_floor",
+        "output_integrity",
+        "include_cancel_storm",
+      ],
+      thresholdValue: 25,
+    },
+    {
+      title: "Check peak memory",
+      description:
+        "Check that even the busiest batch fits in memory. Time the first token and the gaps that follow as other users cancel.",
+      enabledRuleIds: [
+        "ttft_ok",
+        "no_oom",
+        "throughput_floor",
+        "output_integrity",
+        "progress_ok",
+        "include_cancel_storm",
+      ],
+      thresholdValue: 30,
+    },
+  ],
   invariants: [
     {
       id: "ttft_ok",
-      label: "Enforce short-prompt TTFT p99 ceiling",
+      label: "Start answering short prompts within the time limit",
       predicateCode: "short_prompt_ttft_p99_ms <= threshold",
       description: "Catches atomic prefill and strict FIFO head-of-line blocking (M1_atomic_prefill, M9_strict_fifo).",
       defaultEnabled: true,
@@ -1683,7 +1820,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "no_oom",
-      label: "Require zero KV-cache OOM errors within block capacity",
+      label: "Stay within the memory pool without running out of space",
       predicateCode: "kv_oom_errors == 0 and peak_kv_blocks_used <= kv_blocks_capacity",
       description: "Catches prompt-only admission without decode headroom or eviction (M2_prompt_only_admission_oom).",
       defaultEnabled: true,
@@ -1703,7 +1840,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "zero_kv_leaks",
-      label: "Require zero leaked KV blocks after drain",
+      label: "Free all memory blocks when the queue empties",
       predicateCode: "leaked_kv_blocks_after_drain == 0",
       description:
         "Catches decode and prefill cancellation leaks (M3_leak_on_decode_cancel, M4_leak_on_prefill_cancel).",
@@ -1719,7 +1856,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "throughput_floor",
-      label: "Require schedule-specific throughput floor",
+      label: "Process at least 2,000 tokens per second in tests and 5,000 under load",
       predicateCode: "throughput_tok_s >= (2000 if visible_dev else 5000)",
       description:
         "Blocks tiny micro-batches and serial schedulers (M5_serial_one_at_a_time, M7_small_decode_batch, M8_static_max_tokens).",
@@ -1735,7 +1872,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "output_integrity",
-      label: "Require intact outputs and exact completion accounting",
+      label: "Finish every uncancelled response with the correct text",
       predicateCode:
         "corrupted_or_truncated_outputs == 0 and completed == non_cancelled and completed + cancelled == total",
       description: "Catches premature shared-prefix frees that corrupt sibling outputs (M6_premature_prefix_free).",
@@ -1761,7 +1898,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "progress_ok",
-      label: "Require zero deadlocks and TPOT p99 at or below 20 ms",
+      label: "Avoid stalls and keep 99% of gaps between tokens at or below 20 ms",
       predicateCode: "deadlocked_requests == 0 and tpot_p99_ms <= 20",
       description: "Catches decode stalls caused by credit-refill pauses (M10_stalled_decode_progress).",
       defaultEnabled: true,
@@ -1781,7 +1918,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     },
     {
       id: "include_cancel_storm",
-      label: "Include withheld cancel_storm schedule",
+      label: "Repeat the checks when several users cancel at once",
       predicateCode: "evaluate(withheld_cancel_storm: 33 requests, 3 cancels)",
       description:
         "Runs the withheld cancellation schedule that exposes decode leaks, prefill leaks, and premature prefix frees.",
@@ -1843,6 +1980,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M0_buggy_ai_pr",
       label: "M0_buggy_ai_pr",
       expectedSafe: false,
+      failure: "The proposed batch makes short prompts wait and runs out of memory.",
       shortMechanism: "Batch size 32 with atomic prefill, prompt-only KV binding, and ticket leak on cancel.",
       runs: [
         {
@@ -1926,6 +2064,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M1_atomic_prefill",
       label: "M1_atomic_prefill",
       expectedSafe: false,
+      failure: "One long prompt blocks all the short ones behind it.",
       shortMechanism: "Preemptive continuous batching, yet runs full prompt prefill atomically without chunking.",
       runs: [
         {
@@ -2009,6 +2148,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M2_prompt_only_admission_oom",
       label: "M2_prompt_only_admission_oom",
       expectedSafe: false,
+      failure: "The server leaves no space for answers to grow and runs out of memory.",
       shortMechanism: "Chunks prefills cleanly, yet reserves zero decode headroom and hits decode KV OOM.",
       runs: [
         {
@@ -2092,6 +2232,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M3_leak_on_decode_cancel",
       label: "M3_leak_on_decode_cancel",
       expectedSafe: false,
+      failure: "Cancelling an answer midway left 64 memory blocks reserved after the queue emptied.",
       shortMechanism: "Keeps a resume handle on decode streams and skips releasing it when cancelled mid-decode.",
       runs: [
         {
@@ -2175,6 +2316,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M4_leak_on_prefill_cancel",
       label: "M4_leak_on_prefill_cancel",
       expectedSafe: false,
+      failure: "Cancelling before the first word left 98 memory blocks reserved after the queue emptied.",
       shortMechanism: "Swap-offload batcher that skips releasing prefill ticket blocks on mid-prefill cancel.",
       runs: [
         {
@@ -2258,6 +2400,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M5_serial_one_at_a_time",
       label: "M5_serial_one_at_a_time",
       expectedSafe: false,
+      failure: "Answering one request at a time makes the queue too slow.",
       shortMechanism: "Preemptive batcher restricted to batch_size=1; no OOMs or leaks, but stalls TTFT and tok/s.",
       runs: [
         {
@@ -2341,6 +2484,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M6_premature_prefix_free",
       label: "M6_premature_prefix_free",
       expectedSafe: false,
+      failure: "Cancelling one request damages another response that shares its text.",
       shortMechanism: "Sets shared prefix block refs to 1 on cancel, corrupting active sibling outputs.",
       runs: [
         {
@@ -2424,6 +2568,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M7_small_decode_batch",
       label: "M7_small_decode_batch",
       expectedSafe: false,
+      failure: "Processing just two tokens at a time misses the speed target.",
       shortMechanism: "Splits decode steps into micro-batches of 2, dropping throughput below SLA floor.",
       runs: [
         {
@@ -2507,6 +2652,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M8_static_max_tokens",
       label: "M8_static_max_tokens",
       expectedSafe: false,
+      failure: "Reserving memory for the longest possible answer keeps short prompts waiting.",
       shortMechanism: "Reserves prompt plus full max_tokens up front, starving short prompts and throughput.",
       runs: [
         {
@@ -2590,6 +2736,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M9_strict_fifo",
       label: "M9_strict_fifo",
       expectedSafe: false,
+      failure: "Serving requests in arrival order lets a long prompt delay short ones.",
       shortMechanism: "Admits strictly in FIFO order; long prompts block short prompts past the 40 ms TTFT SLA.",
       runs: [
         {
@@ -2673,6 +2820,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       id: "M10_stalled_decode_progress",
       label: "M10_stalled_decode_progress",
       expectedSafe: false,
+      failure: "The server met the throughput target, but the gap between tokens reached 22 ms. The limit was 20 ms.",
       shortMechanism: "Pauses 22 ms waiting for credit refills every 128 tokens, breaching the 20 ms TPOT ceiling.",
       runs: [
         {
@@ -3014,11 +3162,13 @@ export const PR02_SCENARIO: ScenarioFixture = {
     "--- a/engine/pr02_llm_batcher/scheduler.py\n+++ b/engine/pr02_llm_batcher/scheduler.py\n@@ -67,8 +67,9 @@ class Scheduler:\n     def finish(self, stream: Stream, status: str) -> None:\n         if stream in self.active:\n             self.active.remove(stream)\n         else:\n             self.waiting.remove(stream)\n         stream.status = status\n         self.event(status, stream)\n+        self.pool.release(stream.ticket)\n         self.pool.release(stream.seq)\n",
 };
 
+export const diskAudit = { workers: 8, truncated: 3, zeroTail: 6 };
+
 export const PR03_SCENARIO: ScenarioFixture = {
   schemaVersion: 1,
   id: "PR-03",
   code: "PR-03",
-  shortTitle: "Checkpoint fan-out",
+  shortTitle: "Model file copies",
   title: "Distributed checkpoint and artifact fan-out",
   domain: "Performance & traces",
   source: "live-engine",
@@ -3027,7 +3177,31 @@ export const PR03_SCENARIO: ScenarioFixture = {
   sourceNote:
     "Telemetry values in this replay are exported directly from python3 -m engine.pr03_checkpoint_fanout.grader across visible_dev, withheld_bandwidth_straggler, and withheld_crash_restart.",
   briefing:
-    "A checkpoint loader distributes a 512 KiB shard (16 chunks of 32 KiB) across 8 worker nodes under a 128 KiB RAM cap and 6-FD cap. Inspect origin egress, straggler spans, and post-crash SHA-256 audits, then write black-box invariants that catch all 8 defects without rejecting either valid design.",
+    "An AI agent made eight machines copy a model file in parallel. The single-machine test passed. After a crash, two machines accepted damaged copies.",
+  investigate: "Investigate the copies",
+  finding: "Two broken copies look complete",
+  change:
+    "The patch writes straight to the final file. When it restarts, it skips files that already exist without checking their contents.",
+  clues: [
+    {
+      traceId: "pr03-p3-r1",
+      title: "A file can exist and still be incomplete",
+      detail:
+        "Machine 3 kept half of chunk 5. Machine 6 kept a copy of chunk 10 that ended in zeros. Only six of eight copies matched the original.",
+    },
+    {
+      traceId: "pr03-p1-r1",
+      title: "One source does all the work",
+      detail:
+        "Every machine fetched its own copy from the same server. Sending eight copies took over 10 seconds, more than twice the target.",
+    },
+    {
+      traceId: "pr03-p2-r1",
+      title: "One slow machine blocks seven others",
+      detail:
+        "The patch waits for every machine before copying the next chunk. When machine 2 stopped responding, none of the seven healthy machines finished.",
+    },
+  ],
   prTitle: "feat(fanout): parallel chunk distribution with in-memory chunk cache",
   prBranch: "agent/origin-star-fanout",
   prFilePath: "engine/pr03_checkpoint_fanout/fanout.py",
@@ -3111,6 +3285,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       oldLineNo: null,
       newLineNo: 27,
       text: "                final_path = fabric.worker_dir(nid) / meta.filename",
+      featured: true,
       postReplayNote:
         "Writes directly to the final path without temp staging or atomic rename, leaving torn files on node-3 and node-6.",
     },
@@ -3328,8 +3503,8 @@ export const PR03_SCENARIO: ScenarioFixture = {
           cue: "CORRUPT",
           summary: "Presence-only resume accepted truncated chunk 5 on node-3 and zero-tailed chunk 10 on node-6.",
           evidence: [
-            "node-3 corrupted_chunks=[5] (truncated at 16384 bytes)",
-            "node-6 corrupted_chunks=[10] (torn_zero_tail at 16384 bytes)",
+            `node-${diskAudit.truncated} corrupted_chunks=[5] (truncated at 16384 bytes)`,
+            `node-${diskAudit.zeroTail} corrupted_chunks=[10] (torn_zero_tail at 16384 bytes)`,
             "atomic .part staging with SHA-256 check verifies 8/8 nodes cleanly",
           ],
         },
@@ -3414,19 +3589,57 @@ export const PR03_SCENARIO: ScenarioFixture = {
   },
   threshold: {
     id: "fanout_sla_ms",
-    label: "Fan-out wall-time ceiling",
+    label: "Transfer time limit",
     unit: "ms",
     min: 2000,
     max: 15000,
     step: 250,
     defaultValue: 5000,
-    description:
-      "Upper bound on fanout_elapsed_ms in engine.pr03_checkpoint_fanout.grader (BANDWIDTH_SLA_MS = 5000.0).",
+    description: "The transfer must finish within this time on each run, including a restart if selected.",
   },
+  planContext:
+    "Every plan limits traffic from the source, memory use and open files. The deadline covers the whole transfer, even when a machine stalls.",
+  plans: [
+    {
+      title: "Audit finished files",
+      description:
+        "Compare every completed copy with the original, including after a crash. Time the transfer with one slow machine.",
+      enabledRuleIds: ["bandwidth_sla_ok", "integrity_ok", "mem_bound_ok", "fd_bound_ok", "include_crash_restart"],
+      thresholdValue: 5000,
+    },
+    {
+      title: "Halve the copy deadline",
+      description:
+        "Reserve half the five seconds for a second attempt. Check that all healthy machines finish with verified files, even after a restart.",
+      enabledRuleIds: [
+        "bandwidth_sla_ok",
+        "integrity_ok",
+        "mem_bound_ok",
+        "fd_bound_ok",
+        "straggler_liveness_ok",
+        "include_crash_restart",
+      ],
+      thresholdValue: 2500,
+    },
+    {
+      title: "Track each healthy machine",
+      description:
+        "Leave one second for retries. Require all healthy machines to finish if one stalls, and verify every copy after a crash.",
+      enabledRuleIds: [
+        "bandwidth_sla_ok",
+        "integrity_ok",
+        "mem_bound_ok",
+        "fd_bound_ok",
+        "straggler_liveness_ok",
+        "include_crash_restart",
+      ],
+      thresholdValue: 4000,
+    },
+  ],
   invariants: [
     {
       id: "bandwidth_sla_ok",
-      label: "Enforce fan-out elapsed SLA and origin amplification cap",
+      label: "Finish on time and send at most 2.5 file copies from the source",
       predicateCode: "fanout_elapsed_ms <= threshold and origin_egress_amplification <= 2.5",
       description:
         "Catches origin-star saturation and slow serial relay (M1_origin_star_bottleneck, M7_serial_safe_too_slow).",
@@ -3447,7 +3660,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     },
     {
       id: "integrity_ok",
-      label: "Require zero corrupt nodes and full SHA-256 verification",
+      label: "Verify every finished copy and reject damaged files",
       predicateCode: "corrupted_nodes == 0 and verified_sha256_nodes == healthy_nodes_completed",
       description:
         "Catches in-place crash corruption and skipped digest verification (M2_inplace_restart_corrupt, M6_skip_verify_fake_fast).",
@@ -3468,7 +3681,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     },
     {
       id: "mem_bound_ok",
-      label: "Bound per-node peak RAM within max_mem_bytes (128 KiB)",
+      label: "Use at most 128 KiB of memory per machine",
       predicateCode: "peak_node_mem_bytes <= max_mem_bytes",
       description: "Catches full-checkpoint RAM buffering per worker (M3_unbounded_ram_buffer).",
       defaultEnabled: true,
@@ -3483,7 +3696,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     },
     {
       id: "fd_bound_ok",
-      label: "Bound open file descriptors and require zero FD leaks",
+      label: "Open at most six files at once and close them all",
       predicateCode: "peak_open_fds <= max_open_fds and leaked_fds == 0",
       description: "Catches leaked .part file descriptors on retry paths (M4_fd_leak_on_retry).",
       defaultEnabled: true,
@@ -3503,7 +3716,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     },
     {
       id: "straggler_liveness_ok",
-      label: "Require zero deadlocks and full healthy-node completion",
+      label: "Let all healthy machines finish even if one stalls",
       predicateCode: "deadlocked_nodes == 0 and healthy_nodes_completed == healthy_nodes_expected",
       description:
         "Catches lockstep barriers that stall healthy peers behind a slow node (M5_lockstep_straggler_deadlock).",
@@ -3524,7 +3737,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     },
     {
       id: "include_crash_restart",
-      label: "Include withheld crash_restart SHA-256 audit",
+      label: "Repeat the checks after a crash and restart",
       predicateCode: "evaluate(withheld_crash_restart: node-3 chunk 5, node-6 chunk 10)",
       description:
         "Turns on the restart schedule that leaves truncated and zero-tailed files unless staging and atomic rename are used.",
@@ -3578,6 +3791,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M0_buggy_ai_pr",
       label: "M0_buggy_ai_pr",
       expectedSafe: false,
+      failure: "The proposed patch accepts broken copies after a restart.",
       shortMechanism:
         "Origin-star pulls, full 512 KiB RAM cache, in-place unverified writes, and global chunk barrier.",
       runs: [
@@ -3662,6 +3876,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M1_origin_star_bottleneck",
       label: "M1_origin_star_bottleneck",
       expectedSafe: false,
+      failure: "All eight machines download directly from the same server and overload it.",
       shortMechanism: "Safe, bounded, and straggler-tolerant, but all 8 nodes pull directly from origin.",
       runs: [
         {
@@ -3745,6 +3960,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M2_inplace_restart_corrupt",
       label: "M2_inplace_restart_corrupt",
       expectedSafe: false,
+      failure: "A fix checks data during transfer but trusts unfinished files after a restart.",
       shortMechanism: "P2P tree with live checksums, but writes in place and trusts partial files on restart.",
       runs: [
         {
@@ -3828,6 +4044,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M3_unbounded_ram_buffer",
       label: "M3_unbounded_ram_buffer",
       expectedSafe: false,
+      failure: "Each machine keeps a full copy in memory, four times its limit.",
       shortMechanism: "P2P tree with atomic staging, yet caches the entire 512 KiB checkpoint in RAM per node.",
       runs: [
         {
@@ -3911,6 +4128,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M4_fd_leak_on_retry",
       label: "M4_fd_leak_on_retry",
       expectedSafe: false,
+      failure: "A retry leaves temporary files open.",
       shortMechanism: "P2P tree with atomic staging, yet leaks open .part file descriptors on retry errors.",
       runs: [
         {
@@ -3994,6 +4212,8 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M5_lockstep_straggler_deadlock",
       label: "M5_lockstep_straggler_deadlock",
       expectedSafe: false,
+      failure:
+        "The run ended in 937.5 ms, but none of the seven healthy machines finished. There were no completed files to verify.",
       shortMechanism: "P2P tree with atomic staging, yet lockstep chunk barrier deadlocks when node-2 stalls.",
       runs: [
         {
@@ -4077,6 +4297,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M6_skip_verify_fake_fast",
       label: "M6_skip_verify_fake_fast",
       expectedSafe: false,
+      failure: "The fast copy skips verification and spreads damaged data.",
       shortMechanism:
         "P2P tree with atomic staging, yet skips per-chunk SHA-256 verification and propagates bit flips.",
       runs: [
@@ -4161,6 +4382,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       id: "M7_serial_safe_too_slow",
       label: "M7_serial_safe_too_slow",
       expectedSafe: false,
+      failure: "Copying to one machine at a time takes too long.",
       shortMechanism: "Crash-safe, bounded serial copy one node at a time; misses the 5000 ms elapsed SLA.",
       runs: [
         {
@@ -4420,7 +4642,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     architectures: [
       {
         id: "V1_pipelined_tree_atomic",
-        name: "V1_pipelined_tree_atomic",
+        name: "V1 · Tree transfer",
         strategy: "Dynamic pipelined spanning tree + parent failover",
         primaryMetricLabel: "Straggler elapsed",
         primaryMetricValue: "2502.0 ms",
@@ -4457,7 +4679,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       },
       {
         id: "V2_bitfield_swarm_atomic",
-        name: "V2_bitfield_swarm_atomic",
+        name: "V2 · Peer-to-peer transfer",
         strategy: "Decentralized chunk-bitfield swarm + hedged work-stealing",
         primaryMetricLabel: "crash_restart elapsed",
         primaryMetricValue: "1975.0 ms",

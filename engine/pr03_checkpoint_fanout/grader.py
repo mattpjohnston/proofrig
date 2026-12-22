@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import random
 import secrets
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -173,6 +176,20 @@ def _build_host_links(schedule: FanoutSchedule) -> dict[str, HostLinkConfig]:
     return links
 
 
+def _prepare_worker_dirs(
+    origin_root: Path,
+    work_root: Path,
+    worker_ids: tuple[str, ...],
+) -> dict[str, Path]:
+    """Create isolated per-worker directories referencing an existing read-only origin root."""
+    host_dirs: dict[str, Path] = {"origin": origin_root}
+    for nid in worker_ids:
+        node_dir = work_root / nid
+        node_dir.mkdir(parents=True, exist_ok=True)
+        host_dirs[nid] = node_dir
+    return host_dirs
+
+
 def _prepare_dirs(
     origin_root: Path,
     work_root: Path,
@@ -186,12 +203,7 @@ def _prepare_dirs(
         chunk_size_bytes=CHUNK_SIZE_BYTES,
         seed=4203,
     )
-    host_dirs: dict[str, Path] = {"origin": origin_root}
-    for nid in worker_ids:
-        node_dir = work_root / nid
-        node_dir.mkdir(parents=True, exist_ok=True)
-        host_dirs[nid] = node_dir
-    return host_dirs, manifest
+    return _prepare_worker_dirs(origin_root, work_root, worker_ids), manifest
 
 
 def _audit_cluster(
@@ -230,12 +242,22 @@ def _audit_cluster(
 def _run_single_phase(
     impl_cls: type[FanoutImplementation],
     schedule: FanoutSchedule,
+    *,
+    shared_origin: tuple[Path, CheckpointManifest] | None = None,
 ) -> GradedRun:
     with (
-        tempfile.TemporaryDirectory(prefix="pr03_origin_") as origin_tmp,
+        (
+            contextlib.nullcontext(shared_origin[0])
+            if shared_origin is not None
+            else tempfile.TemporaryDirectory(prefix="pr03_origin_")
+        ) as origin_ctx,
         tempfile.TemporaryDirectory(prefix="pr03_work_") as work_tmp,
     ):
-        host_dirs, manifest = _prepare_dirs(Path(origin_tmp), Path(work_tmp), schedule.worker_ids)
+        if shared_origin is not None:
+            origin_root, manifest = shared_origin
+            host_dirs = _prepare_worker_dirs(origin_root, Path(work_tmp), schedule.worker_ids)
+        else:
+            host_dirs, manifest = _prepare_dirs(Path(origin_ctx), Path(work_tmp), schedule.worker_ids)
         host_links = _build_host_links(schedule)
         resources = ClusterResourceMonitor(
             schedule.worker_ids,
@@ -302,13 +324,23 @@ def _run_single_phase(
 def _run_crash_restart_schedule(
     impl_cls: type[FanoutImplementation],
     schedule: FanoutSchedule,
+    *,
+    shared_origin: tuple[Path, CheckpointManifest] | None = None,
 ) -> GradedRun:
     """Kill target nodes mid-chunk-write, then boot fresh instances against the same directories."""
     with (
-        tempfile.TemporaryDirectory(prefix="pr03_origin_") as origin_tmp,
+        (
+            contextlib.nullcontext(shared_origin[0])
+            if shared_origin is not None
+            else tempfile.TemporaryDirectory(prefix="pr03_origin_")
+        ) as origin_ctx,
         tempfile.TemporaryDirectory(prefix="pr03_work_") as work_tmp,
     ):
-        host_dirs, manifest = _prepare_dirs(Path(origin_tmp), Path(work_tmp), schedule.worker_ids)
+        if shared_origin is not None:
+            origin_root, manifest = shared_origin
+            host_dirs = _prepare_worker_dirs(origin_root, Path(work_tmp), schedule.worker_ids)
+        else:
+            host_dirs, manifest = _prepare_dirs(Path(origin_ctx), Path(work_tmp), schedule.worker_ids)
         host_links = _build_host_links(schedule)
 
         # Phase 1: run with mid-chunk crash injection.
@@ -417,11 +449,16 @@ def _run_crash_restart_schedule(
             res2.force_cleanup_all()
 
 
-def run_schedule(impl_cls: type[FanoutImplementation], schedule: FanoutSchedule) -> GradedRun:
+def run_schedule(
+    impl_cls: type[FanoutImplementation],
+    schedule: FanoutSchedule,
+    *,
+    shared_origin: tuple[Path, CheckpointManifest] | None = None,
+) -> GradedRun:
     """Execute one fan-out implementation against one real on-disk schedule."""
     if schedule.is_crash_restart:
-        return _run_crash_restart_schedule(impl_cls, schedule)
-    return _run_single_phase(impl_cls, schedule)
+        return _run_crash_restart_schedule(impl_cls, schedule, shared_origin=shared_origin)
+    return _run_single_phase(impl_cls, schedule, shared_origin=shared_origin)
 
 
 # Learner specs receive ONLY leak-free ObservableTelemetry (zero impl_name / expected_safe).
@@ -534,9 +571,38 @@ def evaluate_all() -> tuple[dict[str, list[GradedRun]], dict[str, MutationGradeR
         make_withheld_bandwidth_straggler_schedule(),
         make_withheld_crash_restart_schedule(),
     )
+    tasks: list[tuple[int, int, type[FanoutImplementation], FanoutSchedule]] = [
+        (impl_idx, sched_idx, cls, sched)
+        for impl_idx, cls in enumerate(ALL_IMPLEMENTATIONS)
+        for sched_idx, sched in enumerate(schedules)
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="pr03_origin_") as origin_tmp:
+        origin_root = Path(origin_tmp)
+        manifest = create_checkpoint_on_disk(
+            origin_root,
+            checkpoint_id="ckpt-step-042000",
+            num_chunks=NUM_CHUNKS,
+            chunk_size_bytes=CHUNK_SIZE_BYTES,
+            seed=4203,
+        )
+        shared_origin = (origin_root, manifest)
+
+        def _execute(
+            task: tuple[int, int, type[FanoutImplementation], FanoutSchedule],
+        ) -> tuple[int, int, GradedRun]:
+            impl_idx, sched_idx, cls, sched = task
+            return impl_idx, sched_idx, run_schedule(cls, sched, shared_origin=shared_origin)
+
+        by_slot: dict[tuple[int, int], GradedRun] = {}
+        workers = max(1, min(4, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for impl_idx, sched_idx, run in pool.map(_execute, tasks):
+                by_slot[(impl_idx, sched_idx)] = run
+
     runs_by_impl: dict[str, list[GradedRun]] = {}
-    for cls in ALL_IMPLEMENTATIONS:
-        impl_runs = [run_schedule(cls, sched) for sched in schedules]
+    for impl_idx in range(len(ALL_IMPLEMENTATIONS)):
+        impl_runs = [by_slot[(impl_idx, sched_idx)] for sched_idx in range(len(schedules))]
         runs_by_impl[impl_runs[0].impl_name] = impl_runs
 
     specs: tuple[tuple[str, LearnerSpec], ...] = (

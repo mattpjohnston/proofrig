@@ -326,7 +326,11 @@ class GraderApiServer:
         return fixture
 
     def start_background(self) -> None:
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def serve_forever(self) -> None:

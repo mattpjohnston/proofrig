@@ -68,19 +68,20 @@ class BoundedSqlitePool:
     def _make_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.db_path,
-            timeout=5.0,
+            timeout=15.0,
             isolation_level=None,
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        # Skip physical fsync on disposable temp databases; OS page cache preserves process-restart durability.
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA busy_timeout=15000")
         return conn
 
     def _init_schema(self) -> None:
         conn = self._make_conn()
         try:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS orders (

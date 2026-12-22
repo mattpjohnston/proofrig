@@ -2,20 +2,45 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
 
+import scripts.run_sandbox_tests as runner_mod
+from engine.pr01_checkout import grader as pr01_grader
+from engine.pr01_checkout.db import BoundedSqlitePool
+from engine.pr01_checkout.implementations import (
+    ReconOnlyNoIdempService,
+    SafeOutboxService,
+)
+from engine.pr01_checkout.stripe_mock import StripeMockServer
 from engine.sandbox import (
+    SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
     SandboxValidationError,
+    cleanup_labeled_containers,
     detect_runtime,
     grade_submission_in_sandbox,
 )
-from engine.sandbox.runtime import _read_bounded_tail
+from engine.sandbox import runtime as sandbox_runtime
+from engine.sandbox.runtime import _read_bounded_tail, _validate_run_id
+from scripts.run_sandbox_tests import (
+    ALL_TEST_MODULES,
+    CONTAINER_CONTRACT_TARGETS,
+    FAST_CONTRACT_TARGETS,
+    discover_test_ids,
+)
 
 COMPLETE_PR01_SPEC = """
 def check(t):
@@ -170,6 +195,346 @@ class LearnerFanout(PipelinedTreeAtomicFanout):
 """
 
 
+class SandboxValidationAndCliTests(unittest.TestCase):
+    """Fast pure-Python validation, stream-tail, and CLI JSON error contract tests."""
+
+    def test_validation_rejects_nul_bytes_bad_image_and_non_finite_timeouts(self) -> None:
+        bad_configs = (
+            SandboxConfig(image="--privileged"),
+            SandboxConfig(timeout_sec=float("nan")),
+            SandboxConfig(timeout_sec=float("inf")),
+            SandboxConfig(timeout_sec=0.0),
+            SandboxConfig(cleanup_timeout_sec=float("nan")),
+            SandboxConfig(cleanup_timeout_sec=-1.0),
+        )
+        # Clear inherited sandbox env overrides so each bad SandboxConfig is validated directly.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PROOFRIG_SANDBOX_IMAGE", None)
+            os.environ.pop("PROOFRIG_SANDBOX_RUN_ID", None)
+            try:
+                grade_submission_in_sandbox(
+                    scenario="pr01",
+                    submission_kind="spec",
+                    submission_source="def check(t):\n    return True\x00",
+                )
+                raise AssertionError("Expected SandboxValidationError for NUL bytes")
+            except SandboxValidationError:
+                pass
+
+            for cfg in bad_configs:
+                try:
+                    grade_submission_in_sandbox(
+                        scenario="pr01",
+                        submission_kind="spec",
+                        submission_source=COMPLETE_PR01_SPEC,
+                        config=cfg,
+                    )
+                    raise AssertionError(f"Expected SandboxValidationError for {cfg}")
+                except SandboxValidationError:
+                    pass
+
+    def test_rolling_tail_exact_boundary_and_cli_json_errors(self) -> None:
+        for size, expected_trunc in ((15, False), (16, False), (17, True)):
+            sink: list[tuple[bytes, bool]] = []
+            _read_bounded_tail(io.BytesIO(b"x" * size), 16, sink)
+            data, truncated = sink[0]
+            assert len(data) == min(size, 16)
+            assert truncated is expected_trunc
+
+        cli_cases: tuple[tuple[list[str], bytes], ...] = (
+            (["--scenario", "pr01", "--kind", "spec", "--timeout", "nan"], b"def check(t): return False\n"),
+            (["--scenario", "invalid_id", "--kind", "spec"], b"def check(t): return False\n"),
+            (["--scenario", "pr01", "--kind", "spec", "--unknown-flag"], b"def check(t): return False\n"),
+            (["--scenario", "pr01", "--kind", "spec"], b"\xff\xfe\xfd"),
+        )
+
+        def _run_cli_case(case: tuple[list[str], bytes]) -> subprocess.CompletedProcess[bytes]:
+            args, stdin_bytes = case
+            return subprocess.run(
+                [sys.executable, "-m", "engine.sandbox.cli", *args],
+                input=stdin_bytes,
+                capture_output=True,
+                timeout=10.0,
+                check=False,
+            )
+
+        with ThreadPoolExecutor(max_workers=len(cli_cases)) as pool:
+            procs = list(pool.map(_run_cli_case, cli_cases))
+
+        for proc in procs:
+            assert proc.returncode == 2
+            payload = json.loads(proc.stdout.decode("utf-8"))
+            assert payload["ok"] is False
+            assert payload["passed"] is False
+            assert payload["error"]
+
+    def test_ci_lane_partition_covers_every_test_exactly_once(self) -> None:
+        all_ids = set(discover_test_ids(ALL_TEST_MODULES))
+        fast_ids = set(discover_test_ids(FAST_CONTRACT_TARGETS))
+        container_ids = set(discover_test_ids(CONTAINER_CONTRACT_TARGETS))
+
+        assert fast_ids
+        assert container_ids
+        assert fast_ids.isdisjoint(container_ids), f"Overlap: {fast_ids & container_ids}"
+        assert fast_ids | container_ids == all_ids, f"Symmetric diff: {(fast_ids | container_ids) ^ all_ids}"
+
+    def test_sandbox_runner_cli_rejects_bad_timeout_workers_and_discovery_errors(self) -> None:
+        runner = Path(__file__).resolve().parent.parent / "scripts" / "run_sandbox_tests.py"
+        for bad_run_id in ("--privileged", "has space", "a" * 65):
+            try:
+                _validate_run_id(bad_run_id)
+                raise AssertionError(f"Expected SandboxValidationError for run_id={bad_run_id!r}")
+            except SandboxValidationError:
+                pass
+
+        for args, env_patch in (
+            (["--timeout", "nan"], {}),
+            (["--timeout", "0"], {}),
+            (["--timeout", "-5"], {}),
+            (["--workers", "0"], {}),
+            ([], {"PROOFRIG_SANDBOX_WORKERS": "not-an-int"}),
+            (["tests.definitely_missing_module_xyz"], {}),
+        ):
+            env = dict(os.environ, **env_patch)
+            proc = subprocess.run(
+                [sys.executable, str(runner), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert proc.returncode == 2, (args, env_patch, proc.returncode, proc.stderr)
+            assert "ERROR:" in proc.stderr, (args, proc.stderr)
+            assert "_FailedTest" not in proc.stderr
+
+    def test_sandbox_runner_cancellation_stops_queued_tests(self) -> None:
+        runner = Path(__file__).resolve().parent.parent / "scripts" / "run_sandbox_tests.py"
+        with tempfile.TemporaryDirectory(prefix="proofrig-cancel-") as tmp:
+            tmp_path = Path(tmp)
+            started_marker = tmp_path / "first_started"
+            second_marker = tmp_path / "second_started"
+            child_pid_file = tmp_path / "grandchild_pid"
+            stage_path_file = tmp_path / "stage_dir_path"
+            mod_file = tmp_path / "cancel_probe_suite.py"
+            # Grandchild ignores SIGTERM so cancellation must escalate to SIGKILL across the
+            # whole process group even after the test leader exits, and must reclaim child TMPDIR.
+            child_script = (
+                "import os, pathlib, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                f"pathlib.Path({str(started_marker)!r}).write_text('1', encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            )
+            mod_file.write_text(
+                "import subprocess, sys, tempfile, unittest\n"
+                "from pathlib import Path\n"
+                "class CancelProbeTests(unittest.TestCase):\n"
+                "    def test_01_blocks_with_sigterm_ignoring_grandchild(self):\n"
+                "        stage = Path(tempfile.mkdtemp(prefix='proofrig-stage-probe-'))\n"
+                "        (stage / 'payload.py').write_text('x = 1\\n', encoding='utf-8')\n"
+                f"        Path({str(stage_path_file)!r}).write_text(str(stage), encoding='utf-8')\n"
+                f"        child = subprocess.Popen([sys.executable, '-c', {child_script!r}])\n"
+                "        child.wait()\n"
+                "    def test_02_must_not_run(self):\n"
+                f"        Path({str(second_marker)!r}).write_text('1', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = f"{tmp}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+            # Isolate this synthetic Python-only cancellation test from host OCI daemon probes.
+            env["PATH"] = ""
+            env.pop("PROOFRIG_CONTAINER_RUNTIME", None)
+            proc = subprocess.Popen(
+                [sys.executable, str(runner), "--workers", "1", "--timeout", "60", "cancel_probe_suite"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not started_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert started_marker.exists(), "First probe test did not start in time."
+                t_cancel = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=10.0)
+                cancel_elapsed = time.monotonic() - t_cancel
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate(timeout=5.0)
+
+            assert proc.returncode == 128 + signal.SIGTERM, proc.returncode
+            assert cancel_elapsed < 8.0, f"Cancellation took {cancel_elapsed:.2f}s; likely waited on timeout."
+            assert not second_marker.exists(), "Queued second test must not launch after SIGTERM."
+            grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                os.kill(grandchild_pid, 0)
+                raise AssertionError(f"SIGTERM-ignoring grandchild {grandchild_pid} survived runner SIGTERM.")
+            except ProcessLookupError:
+                pass
+            stage_dir = Path(stage_path_file.read_text(encoding="utf-8").strip())
+            assert not stage_dir.exists(), f"Staged temp dir {stage_dir} leaked after runner SIGTERM."
+
+    def test_sandbox_runner_only_cleans_dirty_runs_and_reports_unconfirmed_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-dirty-") as tmp:
+            tmp_path = Path(tmp)
+            failed_stage_file = tmp_path / "failed_stage_path"
+            third_started = tmp_path / "third_started"
+            mod_file = tmp_path / "dirty_probe_suite.py"
+            mod_file.write_text(
+                "import tempfile, time, unittest\n"
+                "from pathlib import Path\n"
+                "class DirtyProbeTests(unittest.TestCase):\n"
+                "    def test_01_passes_cleanly(self):\n"
+                "        self.assertTrue(True)\n"
+                "    def test_02_fails_assertion(self):\n"
+                "        stage = Path(tempfile.mkdtemp(prefix='proofrig-stage-fail-'))\n"
+                f"        Path({str(failed_stage_file)!r}).write_text(str(stage), encoding='utf-8')\n"
+                "        self.fail('simulated container cleanup failure')\n"
+                "    def test_03_times_out(self):\n"
+                f"        Path({str(third_started)!r}).write_text('1', encoding='utf-8')\n"
+                "        time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            cleaned_calls: list[str] = []
+            stage_existed_during_cleanup: list[bool] = []
+
+            def _failing_cleanup(run_id: str, *_args: object, **_kwargs: object) -> bool:
+                cleaned_calls.append(run_id)
+                if failed_stage_file.is_file():
+                    stage_existed_during_cleanup.append(Path(failed_stage_file.read_text(encoding="utf-8")).exists())
+                return False
+
+            prev_pythonpath = os.environ.get("PYTHONPATH")
+            os.environ["PYTHONPATH"] = f"{tmp}{os.pathsep}{prev_pythonpath or ''}".rstrip(os.pathsep)
+            sys.path.insert(0, tmp)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.object(runner_mod, "_resolve_pinned_runtime", return_value=None),
+                    mock.patch.object(runner_mod, "cleanup_labeled_containers", side_effect=_failing_cleanup),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = runner_mod.main(["--workers", "1", "--timeout", "0.6", "dirty_probe_suite"])
+            finally:
+                sys.path.remove(tmp)
+                sys.modules.pop("dirty_probe_suite", None)
+                if prev_pythonpath is None:
+                    os.environ.pop("PYTHONPATH", None)
+                else:
+                    os.environ["PYTHONPATH"] = prev_pythonpath
+
+            assert rc == 1, (rc, err_buf.getvalue())
+            assert third_started.exists()
+            # Both the failed test and timed-out test must be cleaned (not the cleanly-passed first test).
+            assert len(cleaned_calls) == 2, cleaned_calls
+            assert len(set(cleaned_calls)) == 2, cleaned_calls
+            # Failed test's staging dir must still exist while cleanup runs, and be gone afterward.
+            assert any(stage_existed_during_cleanup), stage_existed_during_cleanup
+            assert not Path(failed_stage_file.read_text(encoding="utf-8")).exists()
+            assert "Failed to confirm OCI container cleanup" in err_buf.getvalue(), err_buf.getvalue()
+
+    def test_cleanup_labeled_containers_strict_budget_runtime_isolation_and_relist(self) -> None:
+        # 1. Mixed batched rm failure ("no such container" + surviving container) must return False.
+        mixed_calls = [
+            subprocess.CompletedProcess(["podman", "ps"], 0, stdout="cid-gone\ncid-stuck\n", stderr=""),
+            subprocess.CompletedProcess(["podman", "rm"], 1, stdout="", stderr="Error: no such container: cid-gone"),
+            subprocess.CompletedProcess(["podman", "ps"], 0, stdout="cid-stuck\n", stderr=""),
+        ]
+        with (
+            mock.patch.object(sandbox_runtime.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(sandbox_runtime.subprocess, "run", side_effect=mixed_calls) as run_mock,
+        ):
+            assert cleanup_labeled_containers("run-mixed-1", runtime_choice="podman", timeout_sec=1.0) is False
+            assert run_mock.call_count == 3
+
+        # 2. Auto mode must attempt every installed runtime (never short-circuiting Docker after
+        # Podman fails) and must not treat an empty Docker listing as success when Podman fails.
+        queried_bins: list[str] = []
+
+        def _podman_fails_docker_empty(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            queried_bins.append(cmd[0])
+            if cmd[0].endswith("/podman"):
+                return subprocess.CompletedProcess(cmd, 125, stdout="", stderr="podman unavailable")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(sandbox_runtime.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(sandbox_runtime.subprocess, "run", side_effect=_podman_fails_docker_empty),
+        ):
+            assert cleanup_labeled_containers("run-fallback-1", runtime_choice="auto", timeout_sec=0.5) is False
+            assert queried_bins == ["/usr/bin/podman", "/usr/bin/docker"], queried_bins
+
+        # 3. Tight budget must pass bounded timeout directly to ps/rm without readiness probes.
+        observed_timeouts: list[float] = []
+
+        def _capture_timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            timeout_val = kwargs["timeout"]
+            assert isinstance(timeout_val, int | float), timeout_val
+            observed_timeouts.append(float(timeout_val))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(sandbox_runtime.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(sandbox_runtime.subprocess, "run", side_effect=_capture_timeout),
+        ):
+            assert cleanup_labeled_containers("run-budget-1", runtime_choice="podman", timeout_sec=0.25) is True
+            assert len(observed_timeouts) == 1
+            assert 0.0 < observed_timeouts[0] <= 0.25, observed_timeouts
+
+    @staticmethod
+    def _assert_202_reconciling_on_exhaustion(
+        service_cls: type[ReconOnlyNoIdempService] | type[SafeOutboxService],
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-exhaust-") as tmp:
+            stripe = StripeMockServer()
+            pool = BoundedSqlitePool(str(Path(tmp) / "checkout.sqlite3"), max_size=1, acquire_timeout_sec=0.05)
+            svc = service_cls(pool, stripe.base_url, stripe_timeout_sec=0.5)
+            # Pause any background reconciler so it cannot race on the 1-connection pool before get_order().
+            svc.close()
+            orig_mark_paid = svc._mark_paid
+            hold_ready = threading.Event()
+            release_hold = threading.Event()
+
+            def _hold_connection() -> None:
+                with pool.connection():
+                    hold_ready.set()
+                    release_hold.wait(timeout=5.0)
+
+            def _exhausted_mark_paid(order_id: str, charge_id: str) -> bool:
+                holder = threading.Thread(target=_hold_connection, daemon=True)
+                holder.start()
+                assert hold_ready.wait(timeout=2.0)
+                try:
+                    return orig_mark_paid(order_id, charge_id)
+                finally:
+                    release_hold.set()
+                    holder.join(timeout=2.0)
+
+            svc._mark_paid = _exhausted_mark_paid  # type: ignore[method-assign]
+            try:
+                status, body = svc.checkout("ord-exhaust", 4999)
+                assert status == 202, (service_cls.name, status, body)
+                assert body["status"] == "RECONCILING", (service_cls.name, body)
+                assert pool.stats()["pool_timeouts"] >= 1, service_cls.name
+                row = svc.get_order("ord-exhaust")
+                assert row is not None, service_cls.name
+                assert row["status"] == "PENDING", (service_cls.name, row)
+            finally:
+                svc.close()
+                pool.close()
+                stripe.close()
+
+    def test_pr01_m4_and_v1_return_202_reconciling_on_post_charge_pool_exhaustion(self) -> None:
+        self._assert_202_reconciling_on_exhaustion(ReconOnlyNoIdempService)
+        self._assert_202_reconciling_on_exhaustion(SafeOutboxService)
+
+
 class SandboxRunnerContractTests(unittest.TestCase):
     def test_pr01_complete_spec_passes_in_offline_container(self) -> None:
         result = grade_submission_in_sandbox(
@@ -265,21 +630,27 @@ class SandboxRunnerContractTests(unittest.TestCase):
     def test_pr01_valid_fix_and_imported_class_isolation_under_strict_umask(self) -> None:
         prev_umask = os.umask(0o077)
         try:
-            good = grade_submission_in_sandbox(
-                scenario="pr01",
-                submission_kind="fix",
-                submission_source=VALID_PR01_FIX,
-            )
+            # Must grade locally-defined MyBuggyAttempt, NOT the imported SafeOutboxService.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                good_fut = pool.submit(
+                    grade_submission_in_sandbox,
+                    scenario="pr01",
+                    submission_kind="fix",
+                    submission_source=VALID_PR01_FIX,
+                )
+                bad_fut = pool.submit(
+                    grade_submission_in_sandbox,
+                    scenario="pr01",
+                    submission_kind="fix",
+                    submission_source=IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX,
+                )
+                good = good_fut.result()
+                bad = bad_fut.result()
+
             assert good.ok, good
             assert good.passed, good
             assert len(good.report["schedules"]) == 3
 
-            # Must grade locally-defined MyBuggyAttempt, NOT the imported SafeOutboxService.
-            bad = grade_submission_in_sandbox(
-                scenario="pr01",
-                submission_kind="fix",
-                submission_source=IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX,
-            )
             assert bad.ok, bad
             assert not bad.passed, bad
             assert bad.report["implementation"] == "my_buggy_attempt"
@@ -290,135 +661,139 @@ class SandboxRunnerContractTests(unittest.TestCase):
         finally:
             os.umask(prev_umask)
 
-    def test_validation_rejects_nul_bytes_bad_image_and_non_finite_timeouts(self) -> None:
-        bad_configs = (
-            SandboxConfig(image="--privileged"),
-            SandboxConfig(timeout_sec=float("nan")),
-            SandboxConfig(timeout_sec=float("inf")),
-            SandboxConfig(timeout_sec=0.0),
-            SandboxConfig(cleanup_timeout_sec=float("nan")),
-            SandboxConfig(cleanup_timeout_sec=-1.0),
-        )
-        try:
-            grade_submission_in_sandbox(
-                scenario="pr01",
-                submission_kind="spec",
-                submission_source="def check(t):\n    return True\x00",
-            )
-            raise AssertionError("Expected SandboxValidationError for NUL bytes")
-        except SandboxValidationError:
-            pass
-
-        for cfg in bad_configs:
-            try:
-                grade_submission_in_sandbox(
-                    scenario="pr01",
-                    submission_kind="spec",
-                    submission_source=COMPLETE_PR01_SPEC,
-                    config=cfg,
-                )
-                raise AssertionError(f"Expected SandboxValidationError for {cfg}")
-            except SandboxValidationError:
-                pass
-
-    def test_rolling_tail_exact_boundary_and_cli_json_errors(self) -> None:
-        for size, expected_trunc in ((15, False), (16, False), (17, True)):
-            sink: list[tuple[bytes, bool]] = []
-            _read_bounded_tail(io.BytesIO(b"x" * size), 16, sink)
-            data, truncated = sink[0]
-            assert len(data) == min(size, 16)
-            assert truncated is expected_trunc
-
-        proc = subprocess.run(
-            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "pr01", "--kind", "spec", "--timeout", "nan"],
-            input="def check(t): return False\n",
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-        assert proc.returncode == 2
-        payload = json.loads(proc.stdout)
-        assert payload["ok"] is False
-        assert payload["passed"] is False
-        assert payload["error"]
-
-        bad_arg = subprocess.run(
-            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "invalid_id", "--kind", "spec"],
-            input=b"def check(t): return False\n",
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-        )
-        assert bad_arg.returncode == 2
-        bad_arg_payload = json.loads(bad_arg.stdout.decode("utf-8"))
-        assert bad_arg_payload["ok"] is False
-        assert bad_arg_payload["error"]
-
-        bad_flag = subprocess.run(
-            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "pr01", "--kind", "spec", "--unknown-flag"],
-            input=b"def check(t): return False\n",
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-        )
-        assert bad_flag.returncode == 2
-        bad_flag_payload = json.loads(bad_flag.stdout.decode("utf-8"))
-        assert bad_flag_payload["ok"] is False
-        assert bad_flag_payload["passed"] is False
-        assert bad_flag_payload["error"]
-
-        bad_utf8 = subprocess.run(
-            [sys.executable, "-m", "engine.sandbox.cli", "--scenario", "pr01", "--kind", "spec"],
-            input=b"\xff\xfe\xfd",
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-        )
-        assert bad_utf8.returncode == 2
-        bad_utf8_payload = json.loads(bad_utf8.stdout.decode("utf-8"))
-        assert bad_utf8_payload["ok"] is False
-        assert bad_utf8_payload["error"]
-
     def test_pr02_spec_and_fix_in_offline_container(self) -> None:
-        spec_res = grade_submission_in_sandbox(
-            scenario="pr02",
-            submission_kind="spec",
-            submission_source=COMPLETE_PR02_SPEC,
-        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            spec_fut = pool.submit(
+                grade_submission_in_sandbox,
+                scenario="pr02",
+                submission_kind="spec",
+                submission_source=COMPLETE_PR02_SPEC,
+            )
+            fix_fut = pool.submit(
+                grade_submission_in_sandbox,
+                scenario="pr02",
+                submission_kind="fix",
+                submission_source=VALID_PR02_FIX,
+            )
+            spec_res = spec_fut.result()
+            fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
         assert spec_res.report["defects_caught"] == 11
         assert spec_res.report["valid_accepted"] == 2
 
-        fix_res = grade_submission_in_sandbox(
-            scenario="pr02",
-            submission_kind="fix",
-            submission_source=VALID_PR02_FIX,
-        )
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
         assert len(fix_res.report["schedules"]) == 3
 
     def test_pr03_spec_and_fix_in_offline_container(self) -> None:
-        spec_res = grade_submission_in_sandbox(
-            scenario="pr03",
-            submission_kind="spec",
-            submission_source=COMPLETE_PR03_SPEC,
-        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            spec_fut = pool.submit(
+                grade_submission_in_sandbox,
+                scenario="pr03",
+                submission_kind="spec",
+                submission_source=COMPLETE_PR03_SPEC,
+            )
+            fix_fut = pool.submit(
+                grade_submission_in_sandbox,
+                scenario="pr03",
+                submission_kind="fix",
+                submission_source=VALID_PR03_FIX,
+            )
+            spec_res = spec_fut.result()
+            fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
         assert spec_res.report["defects_caught"] == 8
         assert spec_res.report["valid_accepted"] == 2
 
-        fix_res = grade_submission_in_sandbox(
-            scenario="pr03",
-            submission_kind="fix",
-            submission_source=VALID_PR03_FIX,
-        )
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
         assert len(fix_res.report["schedules"]) == 3
+
+    def test_pr01_slow_reconciliation_hits_strict_four_second_deadline(self) -> None:
+        class SlowReconcileLearnerService(SafeOutboxService):
+            name = "slow_reconcile_learner"
+
+            def flush_background(self) -> None:
+                time.sleep(4.5)
+                super().flush_background()
+
+        sched = pr01_grader.WorkloadSchedule(
+            name="reconcile_deadline_probe",
+            order_ids=("probe-01",),
+            concurrency=1,
+            pool_max_size=4,
+            pool_acquire_timeout_sec=0.14,
+            stripe_timeout_sec=0.10,
+            stripe_faults=pr01_grader.StripeFaultSchedule(),
+            db_faults=pr01_grader.DbFaultConfig(),
+        )
+        try:
+            pr01_grader.run_blackbox_workload(SlowReconcileLearnerService, sched)
+            raise AssertionError("Expected TimeoutError when learner flush_background exceeds 4s deadline.")
+        except TimeoutError:
+            pass
+
+    def test_interrupted_runner_cleans_up_container_and_process_tree(self) -> None:
+        _, runtime_bin = detect_runtime()
+        runner = Path(__file__).resolve().parent.parent / "scripts" / "run_sandbox_tests.py"
+        target_test = (
+            "tests.test_sandbox_runner.SandboxRunnerContractTests.test_timeout_kills_and_removes_specific_container"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(runner), "--workers", "1", target_test],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        prefix = f"pfrig-{proc.pid}-"
+        found_container: str | None = None
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                ps = subprocess.run(
+                    [
+                        runtime_bin,
+                        "ps",
+                        "-a",
+                        "--filter",
+                        f"label={SANDBOX_RUN_LABEL_KEY}",
+                        "--format",
+                        "{{.Names}}\t{{.Labels}}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                for line in ps.stdout.splitlines():
+                    if prefix in line:
+                        found_container = line.split("\t", 1)[0].strip()
+                        break
+                if found_container is not None:
+                    break
+                time.sleep(0.1)
+
+            assert found_container is not None, "Expected labeled sandbox container to start before SIGTERM."
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5.0)
+
+        assert proc.returncode == 128 + signal.SIGTERM, proc.returncode
+        ps_after = subprocess.run(
+            [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert found_container not in ps_after.stdout.splitlines(), (
+            f"Container {found_container} leaked after runner SIGTERM."
+        )
 
 
 if __name__ == "__main__":

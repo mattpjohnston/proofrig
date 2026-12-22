@@ -3,20 +3,177 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 
-bash scripts/check-repo-pstack.sh .
-bash tools/newbot-lint.sh --repo .
+MODE="all"
+for arg in "$@"; do
+  case "$arg" in
+    --python-only)
+      if [[ "$MODE" == "web" ]]; then
+        echo "Cannot combine --python-only and --web-only." >&2
+        exit 64
+      fi
+      MODE="python"
+      ;;
+    --web-only)
+      if [[ "$MODE" == "python" ]]; then
+        echo "Cannot combine --python-only and --web-only." >&2
+        exit 64
+      fi
+      MODE="web"
+      ;;
+    -h|--help)
+      echo "usage: $0 [--python-only|--web-only]" >&2
+      exit 0
+      ;;
+    *)
+      echo "usage: $0 [--python-only|--web-only]" >&2
+      exit 64
+      ;;
+  esac
+done
 
-ruff check --no-cache docs/venture/model engine tests
-ruff format --no-cache --check docs/venture/model engine tests
-ty check docs/venture/model engine tests
+LOG_DIR=$(mktemp -d)
+PIDS=()
+NAMES=()
+LOGS=()
+CANCELLED=0
+USE_SETSID=0
+if command -v setsid >/dev/null 2>&1; then
+  USE_SETSID=1
+fi
+USE_DEFAULT_INT=0
+if env --default-signal=INT true 2>/dev/null; then
+  USE_DEFAULT_INT=1
+fi
 
-python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
-python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
-python3 -m engine.pr01_checkout.grader >/dev/null
-python3 -m engine.pr02_llm_batcher.grader >/dev/null
-python3 -m engine.pr03_checkpoint_fanout.grader >/dev/null
+pid_or_group_alive() {
+  local pid="$1"
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if [[ "$USE_SETSID" -eq 1 ]] && kill -0 -- "-$pid" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
 
-python3 - <<'PY'
+terminate_pid() {
+  local pid="$1"
+  if [[ "$USE_SETSID" -eq 1 ]]; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+}
+
+kill_pid_force() {
+  local pid="$1"
+  if [[ "$USE_SETSID" -eq 1 ]]; then
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  fi
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+terminate_and_reap_all() {
+  local pid attempt alive
+  if [[ "${#PIDS[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  for pid in "${PIDS[@]}"; do
+    terminate_pid "$pid"
+  done
+  # Allow up to 7s for lanes (notably run_web_lane -> Playwright webServer teardown) to exit cleanly.
+  for ((attempt = 0; attempt < 70; attempt++)); do
+    alive=0
+    for pid in "${PIDS[@]}"; do
+      if pid_or_group_alive "$pid"; then
+        alive=1
+        break
+      fi
+    done
+    if [[ "$alive" -eq 0 ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  for pid in "${PIDS[@]}"; do
+    if pid_or_group_alive "$pid"; then
+      kill_pid_force "$pid"
+    fi
+  done
+  for pid in "${PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  PIDS=()
+}
+
+on_exit() {
+  terminate_and_reap_all
+  rm -rf "$LOG_DIR"
+}
+
+on_signal() {
+  local sig="$1"
+  CANCELLED=1
+  terminate_and_reap_all
+  exit $((128 + sig))
+}
+
+trap on_exit EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+
+spawn_check() {
+  local name="$1"
+  shift
+  local log="$LOG_DIR/${#PIDS[@]}.log"
+  if [[ "$USE_SETSID" -eq 1 ]]; then
+    setsid "$@" >"$log" 2>&1 &
+  else
+    "$@" >"$log" 2>&1 &
+  fi
+  PIDS+=("$!")
+  NAMES+=("$name")
+  LOGS+=("$log")
+}
+
+wait_all_checks() {
+  local failed=0
+  local i rc
+  for i in "${!PIDS[@]}"; do
+    if [[ "$CANCELLED" -ne 0 ]]; then
+      return 1
+    fi
+    rc=0
+    wait "${PIDS[$i]}" || rc=$?
+    if [[ "$CANCELLED" -ne 0 ]]; then
+      return 1
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+      echo "FAIL [${NAMES[$i]}] (exit $rc)" >&2
+      if [[ -f "${LOGS[$i]}" ]]; then
+        cat "${LOGS[$i]}" >&2
+      fi
+      failed=1
+    fi
+  done
+  PIDS=()
+  NAMES=()
+  LOGS=()
+  return "$failed"
+}
+
+run_policy_and_static_python() {
+  bash scripts/check-repo-pstack.sh .
+  bash tools/newbot-lint.sh --repo .
+
+  ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py
+  ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py
+  ty check docs/venture/model engine tests scripts/run_sandbox_tests.py
+
+  python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
+  python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
+
+  python3 - <<'PY'
 import csv
 import pathlib
 import re
@@ -48,13 +205,258 @@ for idx, row in enumerate(rows[1:], start=2):
     assert row[9] in {"keep", "discard"}, f"Row {idx} invalid verdict: {row[9]}"
 PY
 
-if [[ -f apps/web/package.json ]]; then
-  pnpm --dir apps/web exec oxfmt --check .
-  pnpm --dir apps/web exec oxlint --type-aware --deny-warnings .
-  pnpm --dir apps/web exec tsc --noEmit
-  pnpm --dir apps/web run test
-  pnpm --dir apps/web run build
-  pnpm --dir apps/web run test:e2e
+  python3 -m unittest \
+    tests.test_sandbox_runner.SandboxValidationAndCliTests \
+    tests.test_api_and_starters.StarterArchiveContractTests
+}
+
+run_web_lane() {
+  if [[ ! -f apps/web/package.json ]]; then
+    return 0
+  fi
+
+  # Non-local so the subshell's EXIT trap can still inspect them after run_web_lane returns.
+  WEB_PIDS=()
+  PW_PID=""
+  PREVIEW_PID=""
+  local web_names=()
+  local web_logs=()
+  local i rc failed=0
+
+  # shellcheck disable=SC2329
+  stop_session_pid() {
+    local pid="$1"
+    local initial_sig="$2"
+    local grace_ticks="$3"
+    local attempt
+    if [[ -z "$pid" ]]; then
+      return 0
+    fi
+    if [[ "$USE_SETSID" -eq 1 && "$initial_sig" == "TERM" ]]; then
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    else
+      kill "-$initial_sig" "$pid" 2>/dev/null || true
+    fi
+    for ((attempt = 0; attempt < grace_ticks; attempt++)); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        if [[ "$USE_SETSID" -ne 1 ]] || ! kill -0 -- "-$pid" 2>/dev/null; then
+          break
+        fi
+      fi
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null || { [[ "$USE_SETSID" -eq 1 ]] && kill -0 -- "-$pid" 2>/dev/null; }; then
+      if [[ "$USE_SETSID" -eq 1 ]]; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+      fi
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+  }
+
+  # shellcheck disable=SC2329
+  terminate_web_children() {
+    local pid attempt alive
+    if [[ -n "${PW_PID:-}" ]]; then
+      stop_session_pid "$PW_PID" INT 40
+      PW_PID=""
+    fi
+    # Stop the script-owned vite preview + workerd process group independently so even a
+    # forced SIGKILL of a hung Playwright process cannot leave port 4296 occupied.
+    if [[ -n "${PREVIEW_PID:-}" ]]; then
+      stop_session_pid "$PREVIEW_PID" TERM 20
+      PREVIEW_PID=""
+    fi
+
+    if [[ "${#WEB_PIDS[@]}" -gt 0 ]]; then
+      for pid in "${WEB_PIDS[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+      done
+      for ((attempt = 0; attempt < 20; attempt++)); do
+        alive=0
+        for pid in "${WEB_PIDS[@]}"; do
+          if kill -0 "$pid" 2>/dev/null; then
+            alive=1
+            break
+          fi
+        done
+        if [[ "$alive" -eq 0 ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+      for pid in "${WEB_PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      done
+      for pid in "${WEB_PIDS[@]}"; do
+        wait "$pid" 2>/dev/null || true
+      done
+      WEB_PIDS=()
+    fi
+  }
+
+  # shellcheck disable=SC2329
+  on_web_signal() {
+    local sig="$1"
+    terminate_web_children
+    exit $((128 + sig))
+  }
+
+  trap terminate_web_children EXIT
+  trap 'on_web_signal 2' INT
+  trap 'on_web_signal 15' TERM
+
+  local -a labels=("web:oxfmt" "web:oxlint" "web:tsc" "web:vitest")
+  local -a cmds=(
+    "pnpm --dir apps/web exec oxfmt --check ."
+    "pnpm --dir apps/web exec oxlint --type-aware --deny-warnings ."
+    "pnpm --dir apps/web exec tsc --noEmit"
+    "pnpm --dir apps/web run test"
+  )
+
+  for i in "${!cmds[@]}"; do
+    local log="$LOG_DIR/web-$i.log"
+    bash -c "${cmds[$i]}" >"$log" 2>&1 &
+    WEB_PIDS+=("$!")
+    web_names+=("${labels[$i]}")
+    web_logs+=("$log")
+  done
+
+  for i in "${!WEB_PIDS[@]}"; do
+    rc=0
+    wait "${WEB_PIDS[$i]}" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      echo "FAIL [${web_names[$i]}] (exit $rc)" >&2
+      if [[ -f "${web_logs[$i]}" ]]; then
+        cat "${web_logs[$i]}" >&2
+      fi
+      failed=1
+    fi
+  done
+  WEB_PIDS=()
+  if [[ "$failed" -ne 0 ]]; then
+    return 1
+  fi
+
+  pnpm --dir apps/web run build &
+  WEB_PIDS=("$!")
+  rc=0
+  wait "${WEB_PIDS[0]}" || rc=$?
+  WEB_PIDS=()
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+
+  local web_port="${PROOFRIG_WEB_PORT:-4296}"
+  if ! [[ "$web_port" =~ ^[0-9]+$ ]] || ((web_port < 1 || web_port > 65535)); then
+    echo "Invalid PROOFRIG_WEB_PORT: $web_port" >&2
+    return 1
+  fi
+
+  if [[ -x apps/web/node_modules/.bin/playwright && -x apps/web/node_modules/.bin/vite ]]; then
+    # Fail fast if another process already owns the target port so readiness cannot match a stale server.
+    if ! node -e '
+      const net = require("node:net");
+      const port = Number(process.argv[1]);
+      const srv = net.createServer();
+      srv.once("error", () => process.exit(1));
+      srv.listen(port, "127.0.0.1", () => srv.close(() => process.exit(0)));
+    ' "$web_port"; then
+      echo "FAIL [web:preview-port] 127.0.0.1:${web_port} is already in use." >&2
+      return 1
+    fi
+
+    local -a preview_cmd=()
+    if [[ "$USE_SETSID" -eq 1 ]]; then
+      preview_cmd+=(setsid)
+    fi
+    preview_cmd+=(
+      env X_LOCAL_EXPLORER=false X_LOCAL_OBSERVABILITY=false
+      bash -c "cd apps/web && exec ./node_modules/.bin/vite preview --host 127.0.0.1 --port ${web_port} --strictPort --bypass-lock"
+    )
+    "${preview_cmd[@]}" >"$LOG_DIR/web-preview.log" 2>&1 &
+    PREVIEW_PID="$!"
+
+    node -e '
+      const [url, pidStr] = process.argv.slice(1);
+      const pid = Number(pidStr);
+      const deadline = Date.now() + 30000;
+      (async () => {
+        while (Date.now() < deadline) {
+          try { process.kill(pid, 0); } catch { process.exit(2); }
+          try {
+            const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
+            if (res.ok) process.exit(0);
+          } catch {}
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        process.exit(1);
+      })();
+    ' "http://127.0.0.1:${web_port}/" "$PREVIEW_PID" &
+    WEB_PIDS=("$!")
+    rc=0
+    wait "${WEB_PIDS[0]}" || rc=$?
+    WEB_PIDS=()
+    if [[ "$rc" -ne 0 ]] || ! kill -0 "$PREVIEW_PID" 2>/dev/null; then
+      echo "FAIL [web:preview-ready] (exit $rc)" >&2
+      cat "$LOG_DIR/web-preview.log" >&2 || true
+      terminate_web_children
+      return 1
+    fi
+
+    local -a pw_cmd=()
+    if [[ "$USE_SETSID" -eq 1 ]]; then
+      pw_cmd+=(setsid)
+    fi
+    if [[ "$USE_DEFAULT_INT" -eq 1 ]]; then
+      # Reset SIGINT from SIG_IGN (inherited by background jobs in non-interactive bash)
+      # so Playwright receives SIGINT cleanly even during early startup.
+      pw_cmd+=(env --default-signal=INT PROOFRIG_WEB_EXTERNAL_SERVER=1)
+    else
+      pw_cmd+=(env PROOFRIG_WEB_EXTERNAL_SERVER=1)
+    fi
+    pw_cmd+=(bash -c 'cd apps/web && exec ./node_modules/.bin/playwright test')
+    "${pw_cmd[@]}" &
+    PW_PID="$!"
+    rc=0
+    wait "$PW_PID" || rc=$?
+    PW_PID=""
+    if [[ "$rc" -eq 0 ]] && ! kill -0 "$PREVIEW_PID" 2>/dev/null; then
+      echo "FAIL [web:preview-exited] owned preview server exited prematurely during E2E run." >&2
+      cat "$LOG_DIR/web-preview.log" >&2 || true
+      rc=1
+    fi
+    terminate_web_children
+    return "$rc"
+  else
+    pnpm --dir apps/web run test:e2e &
+    WEB_PIDS=("$!")
+    rc=0
+    wait "${WEB_PIDS[0]}" || rc=$?
+    WEB_PIDS=()
+    return "$rc"
+  fi
+}
+
+run_pr02_and_pr03_graders() {
+  python3 -m engine.pr02_llm_batcher.grader
+  python3 -m engine.pr03_checkpoint_fanout.grader
+}
+
+export -f run_policy_and_static_python run_pr02_and_pr03_graders run_web_lane
+export LOG_DIR USE_SETSID USE_DEFAULT_INT
+
+if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
+  spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
+  spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
+  spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
 fi
 
+if [[ "$MODE" == "all" || "$MODE" == "web" ]]; then
+  spawn_check "web:lint-typecheck-unit-build-e2e" bash -euo pipefail -c 'run_web_lane'
+fi
+
+wait_all_checks
 echo "ProofRig repo checks passed."

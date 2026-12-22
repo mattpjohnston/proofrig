@@ -17,8 +17,11 @@ from typing import Any
 from .db import BoundedSqlitePool, DbFaultConfig
 from .implementations import (
     ALL_IMPLEMENTATIONS,
+    BackoffOnlyService,
+    BuggyAiPrService,
     CheckoutHttpServer,
     CheckoutService,
+    SlowSerialSafeService,
 )
 from .stripe_mock import StripeFaultSchedule, StripeMockServer
 
@@ -122,12 +125,18 @@ def make_withheld_schedule() -> WorkloadSchedule:
     )
 
 
-def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    timeout_sec: float = 4.0,
+) -> tuple[int, dict[str, Any]]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8")
@@ -207,12 +216,17 @@ def run_blackbox_workload(
         try:
             t_start = time.perf_counter()
 
+            # Only M7_slow_serial_safe's intentionally serialized 28-order queue needs >4s HTTP headroom;
+            # learner fixes, /_reconcile, /metrics, /orders, and crash-restart keep the strict 4s deadline.
+            checkout_timeout_sec = 15.0 if service_cls is SlowSerialSafeService else 4.0
+
             def fire_order(oid: str) -> tuple[int, float]:
                 t0 = time.perf_counter()
                 status, _ = _http_json(
                     f"{server.base_url}/checkout",
                     method="POST",
                     body={"order_id": oid, "amount_cents": ORDER_AMOUNT_CENTS},
+                    timeout_sec=checkout_timeout_sec,
                 )
                 return status, (time.perf_counter() - t0) * 1000.0
 
@@ -419,14 +433,57 @@ def grade_spec_across_mutants(
     )
 
 
+def _workload_priority(service_cls: type[CheckoutService], schedule: WorkloadSchedule | None) -> int:
+    """Schedule longest-running workloads first (LPT) so slow serial runs overlap with fast ones."""
+    if service_cls is SlowSerialSafeService:
+        if schedule is None:
+            return 3
+        return 0 if schedule.name == "withheld_eval" else 1
+    if service_cls in (BackoffOnlyService, BuggyAiPrService) and schedule is not None:
+        return 2
+    return 4
+
+
+def run_all_implementations(
+    schedules: tuple[WorkloadSchedule, ...] | None = None,
+    *,
+    max_workers: int = 2,
+) -> dict[str, list[GradedRun]]:
+    """Run all PR-01 implementations across all schedules with bounded LPT concurrency.
+
+    Defaulting to 2 workers overlaps M7's two long serial schedules without saturating
+    the Python GIL or 140ms SQLite pool acquire deadlines on 2-vCPU CI/container runners.
+    """
+    active_schedules = schedules if schedules is not None else (make_visible_schedule(), make_withheld_schedule())
+    tasks: list[tuple[int, int, type[CheckoutService], WorkloadSchedule | None]] = []
+    for impl_idx, cls in enumerate(ALL_IMPLEMENTATIONS):
+        for sched_idx, sched in enumerate(active_schedules):
+            tasks.append((impl_idx, sched_idx, cls, sched))
+        tasks.append((impl_idx, len(active_schedules), cls, None))
+
+    tasks.sort(key=lambda item: (_workload_priority(item[2], item[3]), item[0], item[1]))
+
+    def _execute(task: tuple[int, int, type[CheckoutService], WorkloadSchedule | None]) -> tuple[int, int, GradedRun]:
+        impl_idx, sched_idx, cls, sched = task
+        run = run_crash_restart_workload(cls) if sched is None else run_blackbox_workload(cls, sched)
+        return impl_idx, sched_idx, run
+
+    by_slot: dict[tuple[int, int], GradedRun] = {}
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        for impl_idx, sched_idx, run in pool.map(_execute, tasks):
+            by_slot[(impl_idx, sched_idx)] = run
+
+    num_schedules = len(active_schedules) + 1
+    runs_by_impl: dict[str, list[GradedRun]] = {}
+    for impl_idx in range(len(ALL_IMPLEMENTATIONS)):
+        impl_runs = [by_slot[(impl_idx, sched_idx)] for sched_idx in range(num_schedules)]
+        runs_by_impl[impl_runs[0].impl_name] = impl_runs
+    return runs_by_impl
+
+
 def export_replay_fixture() -> dict[str, Any]:
     """Run all PR-01 implementations and return JSON-compatible telemetry and ablation data."""
-    schedules = (make_visible_schedule(), make_withheld_schedule())
-    runs_by_impl: dict[str, list[GradedRun]] = {}
-    for cls in ALL_IMPLEMENTATIONS:
-        impl_runs = [run_blackbox_workload(cls, sched) for sched in schedules]
-        impl_runs.append(run_crash_restart_workload(cls))
-        runs_by_impl[impl_runs[0].impl_name] = impl_runs
+    runs_by_impl = run_all_implementations()
 
     specs: tuple[tuple[str, LearnerSpec], ...] = (
         ("Ablation_NoSLA", spec_ablation_no_sla),
@@ -452,14 +509,10 @@ def export_replay_fixture() -> dict[str, Any]:
 
 
 def main() -> None:
-    schedules = (make_visible_schedule(), make_withheld_schedule())
-    runs_by_impl: dict[str, list[GradedRun]] = {}
+    runs_by_impl = run_all_implementations()
 
     print("PR-01 REAL RUNNABLE CHECKOUT SPIKE (8 Defective Mutants + 2 Valid Durable)")
-    for cls in ALL_IMPLEMENTATIONS:
-        impl_runs = [run_blackbox_workload(cls, sched) for sched in schedules]
-        impl_runs.append(run_crash_restart_workload(cls))
-        runs_by_impl[impl_runs[0].impl_name] = impl_runs
+    for impl_runs in runs_by_impl.values():
         for run in impl_runs:
             t = run.telemetry
             lat_str = f"p99={t.p99_ms:6.1f} ms" if t.p99_ms is not None else f"tot={t.elapsed_ms:6.1f} ms"

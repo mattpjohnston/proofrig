@@ -29,6 +29,8 @@ RUNTIME_PROBE_TIMEOUT_SEC = 10.0
 STDERR_TAIL_CHARS = 2000
 
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SANDBOX_RUN_LABEL_KEY = "proofrig.run"
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
     "pr01": "pr01_checkout",
     "pr02": "pr02_llm_batcher",
@@ -98,18 +100,20 @@ def is_selinux_enforcing() -> bool:
         return False
 
 
-def _runtime_is_ready(runtime_bin: str) -> bool:
+def _runtime_is_ready(runtime_bin: str, *, timeout_sec: float = RUNTIME_PROBE_TIMEOUT_SEC) -> bool:
     """Bounded readiness check used only during automatic runtime discovery.
 
     Uses `ps -n 1 -q` rather than `info` so rootless Podman and Docker verify
     live runtime connectivity in ~25 ms without enumerating full host storage.
     """
+    if timeout_sec <= 0.0:
+        return False
     try:
         proc = subprocess.run(
             [runtime_bin, "ps", "-n", "1", "-q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=RUNTIME_PROBE_TIMEOUT_SEC,
+            timeout=timeout_sec,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -117,11 +121,17 @@ def _runtime_is_ready(runtime_bin: str) -> bool:
     return proc.returncode == 0
 
 
-def detect_runtime(choice: RuntimeKind | None = None) -> tuple[str, str]:
+def detect_runtime(
+    choice: RuntimeKind | None = None,
+    *,
+    timeout_sec: float | None = None,
+) -> tuple[str, str]:
     """Resolve an OCI CLI runtime binary (`podman` or `docker`).
 
     Precedence: explicit `choice` -> `PROOFRIG_CONTAINER_RUNTIME` env -> `"auto"`.
     """
+    if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0.0):
+        raise SandboxValidationError("timeout_sec must be finite and positive.")
     raw = choice if choice is not None else os.environ.get("PROOFRIG_CONTAINER_RUNTIME", "auto").strip().lower()
     if raw not in {"auto", "podman", "docker"}:
         raise SandboxValidationError(f"Unsupported container runtime: {raw!r}")
@@ -132,12 +142,18 @@ def detect_runtime(choice: RuntimeKind | None = None) -> tuple[str, str]:
             raise SandboxError(f"Requested container runtime {raw!r} was not found on PATH.")
         return raw, resolved
 
+    deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
     installed: list[tuple[str, str]] = []
     for name in ("podman", "docker"):
         resolved = shutil.which(name)
         if resolved is not None:
             installed.append((name, resolved))
-            if _runtime_is_ready(resolved):
+            probe_timeout = (
+                RUNTIME_PROBE_TIMEOUT_SEC
+                if deadline is None
+                else min(RUNTIME_PROBE_TIMEOUT_SEC, deadline - time.monotonic())
+            )
+            if _runtime_is_ready(resolved, timeout_sec=probe_timeout):
                 return name, resolved
 
     if installed:
@@ -151,6 +167,111 @@ def _validate_image(image: str) -> str:
     if not cleaned or cleaned.startswith("-") or not _IMAGE_REF_RE.fullmatch(cleaned):
         raise SandboxValidationError(f"Invalid OCI image reference: {image!r}")
     return cleaned
+
+
+def _validate_run_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not _RUN_ID_RE.fullmatch(cleaned):
+        raise SandboxValidationError(f"Invalid sandbox run ID: {raw!r}")
+    return cleaned
+
+
+def _run_oci_bounded(
+    cmd: list[str],
+    *,
+    deadline: float,
+    capture_stdout: bool,
+) -> subprocess.CompletedProcess[str] | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return None
+    try:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=remaining,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _resolve_cleanup_bins(runtime_choice: RuntimeKind | None) -> list[str]:
+    """Resolve OCI binaries to verify during cleanup without running unbounded readiness probes."""
+    raw = (
+        runtime_choice
+        if runtime_choice is not None
+        else os.environ.get("PROOFRIG_CONTAINER_RUNTIME", "auto").strip().lower()
+    )
+    if raw not in {"auto", "podman", "docker"}:
+        raise SandboxValidationError(f"Unsupported container runtime: {raw!r}")
+    if raw != "auto":
+        resolved = shutil.which(raw)
+        return [resolved] if resolved is not None else []
+    bins: list[str] = []
+    for name in ("podman", "docker"):
+        resolved = shutil.which(name)
+        if resolved is not None:
+            bins.append(resolved)
+    return bins
+
+
+def _cleanup_labeled_in_runtime(runtime_bin: str, label_filter: str, *, deadline: float) -> bool:
+    listed = _run_oci_bounded(
+        [runtime_bin, "ps", "-a", "-q", "--filter", label_filter],
+        deadline=deadline,
+        capture_stdout=True,
+    )
+    if listed is None or listed.returncode != 0:
+        return False
+    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if not ids:
+        return True
+    removed = _run_oci_bounded([runtime_bin, "rm", "-f", *ids], deadline=deadline, capture_stdout=False)
+    if removed is None:
+        return False
+    # Re-list unconditionally to confirm absence even on mixed batched-removal failures.
+    relisted = _run_oci_bounded(
+        [runtime_bin, "ps", "-a", "-q", "--filter", label_filter],
+        deadline=deadline,
+        capture_stdout=True,
+    )
+    if relisted is None or relisted.returncode != 0:
+        return False
+    return not any(line.strip() for line in relisted.stdout.splitlines())
+
+
+def cleanup_labeled_containers(
+    run_id: str,
+    runtime_choice: RuntimeKind | None = None,
+    *,
+    timeout_sec: float = DEFAULT_CLEANUP_TIMEOUT_SEC,
+) -> bool:
+    """Force-remove any OCI containers carrying `proofrig.run=<run_id>` within a single total timeout.
+
+    When `runtime_choice` is explicit, verifies only that runtime. Under `"auto"`, checks every
+    installed runtime (`podman`, `docker`) so a broken primary runtime cannot be masked by an
+    empty secondary runtime.
+    """
+    validated = _validate_run_id(run_id)
+    if validated is None:
+        raise SandboxValidationError("run_id must not be empty.")
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+        raise SandboxValidationError("timeout_sec must be finite and positive.")
+    deadline = time.monotonic() + timeout_sec
+    bins = _resolve_cleanup_bins(runtime_choice)
+    if not bins:
+        return False
+    label_filter = f"label={SANDBOX_RUN_LABEL_KEY}={validated}"
+    # Attempt every installed runtime within the shared deadline; never short-circuit on the first failure.
+    results = [_cleanup_labeled_in_runtime(runtime_bin, label_filter, deadline=deadline) for runtime_bin in bins]
+    return all(results)
 
 
 def _validate_submission_source(source: str) -> str:
@@ -233,49 +354,57 @@ def _build_container_args(
     image: str,
     config: SandboxConfig,
     selinux_enforcing: bool,
+    run_id: str | None = None,
 ) -> list[str]:
     mount_opts = "ro,Z" if selinux_enforcing else "ro"
-    return [
+    args = [
         runtime_bin,
         "run",
         "--rm",
         "--name",
         container_name,
-        "--init",
-        "--network",
-        "none",
-        "--read-only",
-        "--tmpfs",
-        f"/tmp:rw,noexec,nosuid,size={config.tmpfs_size_mb}m",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges:true",
-        "--pids-limit",
-        str(config.pids_limit),
-        "--memory",
-        config.memory_limit,
-        "--cpus",
-        config.cpus,
-        "--user",
-        "65534:65534",
-        "-e",
-        "PYTHONDONTWRITEBYTECODE=1",
-        "-e",
-        "HOME=/tmp",
-        "-e",
-        "TMPDIR=/tmp",
-        "-v",
-        f"{stage_dir}:/work:{mount_opts}",
-        "-w",
-        "/work",
-        image,
-        "python3",
-        "-I",
-        "-B",
-        "/work/engine/sandbox/worker.py",
-        "/work/request.json",
     ]
+    if run_id is not None:
+        args.extend(["--label", f"{SANDBOX_RUN_LABEL_KEY}={run_id}"])
+    args.extend(
+        [
+            "--init",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            f"/tmp:rw,noexec,nosuid,size={config.tmpfs_size_mb}m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--pids-limit",
+            str(config.pids_limit),
+            "--memory",
+            config.memory_limit,
+            "--cpus",
+            config.cpus,
+            "--user",
+            "65534:65534",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-v",
+            f"{stage_dir}:/work:{mount_opts}",
+            "-w",
+            "/work",
+            image,
+            "python3",
+            "-I",
+            "-B",
+            "/work/engine/sandbox/worker.py",
+            "/work/request.json",
+        ]
+    )
+    return args
 
 
 def _read_bounded_head(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool]]) -> None:
@@ -565,6 +694,7 @@ def grade_submission_in_sandbox(
 
     validated_source = _validate_submission_source(submission_source)
     image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image))
+    run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
     container_name = f"proofrig-grade-{secrets.token_hex(8)}"
 
@@ -584,6 +714,7 @@ def grade_submission_in_sandbox(
             image=image,
             config=cfg,
             selinux_enforcing=is_selinux_enforcing(),
+            run_id=run_id,
         )
         timed_out, exit_code, raw_stdout, stderr_tail, stderr_truncated, cleanup_failed = _execute_container(
             cmd,

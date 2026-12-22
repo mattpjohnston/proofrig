@@ -5,29 +5,105 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  python:
+    name: python
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Install Python 3.12+ and tools
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Install Python 3.12 and pinned tools
         run: |
           uv python install 3.12
-          uv tool install ruff
-          uv tool install ty
+          py_dir="$(dirname "$(uv python find 3.12)")"
+          echo "$py_dir" >> "$GITHUB_PATH"
+          uv tool install ruff==0.17.8
+          uv tool install ty==1.5.0
+      - name: Verify Python 3.12 interpreter and run Python checks
+        run: |
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          ./scripts/check --python-only
+
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.30.1
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Install web dependencies
-        run: |
-          npm install --global pnpm@12.30.1
-          pnpm --dir apps/web install --frozen-lockfile
-      - name: Install Chromium for incident journeys
+        run: pnpm --dir apps/web install --frozen-lockfile
+      - name: Cache Playwright headless shell
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
+      - name: Ensure Chromium headless shell and OS deps
         run: pnpm --dir apps/web exec playwright install --with-deps --only-shell chromium
-      - name: Run ProofRig check gate
-        run: ./scripts/check
+      - name: Run web lint, unit, build, and Playwright journeys
+        run: ./scripts/check --web-only
+
+  sandbox:
+    name: sandbox
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Install Python 3.12
+        run: |
+          uv python install 3.12
+          py_dir="$(dirname "$(uv python find 3.12)")"
+          echo "$py_dir" >> "$GITHUB_PATH"
+      - name: Verify Python 3.12 and pre-pull offline sandbox image
+        run: |
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          python3 - <<'PY'
+          import subprocess
+          from engine.sandbox import DEFAULT_IMAGE, detect_runtime
+
+          _, runtime_bin = detect_runtime()
+          mirror = "mirror.gcr.io/library/python:3.14-slim"
+          if subprocess.run([runtime_bin, "pull", mirror], check=False).returncode == 0:
+              subprocess.run([runtime_bin, "tag", mirror, DEFAULT_IMAGE], check=True)
+          else:
+              subprocess.run([runtime_bin, "pull", DEFAULT_IMAGE], check=True)
+          PY
+      - name: Run disjoint OCI sandbox and Grader API contract suite
+        env:
+          PROOFRIG_SANDBOX_WORKERS: "2"
+        run: ./scripts/test-sandbox --container-only
+
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    needs: [python, web, sandbox]
+    if: always()
+    steps:
+      - name: Verify all CI lanes succeeded
+        run: |
+          if [[ "${{ needs.python.result }}" != "success" \
+             || "${{ needs.web.result }}" != "success" \
+             || "${{ needs.sandbox.result }}" != "success" ]]; then
+            echo "CI lane failed: python=${{ needs.python.result }} web=${{ needs.web.result }} sandbox=${{ needs.sandbox.result }}" >&2
+            exit 1
+          fi
+          echo "All ProofRig CI lanes passed."

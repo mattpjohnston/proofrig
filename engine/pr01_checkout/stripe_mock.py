@@ -176,7 +176,12 @@ class StripeMockServer:
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.base_url = f"http://{host}:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # Use a short poll interval so server.close() completes in milliseconds rather than waiting 0.5s.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def ledger(self) -> list[ChargeRecord]:

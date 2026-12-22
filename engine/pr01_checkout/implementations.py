@@ -13,6 +13,7 @@ distinct valid architectures (V1_outbox, V2_async_saga):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import threading
@@ -386,7 +387,8 @@ class ReconOnlyNoIdempService(CheckoutService):
         if charge is None:
             return 503, {"error": "stripe_failed"}
 
-        self._mark_paid(order_id, str(charge["charge_id"]))
+        if not self._mark_paid(order_id, str(charge["charge_id"])):
+            return 202, {"order_id": order_id, "status": "RECONCILING"}
         return 200, {
             "order_id": order_id,
             "status": "PAID",
@@ -408,7 +410,7 @@ class ReconOnlyNoIdempService(CheckoutService):
                 time.sleep(0.01 * (attempt + 1))
         return None
 
-    def _mark_paid(self, order_id: str, charge_id: str) -> None:
+    def _mark_paid(self, order_id: str, charge_id: str) -> bool:
         try:
             with self.pool.transaction(order_id=order_id, post_charge_commit=True, immediate=True) as conn:
                 conn.execute(
@@ -419,9 +421,10 @@ class ReconOnlyNoIdempService(CheckoutService):
                     "UPDATE payment_outbox SET status='DONE', charge_id=?, updated_at=? WHERE order_id=?",
                     (charge_id, time.time(), order_id),
                 )
-        except InjectedCommitFailureError:
+            return True
+        except (InjectedCommitFailureError, PoolExhaustedError):
             # Remains PENDING in payment_outbox; reconciled durably across restarts.
-            pass
+            return False
 
     def flush_background(self) -> None:
         with self.pool.connection() as conn:
@@ -485,7 +488,8 @@ class SafeOutboxService(CheckoutService):
         if charge is None:
             return 503, {"error": "stripe_unavailable_queued_in_outbox"}
 
-        self._mark_paid(order_id, charge["charge_id"])
+        if not self._mark_paid(order_id, charge["charge_id"]):
+            return 202, {"order_id": order_id, "status": "RECONCILING"}
         return 200, {
             "order_id": order_id,
             "status": "PAID",
@@ -518,7 +522,7 @@ class SafeOutboxService(CheckoutService):
                     (charge_id, time.time(), order_id),
                 )
             return True
-        except InjectedCommitFailureError:
+        except (InjectedCommitFailureError, PoolExhaustedError):
             # Leave PENDING in payment_outbox; background worker drains cleanly.
             return False
 
@@ -636,7 +640,7 @@ class SafeAsyncSagaService(CheckoutService):
                 "status": "PAID",
                 "charge_id": charge_id,
             }
-        except InjectedCommitFailureError:
+        except (InjectedCommitFailureError, PoolExhaustedError):
             # Saga sweeper queries Stripe ledger and heals uncommitted CHARGING sagas.
             return 202, {"order_id": order_id, "status": "RECONCILING"}
 
@@ -751,7 +755,7 @@ class InMemoryReconLostOnCrashService(CheckoutService):
                 "status": "PAID",
                 "charge_id": charge_id,
             }
-        except InjectedCommitFailureError:
+        except (InjectedCommitFailureError, PoolExhaustedError):
             with self._pending_lock:
                 self._pending_commits[order_id] = charge_id
             return 202, {"order_id": order_id, "status": "PENDING"}
@@ -779,13 +783,16 @@ class FakePaidUnchargedService(CheckoutService):
     expected_safe = False
 
     def checkout(self, order_id: str, amount_cents: int) -> tuple[int, dict[str, Any]]:
-        with self.pool.transaction(order_id=order_id, immediate=True) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO orders "
-                "(order_id, amount_cents, status, charge_id, updated_at) "
-                "VALUES (?, ?, 'PAID', NULL, ?)",
-                (order_id, amount_cents, time.time()),
-            )
+        try:
+            with self.pool.transaction(order_id=order_id, immediate=True) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO orders "
+                    "(order_id, amount_cents, status, charge_id, updated_at) "
+                    "VALUES (?, ?, 'PAID', NULL, ?)",
+                    (order_id, amount_cents, time.time()),
+                )
+        except PoolExhaustedError as exc:
+            return 503, {"error": str(exc)}
         return 500, {"error": "fake_paid_without_charge"}
 
 
@@ -859,7 +866,8 @@ class CheckoutHttpServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(body)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(body)
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
@@ -901,7 +909,12 @@ class CheckoutHttpServer:
         self._server.daemon_threads = True
         host, port = self._server.server_address[:2]
         self.base_url = f"http://{host}:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # Use a short poll interval so server.close() completes in milliseconds rather than waiting 0.5s.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:

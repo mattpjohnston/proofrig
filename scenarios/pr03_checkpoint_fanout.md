@@ -10,7 +10,7 @@ The grader writes a deterministic checkpoint into an isolated temporary origin d
 
 Eight worker nodes (`node-0` through `node-7`) each own a separate directory inside an isolated temporary work root. `NetworkFabric` in `engine/pr03_checkpoint_fanout/fabric.py` keeps host directories, link limits, and fault schedules private. Its public methods are `worker_dir(node_id)`, `transfer_chunk(...)`, `chunk_ready_ms`, `egress_free_ms`, `ingress_free_ms`, `origin_bytes_sent`, `host_bytes_sent`, `spans`, `delivered_inodes()`, `authenticated_inodes_for(node_id)`, `trusted_elapsed_ms(...)`, `trusted_phase_end_ms()`, and `record_span(...)`. `worker_dir` rejects `"origin"`. `NetworkFabric` streams real bytes from disk in 16,384-byte frames across serialized per-host egress and ingress link slots and records a `TraceSpan` for every transfer, timeout, checksum mismatch, failover, work steal, crash, and barrier deadlock.
 
-`fanout_elapsed_ms` is simulated network time derived strictly from `NetworkFabric` transfer and fault timestamps. Chunk file writes, `os.fsync`, and SHA-256 verification are real on-disk operations. `ClusterResourceMonitor` in `engine/pr03_checkpoint_fanout/resources.py` measures bounded `NodeResourceTracker` buffer reservations and tracked open file descriptors per worker node, reporting `peak_node_mem_bytes`, `peak_open_fds`, and post-completion `leaked_fds`.
+`fanout_elapsed_ms` is simulated network time derived strictly from `NetworkFabric` transfer and fault timestamps. Chunk file writes, buffered flush before atomic replace, and SHA-256 verification are real on-disk operations (simulated crash-restart tests process restarts on ephemeral scratch directories rather than physical power-loss `os.fsync` barriers). `ClusterResourceMonitor` in `engine/pr03_checkpoint_fanout/resources.py` measures bounded `NodeResourceTracker` buffer reservations and tracked open file descriptors per worker node, reporting `peak_node_mem_bytes`, `peak_open_fds`, and post-completion `leaked_fds`.
 
 ## Schedules
 
@@ -50,8 +50,8 @@ The package executes 8 defective mutants (`M0` through `M7`) and 2 structurally 
 | `M5_lockstep_straggler_deadlock` | Reject | 3,058.3 | 1.69x | 16 | 0 | 0 | 7 | Uses a 4-chunk lockstep window barrier with no straggler failover |
 | `M6_skip_verify_fake_fast` | Reject | 2,250.0 | 1.00x | 16 | 0 | 7 | 0 | Skips per-chunk SHA-256 verification and relays corrupted chunks downstream |
 | `M7_serial_safe_too_slow` | Reject | 9,002.0 | 1.12x | 16 | 0 | 0 | 0 | Copies serially one worker at a time without chunk pipelining |
-| `V1_pipelined_tree_atomic` | Accept | 2,502.0 | 1.12x | 16 | 0 | 0 | 0 | Dynamic pipelined spanning tree with health-checked parent failover, `.part` staging, `os.fsync`, SHA-256 check, and atomic replace |
-| `V2_bitfield_swarm_atomic` | Accept | 2,650.0 | 1.19x | 32 | 0 | 0 | 0 | Decentralized chunk-bitfield swarm with least-loaded peer selection, hedged straggler work-stealing, `.tmp` staging, `os.fsync`, SHA-256 check, and atomic replace |
+| `V1_pipelined_tree_atomic` | Accept | 2,502.0 | 1.12x | 16 | 0 | 0 | 0 | Dynamic pipelined spanning tree with health-checked parent failover, `.part` staging, buffered flush, SHA-256 check, and atomic replace |
+| `V2_bitfield_swarm_atomic` | Accept | 2,650.0 | 1.19x | 32 | 0 | 0 | 0 | Decentralized chunk-bitfield swarm with least-loaded peer selection, hedged straggler work-stealing, `.tmp` staging, buffered flush, SHA-256 check, and atomic replace |
 
 ## Valid architecture comparison
 

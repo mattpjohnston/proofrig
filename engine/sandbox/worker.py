@@ -9,7 +9,6 @@ import os
 import sys
 import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
@@ -133,13 +132,7 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
         def safe_spec(t: Any) -> bool:
             return bool(raw_spec(t))
 
-        def _run_impl(cls: type[Any]) -> tuple[str, list[Any]]:
-            runs = [pr01_grader.run_blackbox_workload(cls, sched) for sched in schedules]
-            runs.append(pr01_grader.run_crash_restart_workload(cls))
-            return runs[0].impl_name, runs
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            runs_by_impl: dict[str, list[Any]] = dict(pool.map(_run_impl, pr01_impl.ALL_IMPLEMENTATIONS))
+        runs_by_impl = pr01_grader.run_all_implementations(schedules)
 
         report = pr01_grader.grade_spec_across_mutants("learner_spec", safe_spec, runs_by_impl)
         return {

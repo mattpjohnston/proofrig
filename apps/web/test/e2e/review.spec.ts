@@ -316,11 +316,11 @@ test.describe("without JavaScript", () => {
 
   test("the review links to the case starter before replay", async ({ page }) => {
     await page.goto("/");
-    const cases = page.getByRole("navigation", { name: "Switch case" });
-    await expect(cases.getByRole("link")).toHaveCount(3);
-    await cases.getByRole("link", { name: "Model file copies" }).click();
+    const caseLinks = page.getByRole("navigation", { name: "Switch case" });
+    await expect(caseLinks.getByRole("link")).toHaveCount(3);
+    await caseLinks.getByRole("link", { name: "Model file copies" }).click();
     await expect(page.getByRole("figure")).toContainText("PR-03");
-    await cases.getByRole("link", { name: "AI request queue" }).click();
+    await caseLinks.getByRole("link", { name: "AI request queue" }).click();
     await expect(page.getByRole("figure")).toContainText("PR-02");
     await page.getByRole("link", { name: "Investigate the wait" }).click();
     await page.getByRole("link", { name: "Choose a test plan" }).click();

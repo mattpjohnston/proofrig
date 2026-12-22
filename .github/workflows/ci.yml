@@ -20,5 +20,12 @@ jobs:
           uv python install 3.12
           uv tool install ruff
           uv tool install ty
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install web dependencies
+        run: |
+          npm install --global pnpm@12.30.1
+          pnpm --dir apps/web install --frozen-lockfile
       - name: Run ProofRig check gate
         run: ./scripts/check

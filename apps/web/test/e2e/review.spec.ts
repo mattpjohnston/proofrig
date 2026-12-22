@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import type { ContainerGradeResponse } from "../../src/lib/submission";
 
 const cases = [
   {
@@ -227,4 +228,177 @@ test("phone review keeps evidence and keyboard controls usable through replay", 
   await expect(page.getByText("1 flagged", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("heading", { name: "What got through" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+});
+
+test("PR-01 shows capture before timeout and identifies the delayed response", async ({ page }) => {
+  await page.goto("/");
+  const events = page.getByRole("figure").getByRole("listitem");
+  await expect(events).toHaveText([
+    /First charge.*Response delayed 160 ms.*\$49\.99/,
+    /Request timed out.*100 ms/,
+    /Retry charged again.*\$49\.99/,
+  ]);
+  await page.getByRole("link", { name: "Investigate the retry" }).click();
+  await expect(page.getByText(/Stripe captured the first charge, then delayed its response by 160 ms/)).toBeVisible();
+  await page.getByText("Recorded probes and traces", { exact: true }).first().click();
+  await page.getByRole("button", { name: /Stripe read timeout/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("Stripe had already captured the payment");
+  await page.getByRole("tab", { name: "stripe ledger" }).click();
+  await page.getByRole("button", { name: /2 captured charges/ }).click();
+  await expect(page.getByRole("tabpanel")).toContainText("before the 100 ms timeout");
+  await page.getByText("Explore the timing chart").click();
+  const cursor = page.getByRole("slider", { name: /Scrub cursor/ });
+  await cursor.press("Home");
+  for (let step = 0; step < 4; step++) await cursor.press("ArrowRight");
+  await expect(page.getByText(/vis-03 and vis-07, then delayed both responses by 160 ms/)).toBeVisible();
+});
+
+test("invalid verdict links require a new plan before grading", async ({ page }) => {
+  await page.goto("/?scenario=PR-03&step=checks");
+  const plan = page.getByRole("radio", { name: /Halve the copy deadline/ });
+  const replay = page.getByRole("button", { name: "Run recorded replay" });
+  await plan.check();
+  await replay.click();
+  await expect(page.getByText("0 / 2", { exact: true })).toBeVisible();
+  const verdict = new URL(page.url());
+  for (const [field, value] of [
+    ["limit", "2501"],
+    ["limit", "16000"],
+    ["limit", "invalid"],
+    ["limit", "2500.5"],
+    ["limit", null],
+    ["checks", "integrity_ok,unknown"],
+    ["checks", "integrity_ok,integrity_ok"],
+    ["checks", "none"],
+    ["checks", "x".repeat(513)],
+  ] as const) {
+    const broken = new URL(verdict);
+    if (value === null) broken.searchParams.delete(field);
+    else broken.searchParams.set(field, value);
+    await page.goto(broken.href);
+    await expect(page.getByRole("alert")).toContainText("Invalid test plan");
+    await expect(page.getByText("Safe fixes accepted")).toHaveCount(0);
+    await expect(replay).toBeDisabled();
+  }
+  await plan.check();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await replay.click();
+  await expect(page.getByText("0 / 2", { exact: true })).toBeVisible();
+});
+
+test("older verdict links without checks keep the starter rules and supplied deadline", async ({ page }) => {
+  await page.goto("/?scenario=PR-03&step=verdict&limit=2500");
+  await expect(page.getByText("0 / 2", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Test plan" }).click();
+  await page.getByText("Customise checks and time limit", { exact: false }).click();
+  await expect(page.getByRole("checkbox", { checked: true })).toHaveCount(5);
+  await expect(page.getByRole("slider", { name: /Transfer time limit/ })).toHaveValue("2500");
+});
+
+test("keyboard case switching keeps focus across a verdict and two briefs", async ({ page }) => {
+  await page.goto("/?scenario=PR-03&step=checks");
+  await page.getByRole("radio", { name: /Audit finished files/ }).check();
+  await page.getByRole("button", { name: "Run recorded replay" }).click();
+  await expect(page.getByText("Safe fixes accepted")).toBeVisible();
+  const switcher = page.getByRole("combobox", { name: "Switch case" });
+  await switcher.focus();
+  for (const id of ["PR-02", "PR-01"]) {
+    await page.keyboard.press("ArrowUp");
+    await expect(page.getByRole("figure")).toContainText(id);
+    await expect(switcher).toBeFocused();
+  }
+  await page.getByRole("link", { name: "Investigate the retry" }).press("Enter");
+  await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+});
+
+test.describe("without JavaScript", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("the review links to the case starter before replay", async ({ page }) => {
+    await page.goto("/?scenario=PR-02");
+    await page.getByRole("link", { name: "Investigate the wait" }).click();
+    await page.getByRole("link", { name: "Choose a test plan" }).click();
+    await expect(page.getByRole("button", { name: "Run recorded replay" })).toBeDisabled();
+    const challenge = page.getByRole("link", { name: "Try your own code" });
+    await expect(challenge).toBeVisible();
+    await challenge.click();
+    const starter = page.getByRole("link", { name: /Starter project/ });
+    await expect(starter).toHaveAttribute("href", "/api/starter/pr02");
+    await expect(starter).toHaveAttribute("download", "proofrig-pr02-starter.tar.gz");
+  });
+});
+
+test("a grade stays current when returning to the submitted draft", async ({ page }) => {
+  await page.route("**/_serverFn/**", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      json: {
+        result: {
+          online: true,
+          ok: true,
+          passed: true,
+          timedOut: false,
+          runtime: "podman",
+          image: "python:3.14-slim",
+          wallTimeMs: 612,
+          scenario: "pr01",
+          submissionKind: "spec",
+          report: {
+            scenario: "pr01",
+            kind: "spec",
+            defects_caught: 8,
+            defects_total: 8,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+          error: null,
+          stderrTail: "",
+          stderrTruncated: false,
+        } satisfies ContainerGradeResponse,
+      },
+    });
+  });
+  await page.goto("/?scenario=PR-01&view=byop");
+  const submit = page.getByRole("button", { name: "Run local grader" });
+  await expect(submit).toBeEnabled();
+  await page.getByRole("button", { name: "Load passing example" }).click();
+  const code = page.getByLabel("Python checks (spec.py)");
+  const label = page.getByLabel("Submission label");
+  const submitted = await code.inputValue();
+  const name = await label.inputValue();
+  await submit.click();
+  const result = page.getByRole("status", { name: "Local grader result" });
+  await expect(result).toContainText("PASS");
+  await page.getByRole("radio", { name: /Service fix/ }).check();
+  await expect(result).toHaveCount(0);
+  await page.getByLabel("Python service fix (checkout.py)").fill("edited service");
+  await page.getByRole("radio", { name: /Checks/ }).check();
+  await expect(code).toHaveValue(submitted);
+  await expect(label).toHaveValue(name);
+  await expect(result).toContainText("PASS");
+  await expect(result).not.toContainText("STALE DRAFT");
+  await label.fill("different label");
+  await expect(result).toContainText("STALE DRAFT");
+  await label.fill(name);
+  await expect(result).not.toContainText("STALE DRAFT");
+  await code.fill(submitted + "\n# edit");
+  await expect(result).toContainText("STALE DRAFT");
+  await code.fill(submitted);
+  await expect(result).not.toContainText("STALE DRAFT");
+});
+
+test("safe fix cards label reference outcomes when the plan rejects both fixes", async ({ page }) => {
+  await page.goto("/?scenario=PR-03&step=checks");
+  await page.getByRole("radio", { name: /Halve the copy deadline/ }).check();
+  await page.getByRole("button", { name: "Run recorded replay" }).click();
+  await expect(page.getByText("0 / 2", { exact: true })).toBeVisible();
+  await page.getByText("Compare two safe fixes").click();
+  const comparison = page.getByRole("region", { name: "Comparison of valid architectures" });
+  await expect(comparison.getByText("Reference pass", { exact: true })).toHaveCount(2);
+  await expect(comparison.getByText("PASS", { exact: true })).toHaveCount(0);
 });

@@ -1,6 +1,7 @@
 import { getRouteApi, Link } from "@tanstack/react-router";
 import type { ScenarioFixture, UserInvariantSelection } from "../data/schema";
-import { getDefaultSelection, gradeInvariantSelection, selectionsEqual } from "../lib/grading";
+import { gradeInvariantSelection, selectionsEqual } from "../lib/grading";
+import type { Review } from "../routes/index";
 import { CausalBreakdown } from "./CausalBreakdown";
 import { DiffInspector } from "./DiffInspector";
 import { Exhibit } from "./Exhibit";
@@ -12,6 +13,7 @@ import { Verdict } from "./Verdict";
 const route = getRouteApi("/");
 
 interface ReviewProps {
+  readonly review: Review;
   readonly scenario: ScenarioFixture;
   readonly flaggedIndices: readonly number[];
   readonly onFlags: (indices: readonly number[]) => void;
@@ -105,9 +107,10 @@ function Investigate({
 interface ChecksProps {
   readonly scenario: ScenarioFixture;
   readonly selection: UserInvariantSelection;
+  readonly invalid: boolean;
 }
 
-function Checks({ scenario, selection }: ChecksProps) {
+function Checks({ scenario, selection, invalid }: ChecksProps) {
   const navigate = route.useNavigate();
   const { threshold, invariants } = scenario;
   const { enabledRuleIds, thresholdValue } = selection;
@@ -120,7 +123,7 @@ function Checks({ scenario, selection }: ChecksProps) {
     void navigate({
       replace: true,
       resetScroll: false,
-      search: (prev) => ({ ...prev, checks: ids.join(",") || "none", limit }),
+      search: (prev) => ({ ...prev, scenario: scenario.id, step: "checks", checks: ids.join(",") || "none", limit }),
     });
   }
 
@@ -128,6 +131,11 @@ function Checks({ scenario, selection }: ChecksProps) {
     <div className="spread">
       <div>
         <h1 tabIndex={-1}>Which test plan would you run?</h1>
+        {invalid && (
+          <p role="alert" className="callout callout-fail">
+            Invalid test plan link. Choose a plan or set your own checks and time limit before replaying.
+          </p>
+        )}
         <p className="intro">{scenario.planContext}</p>
         <p className="hint">Choose a plan that catches every faulty version and lets both safe fixes pass.</p>
       </div>
@@ -219,37 +227,29 @@ function Checks({ scenario, selection }: ChecksProps) {
             </dl>
           </details>
         </details>
-        <button
-          type="button"
-          className="action"
-          disabled={enabledRuleIds.length === 0}
-          onClick={() => void navigate({ search: (prev) => ({ ...prev, step: "verdict" }) })}
-        >
-          Run recorded replay
-        </button>
+        <noscript>
+          <p>Replay needs JavaScript. You can still download the starter project under “Try your own code”.</p>
+        </noscript>
+        <div className="actions">
+          <button
+            type="button"
+            className="action"
+            disabled={enabledRuleIds.length === 0}
+            onClick={() => void navigate({ search: (prev) => ({ ...prev, step: "verdict", limit: thresholdValue }) })}
+          >
+            Run recorded replay
+          </button>
+          <Link className="quiet" to="/" search={(prev) => ({ ...prev, view: "byop" })}>
+            Try your own code
+          </Link>
+        </div>
       </div>
     </div>
   );
 }
 
-export function PatchReview({ scenario, flaggedIndices, onFlags }: ReviewProps) {
-  const { step, checks, limit } = route.useSearch();
-  const { threshold } = scenario;
-  // Older verdict links omitted the starter rules. New reviews start with no plan selected.
-  const defaults = step === "verdict" ? getDefaultSelection(scenario).enabledRuleIds : [];
-  const ids = checks === "none" ? [] : checks?.split(",");
-  const selection = {
-    enabledRuleIds:
-      ids && ids.every((id) => scenario.invariants.some((rule) => rule.id === id)) ? [...new Set(ids)] : defaults,
-    thresholdValue:
-      limit !== undefined &&
-      limit >= threshold.min &&
-      limit <= threshold.max &&
-      (limit - threshold.min) % threshold.step === 0
-        ? limit
-        : threshold.defaultValue,
-  };
-
+export function PatchReview({ scenario, review, flaggedIndices, onFlags }: ReviewProps) {
+  const { step, selection, invalid } = review;
   if (!step) {
     const faulty = scenario.implementations.filter((impl) => !impl.expectedSafe).length;
     const safe = scenario.implementations.length - faulty;
@@ -322,7 +322,7 @@ export function PatchReview({ scenario, flaggedIndices, onFlags }: ReviewProps) 
       {step === "evidence" && (
         <Investigate scenario={scenario} flaggedIndices={flaggedIndices} toggleFlag={toggleFlag} />
       )}
-      {step === "checks" && <Checks scenario={scenario} selection={selection} />}
+      {step === "checks" && <Checks scenario={scenario} selection={selection} invalid={invalid} />}
       {grade && <Verdict scenario={scenario} selection={selection} grade={grade} />}
       <section className="tools" aria-label="Review details">
         {grade && (

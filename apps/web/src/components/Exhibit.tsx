@@ -28,14 +28,14 @@ function Receipt() {
       </div>
       <ol className="payments">
         <li>
-          <span>Request timed out</span>
-          <span>{payment.timeoutMs} ms</span>
-        </li>
-        <li>
           <span>
-            First charge <small>{payment.capturedMs} ms</small>
+            First charge <small>Response delayed {payment.responseDelayMs} ms</small>
           </span>
           <span>${amount}</span>
+        </li>
+        <li>
+          <span>Request timed out</span>
+          <span>{payment.timeoutMs} ms</span>
         </li>
         <li>
           <span>Retry charged again</span>

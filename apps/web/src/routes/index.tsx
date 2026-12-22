@@ -4,15 +4,16 @@ import { z } from "zod";
 import { ByopView, type ByopScenarioState } from "../components/ByopView";
 import { PatchReview } from "../components/PatchReview";
 import { SCENARIO_BY_ID, SCENARIOS } from "../data/scenarios";
-import { SCENARIO_IDS, type ScenarioId } from "../data/schema";
+import { SCENARIO_IDS, type ScenarioFixture, type ScenarioId } from "../data/schema";
+import { getDefaultSelection } from "../lib/grading";
 import { toGraderScenarioSlug } from "../lib/submission";
 
 const SearchSchema = z.object({
-  scenario: z.enum(SCENARIO_IDS).optional().catch(undefined),
+  scenario: z.enum(SCENARIO_IDS).nullish().catch(null),
   view: z.enum(["arena", "byop"]).optional().catch(undefined),
   step: z.enum(["evidence", "checks", "verdict"]).optional().catch(undefined),
-  checks: z.string().max(512).optional().catch(undefined),
-  limit: z.number().int().optional().catch(undefined),
+  checks: z.string().max(512).nullish().catch(null),
+  limit: z.number().int().nullish().catch(null),
 });
 
 type Search = z.infer<typeof SearchSchema>;
@@ -21,6 +22,35 @@ export const Route = createFileRoute("/")({
   validateSearch: (raw) => SearchSchema.parse(raw),
   component: ProofRigHomePage,
 });
+
+function readReview(search: Search, scenario: ScenarioFixture) {
+  const { step, checks, limit } = search;
+  const { threshold, invariants } = scenario;
+  // Older verdict links omitted the starter rules. New reviews start with no selection.
+  const defaults = step === "verdict" && checks === undefined ? getDefaultSelection(scenario).enabledRuleIds : [];
+  const enabledRuleIds = checks === "none" ? [] : (checks?.split(",") ?? defaults);
+  const thresholdValue = limit ?? threshold.defaultValue;
+  const invalidChecks =
+    checks === null ||
+    new Set(enabledRuleIds).size !== enabledRuleIds.length ||
+    enabledRuleIds.some((id) => !invariants.some((rule) => rule.id === id));
+  const invalidLimit =
+    limit === null ||
+    thresholdValue < threshold.min ||
+    thresholdValue > threshold.max ||
+    (thresholdValue - threshold.min) % threshold.step !== 0;
+  const incomplete = step === "verdict" && checks !== undefined && (enabledRuleIds.length === 0 || limit === undefined);
+  const invalid = search.scenario === null || invalidChecks || invalidLimit || incomplete;
+  return {
+    step: invalid && step === "verdict" ? ("checks" as const) : step,
+    selection: invalid
+      ? { enabledRuleIds: [], thresholdValue: threshold.defaultValue }
+      : { enabledRuleIds, thresholdValue },
+    invalid,
+  };
+}
+
+export type Review = ReturnType<typeof readReview>;
 
 function initialChallenge(id: ScenarioId): ByopScenarioState {
   return {
@@ -32,7 +62,6 @@ function initialChallenge(id: ScenarioId): ByopScenarioState {
     draftRevision: 0,
     inFlightRequestId: null,
     report: null,
-    reportRevision: null,
     fieldErrors: {},
     errorFocusTarget: null,
     errorFocusTick: 0,
@@ -62,13 +91,15 @@ function ProofRigHomePage() {
     lastVisit.current[scenarioId] = search;
   }, [scenarioId, search]);
 
-  const screen = challenge ? "challenge" : search.step;
+  const review = readReview(search, scenario);
+  const screen = challenge ? "challenge" : review.step;
+  const caseSelector = useRef<HTMLSelectElement>(null);
   const previous = useRef(screen);
   useEffect(() => {
-    if (screen !== previous.current) {
+    if (screen !== previous.current && document.activeElement !== caseSelector.current) {
       document.querySelector("h1")?.focus({ preventScroll: true });
-      previous.current = screen;
     }
+    previous.current = screen;
   }, [screen]);
 
   return (
@@ -94,6 +125,7 @@ function ProofRigHomePage() {
           <label className="switch">
             <span>Case</span>
             <select
+              ref={caseSelector}
               aria-label="Switch case"
               value={scenarioId}
               onChange={(e) => {
@@ -140,6 +172,7 @@ function ProofRigHomePage() {
           <PatchReview
             key={scenarioId}
             scenario={scenario}
+            review={review}
             flaggedIndices={flags[scenarioId] ?? []}
             onFlags={(indices) => setFlags((prev) => ({ ...prev, [scenarioId]: indices }))}
           />

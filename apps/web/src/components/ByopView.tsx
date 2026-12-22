@@ -45,16 +45,18 @@ export interface ByopFieldErrors {
   readonly form?: string;
 }
 
-export interface ByopScenarioState {
-  readonly agentTool: LocalAgentTool;
-  readonly kind: SubmissionKind;
+interface Draft {
   readonly label: string;
   readonly content: string;
-  readonly alternateDraft: { readonly label: string; readonly content: string };
+}
+
+export interface ByopScenarioState extends Draft {
+  readonly agentTool: LocalAgentTool;
+  readonly kind: SubmissionKind;
+  readonly alternateDraft: Draft;
   readonly draftRevision: number;
   readonly inFlightRequestId: number | null;
-  readonly report: ContainerGradeResponse | null;
-  readonly reportRevision: number | null;
+  readonly report: (ContainerGradeResponse & { readonly draft: Draft }) | null;
   readonly fieldErrors: ByopFieldErrors;
   readonly errorFocusTarget: ByopErrorFocusTarget;
   readonly errorFocusTick: number;
@@ -317,7 +319,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
   const starterDownloadFilename = getStarterDownloadFilename(scenario.id);
   const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin);
   const isReportStale =
-    state.report !== null && (state.reportRevision === null || state.reportRevision !== state.draftRevision);
+    state.report !== null && (state.report.draft.label !== state.label || state.report.draft.content !== state.content);
 
   function bumpRevision(
     patch: Partial<Pick<ByopScenarioState, "kind" | "label" | "content" | "alternateDraft">>,
@@ -515,7 +517,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
               ...prev,
               inFlightRequestId: null,
               report: null,
-              reportRevision: null,
               fieldErrors: nextErrors,
               errorFocusTarget,
               errorFocusTick: prev.errorFocusTick + 1,
@@ -540,8 +541,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
         return {
           ...prev,
           inFlightRequestId: null,
-          report: result,
-          reportRevision: submittedRevision,
+          report: { ...result, draft: parsed.data },
           fieldErrors: {},
           errorFocusTarget: null,
           errorFocusTick: 0,
@@ -579,7 +579,6 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
           ...prev,
           inFlightRequestId: null,
           report: null,
-          reportRevision: null,
           fieldErrors: { form: message },
           errorFocusTarget: null,
           errorFocusTick: 1 + prev.errorFocusTick,
@@ -593,7 +592,7 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
     state.fieldErrors.content !== undefined ||
     state.fieldErrors.form !== undefined;
   const contentBytes = utf8ByteLength(state.content);
-  const verdictBadge = state.report !== null ? getVerdictBadge(state.report) : null;
+  const verdictBadge = state.report?.submissionKind === state.kind ? getVerdictBadge(state.report) : null;
 
   return (
     <div className="byop-stack">

@@ -1,6 +1,6 @@
 import type { ScenarioFixture, ScenarioId } from "./schema";
 
-export const payment = { order: "vis-03", cents: 4999, charges: 2, timeoutMs: 100, capturedMs: 160 };
+export const payment = { order: "vis-03", cents: 4999, charges: 2, timeoutMs: 100, responseDelayMs: 160 };
 
 export const PR01_SCENARIO: ScenarioFixture = {
   schemaVersion: 1,
@@ -23,8 +23,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     {
       traceId: "pr01-p2-r1",
       title: "The timeout never cancelled the charge",
-      detail:
-        "Checkout stopped waiting after 100 ms. Stripe finished the charge at 160 ms. The retry added a second charge, but the order only lists one.",
+      detail: `Stripe captured the first charge, then delayed its response by ${payment.responseDelayMs} ms. Checkout timed out after ${payment.timeoutMs} ms and retried. The order lists only one of the two charges.`,
     },
     {
       traceId: "pr01-p1-r2",
@@ -279,11 +278,11 @@ export const PR01_SCENARIO: ScenarioFixture = {
           id: "pr01-p1-r3",
           timeMs: 204,
           actor: payment.order,
-          event: "Stripe read timeout after 100 ms; retry fired",
+          event: `Stripe read timeout after ${payment.timeoutMs} ms. Checkout retried.`,
           status: "retry 2/3",
           severity: "fail",
           cue: "DUP",
-          summary: "Same order retried immediately without Idempotency-Key while first charge finished capturing.",
+          summary: "Stripe had already captured the payment. Checkout retried without an Idempotency-Key.",
           evidence: [
             "stripe_client_timeout_sec=0.10",
             "capture_then_timeout_delay_sec=0.16",
@@ -312,7 +311,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
           status: "2 charges",
           severity: "fail",
           cue: "DUP",
-          summary: `Request 1 timed out locally at ${payment.timeoutMs} ms, then captured at ${payment.capturedMs} ms. Request 2 charged again.`,
+          summary: `Stripe captured the first charge before the ${payment.timeoutMs} ms timeout. The retry charged the same order again.`,
           evidence: [
             `ledger[${payment.order}]: count=${payment.charges}, amount_cents=${payment.cents} each`,
             "orders[vis-03]: stores only one charge_id",
@@ -459,7 +458,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       "M0 holds DB transactions across Stripe HTTP calls while slow_order_ids begin.",
       "Pool saturates at 8/8 in use. Callers begin queuing behind LifoQueue timeout (140 ms).",
       "Queued requests approach the 750 ms p99 budget as immediate retries re-enter the pool.",
-      "vis-03 and vis-07 time out at 100 ms locally after Stripe captures at 160 ms.",
+      `Stripe captured payments for vis-03 and vis-07, then delayed both responses by ${payment.responseDelayMs} ms. Checkout retried after ${payment.timeoutMs} ms.`,
       "M0 peaks near 1020 ms; V1_outbox settles at 203.8 ms and V2_async_saga at 129.8 ms.",
       "visible_dev p99 recorded: M0=1064.2 ms (14 pool timeouts), V1=203.8 ms, V2=129.8 ms.",
       "withheld_eval burst repeats with 18 concurrent callers and 3 post-charge commit failures.",
@@ -1201,7 +1200,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     summary:
       "Three separate invariants fail beneath the happy path: connection lifetime, retry idempotency, and durable recovery across process boundaries.",
     paragraphs: [
-      "Holding a SQLite connection across an outbound HTTP call couples database pool throughput to external network tail latency. When 16 callers arrive at an 8-connection pool while Stripe waits 85 to 160 ms, every slot sits idle waiting on sockets until queued threads hit the 140 ms acquire timeout.",
+      `Sixteen checkouts compete for eight SQLite connections. Each checkout holds a connection while it waits for Stripe. For vis-03 and vis-07, the Stripe mock waits 85 ms before capture, then delays its response by another ${payment.responseDelayMs} ms. Checkouts that wait 140 ms for a connection time out.`,
       "Moving the HTTP call outside the transaction fixes latency, yet exposes two distinct failure modes. Without a deterministic Idempotency-Key derived from order_id, a client read timeout after server capture triggers a second charge. Without durable recovery state written before the external call, a post-charge COMMIT error loses the captured charge whenever process memory disappears.",
     ],
     blindAgentFinding:

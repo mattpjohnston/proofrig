@@ -2229,8 +2229,7 @@ summary::-webkit-details-marker {
 .plans input:checked + span strong {
   color: var(--accent);
 }
-.settings + .action {
-  margin-block-start: 1rem;
+button.action {
   cursor: pointer;
 }
 .action:disabled {

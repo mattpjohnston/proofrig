@@ -23,7 +23,7 @@ export function CausalBreakdown({ scenario }: { readonly scenario: ScenarioFixtu
                 <h3 className="arch-title mono">{arch.name}</h3>
                 <p className="panel-subtitle">{arch.strategy}</p>
               </div>
-              <span className="badge badge-ok mono">PASS</span>
+              <span className="badge badge-ok mono">Reference pass</span>
             </div>
 
             <div className="tray arch-primary">

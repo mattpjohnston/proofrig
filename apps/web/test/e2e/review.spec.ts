@@ -315,7 +315,13 @@ test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false });
 
   test("the review links to the case starter before replay", async ({ page }) => {
-    await page.goto("/?scenario=PR-02");
+    await page.goto("/");
+    const cases = page.getByRole("navigation", { name: "Switch case" });
+    await expect(cases.getByRole("link")).toHaveCount(3);
+    await cases.getByRole("link", { name: "Model file copies" }).click();
+    await expect(page.getByRole("figure")).toContainText("PR-03");
+    await cases.getByRole("link", { name: "AI request queue" }).click();
+    await expect(page.getByRole("figure")).toContainText("PR-02");
     await page.getByRole("link", { name: "Investigate the wait" }).click();
     await page.getByRole("link", { name: "Choose a test plan" }).click();
     await expect(page.getByRole("button", { name: "Run recorded replay" })).toBeDisabled();

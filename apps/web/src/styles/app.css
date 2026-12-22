@@ -1781,6 +1781,11 @@ main.wrap {
   border: 1px solid var(--rule);
   border-radius: 0.5rem;
 }
+@media (scripting: none) {
+  .mast .switch {
+    display: none;
+  }
+}
 .switch select:hover {
   border-color: var(--rule-strong);
 }

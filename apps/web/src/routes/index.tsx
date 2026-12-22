@@ -155,6 +155,15 @@ function ProofRigHomePage() {
         </div>
       </header>
       <main className="wrap" id="review" tabIndex={-1}>
+        <noscript>
+          <nav className="actions" aria-label="Switch case">
+            {SCENARIOS.map((item) => (
+              <Link key={item.id} to="/" search={{ scenario: item.id, view: challenge ? "byop" : "arena" }}>
+                {item.shortTitle}
+              </Link>
+            ))}
+          </nav>
+        </noscript>
         {challenge ? (
           <>
             <Link className="back" to="/" search={{ ...search, view: "arena" }}>

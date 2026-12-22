@@ -10,9 +10,16 @@ import tarfile
 import tempfile
 import unittest
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from engine.api import GraderApiServer
+
+_SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
+    ("pr01", "checkout.py"),
+    ("pr02", "scheduler.py"),
+    ("pr03", "fanout.py"),
+)
 
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> tuple[int, bytes, dict[str, str]]:
@@ -31,7 +38,9 @@ def _http_post_json(url: str, body: dict[str, object], *, timeout: float = 60.0)
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
-class GraderApiAndStartersTests(unittest.TestCase):
+class StarterArchiveContractTests(unittest.TestCase):
+    """Fast non-container tests verifying exported starter archives over HTTP."""
+
     server: GraderApiServer
 
     @classmethod
@@ -43,17 +52,9 @@ class GraderApiAndStartersTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.close()
 
-    def test_health_endpoint_reports_real_container_runtime(self) -> None:
-        status, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/health")
-        assert status == 200
-        payload = json.loads(raw.decode("utf-8"))
-        assert payload["ok"] is True
-        assert payload["executionMode"] == "container-sandbox"
-        assert payload["runtime"] in {"podman", "docker"}
-        assert payload["scenarios"] == ["pr01", "pr02", "pr03"]
-
     def test_downloaded_starter_tarballs_are_runnable_and_pass_happy_path_tests(self) -> None:
-        for scenario, fix_file in (("pr01", "checkout.py"), ("pr02", "scheduler.py"), ("pr03", "fanout.py")):
+        def _verify_starter(item: tuple[str, str]) -> None:
+            scenario, fix_file = item
             status, raw, headers = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
             assert status == 200
             assert "application/gzip" in headers.get("Content-Type", "")
@@ -74,8 +75,44 @@ class GraderApiAndStartersTests(unittest.TestCase):
                 )
                 assert proc.returncode == 0, f"{scenario} starter unittest failed:\n{proc.stdout}\n{proc.stderr}"
 
+        with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
+            list(pool.map(_verify_starter, _SCENARIO_FIX_FILES))
+
+    def test_starter_tarballs_are_byte_deterministic(self) -> None:
+        def _check_determinism(item: tuple[str, str]) -> None:
+            scenario, _ = item
+            _, first_bytes, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
+            _, second_bytes, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
+            assert first_bytes == second_bytes
+
+        with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
+            list(pool.map(_check_determinism, _SCENARIO_FIX_FILES))
+
+
+class GraderApiAndStartersTests(unittest.TestCase):
+    server: GraderApiServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = GraderApiServer(host="127.0.0.1", port=0, max_concurrency=3)
+        cls.server.start_background()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.close()
+
+    def test_health_endpoint_reports_real_container_runtime(self) -> None:
+        status, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/health")
+        assert status == 200
+        payload = json.loads(raw.decode("utf-8"))
+        assert payload["ok"] is True
+        assert payload["executionMode"] == "container-sandbox"
+        assert payload["runtime"] in {"podman", "docker"}
+        assert payload["scenarios"] == ["pr01", "pr02", "pr03"]
+
     def test_grade_starter_buggy_fixes_fail_in_real_offline_container(self) -> None:
-        for scenario, fix_file in (("pr01", "checkout.py"), ("pr02", "scheduler.py"), ("pr03", "fanout.py")):
+        def _grade_starter(item: tuple[str, str]) -> None:
+            scenario, fix_file = item
             _, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
             with tempfile.TemporaryDirectory(prefix=f"proofrig-buggy-{scenario}-") as tmp:
                 dest = Path(tmp)
@@ -91,6 +128,9 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert payload["executionMode"] == "container-sandbox"
             assert payload["ok"] is True, payload
             assert payload["passed"] is False, payload
+
+        with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
+            list(pool.map(_grade_starter, _SCENARIO_FIX_FILES))
 
     def test_cli_init_and_grade_against_running_server(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-cli-") as tmp:
@@ -151,18 +191,20 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert verdict["report"]["defects_caught"] == 11
             assert verdict["report"]["valid_accepted"] == 2
 
-    def test_starter_tarballs_are_byte_deterministic_and_fixtures_serve_all_scenarios(self) -> None:
-        _, first_bytes, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/pr01.tar.gz")
-        _, second_bytes, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/pr01.tar.gz")
-        assert first_bytes == second_bytes
-
-        for scenario in ("pr01", "pr02", "pr03"):
+    def test_fixtures_serve_all_scenarios(self) -> None:
+        def _fetch_fixture(scenario: str) -> None:
             status, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/scenarios/{scenario}/fixture", timeout=60.0)
             assert status == 200
             payload = json.loads(raw.decode("utf-8"))
             assert payload["ok"] is True
             assert payload["scenario"] == scenario
             assert isinstance(payload["fixture"], dict)
+
+        # Run PR-01 separately from CPU-bound PR-02/PR-03 so PR-02 does not starve
+        # PR-01's 140ms SQLite pool acquire timeout on the shared Python GIL.
+        _fetch_fixture("pr01")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(_fetch_fixture, ("pr02", "pr03")))
 
     def test_pr01_custom_outbox_schema_does_not_collide_with_reference_tables(self) -> None:
         custom_fix = """

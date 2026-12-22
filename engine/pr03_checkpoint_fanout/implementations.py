@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import heapq
-import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,7 +149,7 @@ def _stage_atomic_chunk(
     leak_fd_on_error: bool = False,
     capture_bytes: bool = False,
 ) -> _StageResult:
-    """Stream one chunk into a staging file, fsync, and verify SHA-256; caller commits at end_ms."""
+    """Stream one chunk into a staging file, flush, and verify SHA-256; caller commits at end_ms."""
     node_dir = fabric.worker_dir(dst_host)
     final_path = node_dir / meta.filename
     part_path = node_dir / f"{meta.filename}{staging_suffix}"
@@ -182,8 +181,8 @@ def _stage_atomic_chunk(
                     )
                 )
                 return _StageResult(False, receipt.end_ms + 1.0, None, final_path, None)
+            # Flush buffered bytes before atomic replace; skip physical os.fsync() on ephemeral scratch dirs.
             fh.flush()
-            os.fsync(fh.fileno())
         fh.close()
         return _StageResult(True, receipt.end_ms, part_path, final_path, captured)
 
@@ -199,8 +198,8 @@ def _stage_atomic_chunk(
                 hasher=hasher,
                 capture_bytes=capture_bytes,
             )
+            # Flush buffered bytes before atomic replace; skip physical os.fsync() on ephemeral scratch dirs.
             fh.flush()
-            os.fsync(fh.fileno())
     except TransferTimeoutError:
         part_path.unlink(missing_ok=True)
         raise

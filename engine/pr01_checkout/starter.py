@@ -40,6 +40,7 @@ using the public `ObservableTelemetry` fields listed there.
 
 _SERVICE_IMPORTS = """from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import urllib.request

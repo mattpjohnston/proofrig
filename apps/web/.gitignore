@@ -6,3 +6,5 @@ dist
 .output
 worker-configuration.d.ts
 *.log
+
+test-results/

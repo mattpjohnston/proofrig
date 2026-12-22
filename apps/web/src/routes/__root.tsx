@@ -8,11 +8,10 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { name: "color-scheme", content: "light dark" },
-      { title: "ProofRig Arena | Systems invariant replay" },
+      { title: "ProofRig | Would you ship this patch?" },
       {
         name: "description",
-        content:
-          "Inspect plausible agent pull requests, run deterministic probes, and grade black-box invariants against defective mutants.",
+        content: "Review an AI patch, investigate a recorded failure and see which faulty fixes your checks catch.",
       },
     ],
     links: [

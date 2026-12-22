@@ -54,6 +54,7 @@ if [[ -f apps/web/package.json ]]; then
   pnpm --dir apps/web exec tsc --noEmit
   pnpm --dir apps/web run test
   pnpm --dir apps/web run build
+  pnpm --dir apps/web run test:e2e
 fi
 
 echo "ProofRig repo checks passed."

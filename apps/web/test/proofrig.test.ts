@@ -170,6 +170,31 @@ const brokenStreamFetch: FetchLike = async () =>
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
 
+describe("proposed test plans", () => {
+  it("offers three executable plans with different replay outcomes and rotates the successful choice", () => {
+    const winners = new Set<number>();
+    for (const scenario of SCENARIOS) {
+      const { min, max, step } = scenario.threshold;
+      const rules = scenario.invariants.map((rule) => rule.id);
+      const grades = scenario.plans.map((plan) => {
+        expect(new Set(plan.enabledRuleIds).size).toBe(plan.enabledRuleIds.length);
+        expect(rules).toEqual(expect.arrayContaining([...plan.enabledRuleIds]));
+        expect(plan.thresholdValue).toBeGreaterThanOrEqual(min);
+        expect(plan.thresholdValue).toBeLessThanOrEqual(max);
+        expect((plan.thresholdValue - min) % step).toBe(0);
+        return gradeInvariantSelection(scenario, plan);
+      });
+      expect(grades.filter((grade) => grade.passed)).toHaveLength(1);
+      expect(grades.some((grade) => grade.falseApprovals.length > 0)).toBe(true);
+      expect(new Set(grades.map((grade) => JSON.stringify([grade.falseApprovals, grade.falseRejections]))).size).toBe(
+        3,
+      );
+      winners.add(grades.findIndex((grade) => grade.passed));
+    }
+    expect(winners.size).toBe(SCENARIOS.length);
+  });
+});
+
 describe("PR-01 grading parity with engine/pr01_checkout/grader.py", () => {
   it("catches 8/8 defects and accepts 2/2 valid architectures with complete spec", () => {
     const report = gradeInvariantSelection(PR01_SCENARIO, getFullSelection(PR01_SCENARIO));

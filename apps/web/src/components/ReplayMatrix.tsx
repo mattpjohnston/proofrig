@@ -1,0 +1,203 @@
+import { Fragment, useId, useState } from "react";
+import type {
+  ImplementationGrade,
+  ImplementationRecord,
+  MutationGradeSummary,
+  ScenarioFixture,
+  ScheduleRun,
+  TelemetryMetricColumn,
+} from "../data/schema";
+interface ReplayMatrixProps {
+  readonly scenario: ScenarioFixture;
+  readonly grade: MutationGradeSummary;
+}
+
+function formatMetricValue(col: TelemetryMetricColumn, run: ScheduleRun): string {
+  const raw = run.metrics[col.key];
+  if (raw === undefined || raw === null) {
+    const elapsed = run.metrics["elapsed_ms"];
+    if (col.key === "p99_ms" && elapsed !== undefined && elapsed !== null) {
+      return `tot ${elapsed.toFixed(1)}`;
+    }
+    return "n/a";
+  }
+  switch (col.format) {
+    case "int":
+      return String(Math.round(raw));
+    case "ms":
+      return raw.toFixed(1);
+    case "pct":
+      return `${raw.toFixed(1)}%`;
+    case "gbps":
+      return raw.toFixed(1);
+    case "ratio_total": {
+      const total = run.metrics["total_orders"];
+      return total !== undefined && total !== null
+        ? `${Math.round(raw)}/${Math.round(total)}`
+        : String(Math.round(raw));
+    }
+    default: {
+      const unreachable: never = col.format;
+      throw new Error(`Unsupported metric format: ${String(unreachable)}`);
+    }
+  }
+}
+
+function outcomeBadge(outcome: ImplementationGrade["outcome"]): { label: string; className: string } {
+  switch (outcome) {
+    case "caught":
+      return { label: "CAUGHT", className: "badge-neutral" };
+    case "accepted":
+      return { label: "PASS", className: "badge-ok" };
+    case "false_approval":
+      return { label: "FALSE APPROVAL", className: "badge-fail" };
+    case "false_rejection":
+      return { label: "FALSE REJECT", className: "badge-warn" };
+    default: {
+      const unreachable: never = outcome;
+      throw new Error(`Unsupported outcome: ${String(unreachable)}`);
+    }
+  }
+}
+
+export function ReplayMatrix({ scenario, grade }: ReplayMatrixProps) {
+  const idBase = useId();
+  const [expandedImplId, setExpandedImplId] = useState<string | null>(null);
+  const totalSchedules = scenario.implementations[0]?.runs.length ?? 0;
+
+  function findImpl(implId: string): ImplementationRecord | undefined {
+    return scenario.implementations.find((item) => item.id === implId);
+  }
+
+  return (
+    <section id="replay-matrix" className="panel replay-matrix-panel" aria-labelledby={`${idBase}-matrix-heading`}>
+      <div className="panel-head">
+        <div>
+          <h2 id={`${idBase}-matrix-heading`} className="panel-title">
+            Results by implementation
+          </h2>
+          <p className="panel-subtitle">
+            {scenario.implementations.length} implementations across {totalSchedules} recorded schedules. Skipped runs
+            don’t affect the verdict. Select a name to see how it works.
+          </p>
+        </div>
+      </div>
+      <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby={`${idBase}-table-caption`}>
+        <table className="data-table matrix-table">
+          <caption id={`${idBase}-table-caption`} className="visually-hidden">
+            {scenario.code} mutation grading telemetry matrix
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Implementation</th>
+              <th scope="col">Schedule</th>
+              {scenario.metricColumns.map((col) => (
+                <th key={col.key} scope="col" className="num-col">
+                  {col.shortLabel}
+                </th>
+              ))}
+              <th scope="col">Cues</th>
+              <th scope="col">Verdict</th>
+            </tr>
+          </thead>
+          <tbody>
+            {grade.implementationGrades.map((implGrade) => {
+              const impl = findImpl(implGrade.implId);
+              if (!impl) {
+                return null;
+              }
+              const badge = outcomeBadge(implGrade.outcome);
+              const isExpanded = expandedImplId === impl.id;
+
+              return (
+                <Fragment key={impl.id}>
+                  {impl.runs.map((run, runIndex) => {
+                    const evalRow = implGrade.scheduleResults[runIndex];
+                    const isSkipped = evalRow?.skipped ?? false;
+                    const isFirst = runIndex === 0;
+                    return (
+                      <tr
+                        key={`${impl.id}-${run.scheduleId}`}
+                        className={[
+                          isFirst ? "row-group-start" : "",
+                          implGrade.outcome === "false_approval" ? "row-exception" : "",
+                          isSkipped ? "row-skipped" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                      >
+                        <th scope="row" className="impl-cell">
+                          {isFirst ? (
+                            <button
+                              type="button"
+                              className="impl-expand-btn mono"
+                              aria-expanded={isExpanded}
+                              onClick={() => setExpandedImplId(isExpanded ? null : impl.id)}
+                            >
+                              <span className="mixed-id">{impl.label}</span>
+                              <span className="impl-role-hint">{impl.expectedSafe ? "valid reference" : "mutant"}</span>
+                            </button>
+                          ) : (
+                            <span className="impl-continuation mono muted-sm">
+                              <span className="visually-hidden">{impl.label}</span>
+                            </span>
+                          )}
+                        </th>
+                        <td data-label="Schedule" className="mono sched-cell">
+                          {run.scheduleLabel}
+                          {run.isWithheld ? <span className="withheld-tag">withheld</span> : null}
+                          {isSkipped ? <span className="skipped-tag">skipped</span> : null}
+                        </td>
+                        {scenario.metricColumns.map((col) => (
+                          <td key={col.key} data-label={col.shortLabel} className="mono num-col">
+                            {formatMetricValue(col, run)}
+                          </td>
+                        ))}
+                        <td data-label="Cues" className="cue-cell">
+                          <span className="cue-group">
+                            {run.cues.map((cue) => (
+                              <span
+                                key={cue}
+                                className={`badge mono ${
+                                  cue === "PASS"
+                                    ? "badge-ok"
+                                    : cue === "SLOW" || cue === "WARN" || cue === "INFO"
+                                      ? "badge-warn"
+                                      : "badge-fail"
+                                }`}
+                              >
+                                {cue}
+                              </span>
+                            ))}
+                          </span>
+                        </td>
+                        <td data-label="Verdict" className="verdict-cell">
+                          {isFirst ? (
+                            <span className={`badge mono ${badge.className}`}>{badge.label}</span>
+                          ) : (
+                            <span className="mono muted-sm">
+                              {isSkipped ? "SKIPPED" : evalRow?.passed ? "RUN OK" : "RUN FAIL"}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {isExpanded ? (
+                    <tr className="impl-detail-row">
+                      <td colSpan={scenario.metricColumns.length + 4}>
+                        <div className="tray impl-detail-box">
+                          <strong className="mono">{impl.label}</strong>: {impl.shortMechanism}
+                        </div>
+                      </td>
+                    </tr>
+                  ) : null}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

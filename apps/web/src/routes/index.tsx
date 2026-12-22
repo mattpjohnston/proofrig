@@ -1,308 +1,150 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import { ArenaView, type ArenaScenarioState } from "../components/ArenaView";
 import { ByopView, type ByopScenarioState } from "../components/ByopView";
+import { PatchReview } from "../components/PatchReview";
 import { SCENARIO_BY_ID, SCENARIOS } from "../data/scenarios";
 import { SCENARIO_IDS, type ScenarioId } from "../data/schema";
-import { getDefaultSelection, getFullSelection } from "../lib/grading";
+import { toGraderScenarioSlug } from "../lib/submission";
 
 const SearchSchema = z.object({
   scenario: z.enum(SCENARIO_IDS).optional().catch(undefined),
   view: z.enum(["arena", "byop"]).optional().catch(undefined),
+  step: z.enum(["evidence", "checks", "verdict"]).optional().catch(undefined),
+  checks: z.string().max(512).optional().catch(undefined),
+  limit: z.number().int().optional().catch(undefined),
 });
+
+type Search = z.infer<typeof SearchSchema>;
 
 export const Route = createFileRoute("/")({
   validateSearch: (raw) => SearchSchema.parse(raw),
   component: ProofRigHomePage,
 });
 
-function createInitialArenaState(): Record<ScenarioId, ArenaScenarioState> {
+function initialChallenge(id: ScenarioId): ByopScenarioState {
   return {
-    "PR-01": {
-      flaggedIndices: [],
-      draftSelection: getDefaultSelection(SCENARIO_BY_ID["PR-01"]),
-      evaluatedSelection: null,
-      debriefRevealed: false,
-    },
-    "PR-02": {
-      flaggedIndices: [],
-      draftSelection: getDefaultSelection(SCENARIO_BY_ID["PR-02"]),
-      evaluatedSelection: null,
-      debriefRevealed: false,
-    },
-    "PR-03": {
-      flaggedIndices: [],
-      draftSelection: getDefaultSelection(SCENARIO_BY_ID["PR-03"]),
-      evaluatedSelection: null,
-      debriefRevealed: false,
-    },
+    agentTool: "claude",
+    kind: "spec",
+    label: `${toGraderScenarioSlug(id)}-starter-spec`,
+    content: SCENARIO_BY_ID[id].sampleStarterSpecPy,
+    alternateDraft: { label: `${toGraderScenarioSlug(id)}-fix`, content: "" },
+    draftRevision: 0,
+    inFlightRequestId: null,
+    report: null,
+    reportRevision: null,
+    fieldErrors: {},
+    errorFocusTarget: null,
+    errorFocusTick: 0,
   };
-}
-
-function createInitialByopState(): Record<ScenarioId, ByopScenarioState> {
-  return {
-    "PR-01": {
-      agentTool: "claude",
-      kind: "spec",
-      label: "pr01-starter-spec",
-      content: SCENARIO_BY_ID["PR-01"].sampleStarterSpecPy,
-      draftRevision: 0,
-      inFlightRequestId: null,
-      report: null,
-      reportRevision: null,
-      fieldErrors: {},
-      errorFocusTarget: null,
-      errorFocusTick: 0,
-    },
-    "PR-02": {
-      agentTool: "claude",
-      kind: "spec",
-      label: "pr02-starter-spec",
-      content: SCENARIO_BY_ID["PR-02"].sampleStarterSpecPy,
-      draftRevision: 0,
-      inFlightRequestId: null,
-      report: null,
-      reportRevision: null,
-      fieldErrors: {},
-      errorFocusTarget: null,
-      errorFocusTick: 0,
-    },
-    "PR-03": {
-      agentTool: "claude",
-      kind: "spec",
-      label: "pr03-starter-spec",
-      content: SCENARIO_BY_ID["PR-03"].sampleStarterSpecPy,
-      draftRevision: 0,
-      inFlightRequestId: null,
-      report: null,
-      reportRevision: null,
-      fieldErrors: {},
-      errorFocusTarget: null,
-      errorFocusTick: 0,
-    },
-  };
-}
-
-function formatFooterSummary(): string {
-  const ids = SCENARIOS.map((s) => s.id);
-  return `${ids.join(", ")} recorded engine captures`;
 }
 
 function ProofRigHomePage() {
   const search = Route.useSearch();
+  const navigate = Route.useNavigate();
   const scenarioId = search.scenario ?? "PR-01";
-  const view = search.view ?? "arena";
   const scenario = SCENARIO_BY_ID[scenarioId];
-
-  const [arenaStates, setArenaStates] = useState<Record<ScenarioId, ArenaScenarioState>>(createInitialArenaState);
-  const [byopStates, setByopStates] = useState<Record<ScenarioId, ByopScenarioState>>(createInitialByopState);
-  const nextByopRequestIdRef = useRef(0);
-
-  const allocateByopRequestId = useCallback((): number => {
-    nextByopRequestIdRef.current += 1;
-    return nextByopRequestIdRef.current;
+  const challenge = search.view === "byop";
+  const lastVisit = useRef<Partial<Record<ScenarioId, Search>>>({});
+  const [flags, setFlags] = useState<Partial<Record<ScenarioId, readonly number[]>>>({});
+  const [byopStates, setByopStates] = useState(() => ({
+    "PR-01": initialChallenge("PR-01"),
+    "PR-02": initialChallenge("PR-02"),
+    "PR-03": initialChallenge("PR-03"),
+  }));
+  const nextRequestId = useRef(0);
+  const allocateRequestId = useCallback(() => ++nextRequestId.current, []);
+  const updateChallenge = useCallback((id: ScenarioId, update: (prev: ByopScenarioState) => ByopScenarioState) => {
+    setByopStates((prev) => ({ ...prev, [id]: update(prev[id]) }));
   }, []);
 
-  const arenaState = arenaStates[scenarioId];
-  const byopState = byopStates[scenarioId];
+  useEffect(() => {
+    lastVisit.current[scenarioId] = search;
+  }, [scenarioId, search]);
 
-  const mutantCount = scenario.implementations.filter((item) => !item.expectedSafe).length;
-  const validCount = scenario.implementations.filter((item) => item.expectedSafe).length;
-  const scheduleCount = scenario.implementations[0]?.runs.length ?? 0;
-
-  function updateArena(updater: (prev: ArenaScenarioState) => ArenaScenarioState): void {
-    setArenaStates((prev) => ({
-      ...prev,
-      [scenarioId]: updater(prev[scenarioId]),
-    }));
-  }
-
-  const updateByopForScenario = useCallback(
-    (targetScenarioId: ScenarioId, updater: (prev: ByopScenarioState) => ByopScenarioState): void => {
-      setByopStates((prev) => {
-        const current = prev[targetScenarioId];
-        const next = updater(current);
-        if (next === current) {
-          return prev;
-        }
-        return {
-          ...prev,
-          [targetScenarioId]: next,
-        };
-      });
-    },
-    [],
-  );
+  const screen = challenge ? "challenge" : search.step;
+  const previous = useRef(screen);
+  useEffect(() => {
+    if (screen !== previous.current) {
+      document.querySelector("h1")?.focus({ preventScroll: true });
+      previous.current = screen;
+    }
+  }, [screen]);
 
   return (
     <>
-      <a href="#workspace-heading" className="skip-link visually-hidden">
-        Skip to workspace
+      <a href="#review" className="skip-link visually-hidden">
+        Skip to review
       </a>
-
-      <header className="app-header">
-        <div className="header-inner">
-          <Link to="/" search={{ scenario: scenarioId, view: "arena" }} className="brand-group">
-            <svg className="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <rect x="2" y="2" width="16" height="16" rx="1" stroke="currentColor" strokeWidth="1.5" />
-              <path d="M6 13V7H10.5M6 10H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" />
-              <circle cx="13.5" cy="12.5" r="2" fill="var(--accent)" />
+      <header className="mast">
+        <div className="wrap">
+          <Link
+            to="/"
+            search={{ ...search, scenario: scenarioId, step: undefined, view: "arena" }}
+            className="wordmark"
+            aria-label="ProofRig case introduction"
+          >
+            <svg width="33" height="34" viewBox="0 0 33 34" fill="none" aria-hidden="true">
+              <path fill="currentColor" fillRule="evenodd" d="M1 2h19a11 11 0 1 1 0 22h-6v8H7V17h13a4 4 0 1 0 0-8H1Z" />
+              <path fill="var(--mark)" d="M1 12h16l-7 7H1Z" />
             </svg>
-            <span className="brand-name">ProofRig</span>
-            <span className="brand-meta mono">v1.0 local</span>
+            ProofRig
           </Link>
-
-          <nav className="top-nav" aria-label="Workspace view">
-            <Link
-              to="/"
-              search={{ scenario: scenarioId, view: "arena" }}
-              className="top-nav-link"
-              aria-current={view === "arena" ? "page" : undefined}
+          <span className="mast-context">Patch review</span>
+          <label className="switch">
+            <span>Case</span>
+            <select
+              aria-label="Switch case"
+              value={scenarioId}
+              onChange={(e) => {
+                const id = SCENARIO_IDS.find((item) => item === e.target.value);
+                if (id) {
+                  const saved = lastVisit.current[id];
+                  void navigate({
+                    search: {
+                      ...saved,
+                      scenario: id,
+                      view: challenge ? "byop" : "arena",
+                    },
+                  });
+                }
+              }}
             >
-              Arena replay
-            </Link>
-            <Link
-              to="/"
-              search={{ scenario: scenarioId, view: "byop" }}
-              className="top-nav-link"
-              aria-current={view === "byop" ? "page" : undefined}
-            >
-              BYOP starter and grader
-            </Link>
-          </nav>
+              {SCENARIOS.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id.slice(-2)}　{item.shortTitle}
+                </option>
+              ))}
+            </select>
+            <svg width="14" height="8" viewBox="0 0 14 8" fill="none" aria-hidden="true">
+              <path d="m1 1 6 6 6-6" stroke="currentColor" strokeWidth="1.6" />
+            </svg>
+          </label>
         </div>
       </header>
-
-      <nav className="scenario-bar" aria-label="Scenarios">
-        <div className="scenario-bar-inner">
-          {SCENARIOS.map((item) => (
-            <Link
-              key={item.id}
-              to="/"
-              search={{ scenario: item.id, view }}
-              className="scenario-tab"
-              aria-current={item.id === scenarioId ? "page" : undefined}
-            >
-              <span className="scenario-code mono">{item.code}</span>
-              <span>{item.shortTitle}</span>
+      <main className="wrap" id="review" tabIndex={-1}>
+        {challenge ? (
+          <>
+            <Link className="back" to="/" search={{ ...search, view: "arena" }}>
+              ← Back to the review
             </Link>
-          ))}
-        </div>
-      </nav>
-
-      <main className="workspace-main">
-        <div className="brief-header">
-          <div className="brief-text">
-            <span className="brief-kicker mono">
-              {scenario.code} · {scenario.domain} · source: {scenario.sourceLabel}
-            </span>
-            <h1 id="workspace-heading" tabIndex={-1} className="page-title">
-              {scenario.title}
-            </h1>
-            <p className="page-lead">{scenario.briefing}</p>
-          </div>
-
-          <dl className="brief-metrics" aria-label="Scenario evaluation counts">
-            <div className="brief-metric-cell">
-              <dt>Mutants</dt>
-              <dd className="mono">{mutantCount}</dd>
-            </div>
-            <div className="brief-metric-cell">
-              <dt>Valid</dt>
-              <dd className="mono">{validCount}</dd>
-            </div>
-            <div className="brief-metric-cell">
-              <dt>Schedules</dt>
-              <dd className="mono">{scheduleCount}</dd>
-            </div>
-          </dl>
-        </div>
-
-        {view === "arena" ? (
-          <ArenaView
-            key={scenario.id}
-            scenario={scenario}
-            state={arenaState}
-            onToggleFlag={(lineIndex) =>
-              updateArena((prev) => ({
-                ...prev,
-                flaggedIndices: prev.flaggedIndices.includes(lineIndex)
-                  ? prev.flaggedIndices.filter((item) => item !== lineIndex)
-                  : [...prev.flaggedIndices, lineIndex],
-              }))
-            }
-            onClearFlags={() => updateArena((prev) => ({ ...prev, flaggedIndices: [] }))}
-            onToggleRule={(ruleId) =>
-              updateArena((prev) => {
-                const exists = prev.draftSelection.enabledRuleIds.includes(ruleId);
-                const nextRules = exists
-                  ? prev.draftSelection.enabledRuleIds.filter((id) => id !== ruleId)
-                  : [...prev.draftSelection.enabledRuleIds, ruleId];
-                return {
-                  ...prev,
-                  draftSelection: { ...prev.draftSelection, enabledRuleIds: nextRules },
-                };
-              })
-            }
-            onThresholdChange={(nextVal) =>
-              updateArena((prev) => ({
-                ...prev,
-                draftSelection: { ...prev.draftSelection, thresholdValue: nextVal },
-              }))
-            }
-            onRunReplay={() =>
-              updateArena((prev) => ({
-                ...prev,
-                evaluatedSelection: {
-                  enabledRuleIds: [...prev.draftSelection.enabledRuleIds],
-                  thresholdValue: prev.draftSelection.thresholdValue,
-                },
-                debriefRevealed: true,
-              }))
-            }
-            onReset={() =>
-              updateArena((prev) => ({
-                ...prev,
-                draftSelection: getDefaultSelection(scenario),
-                evaluatedSelection: null,
-              }))
-            }
-            onEnableAll={() =>
-              updateArena((prev) => {
-                const full = getFullSelection(scenario);
-                return {
-                  ...prev,
-                  draftSelection: full,
-                  evaluatedSelection: full,
-                  debriefRevealed: true,
-                };
-              })
-            }
-            onToggleDebrief={() =>
-              updateArena((prev) => ({
-                ...prev,
-                debriefRevealed: !prev.debriefRevealed,
-              }))
-            }
-          />
+            <ByopView
+              key={scenarioId}
+              scenario={scenario}
+              state={byopStates[scenarioId]}
+              allocateRequestId={allocateRequestId}
+              onUpdateStateForScenario={updateChallenge}
+            />
+          </>
         ) : (
-          <ByopView
-            key={scenario.id}
+          <PatchReview
+            key={scenarioId}
             scenario={scenario}
-            state={byopState}
-            allocateRequestId={allocateByopRequestId}
-            onUpdateStateForScenario={updateByopForScenario}
+            flaggedIndices={flags[scenarioId] ?? []}
+            onFlags={(indices) => setFlags((prev) => ({ ...prev, [scenarioId]: indices }))}
           />
         )}
       </main>
-
-      <footer className="app-footer">
-        <div className="footer-inner">
-          <span>ProofRig. Zero browser API keys. Local offline container grader.</span>
-          <span className="mono">{formatFooterSummary()}</span>
-        </div>
-      </footer>
     </>
   );
 }

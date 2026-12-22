@@ -1,6 +1,17 @@
 # ProofRig Web (`apps/web`)
 
-TanStack Start (React) + Cloudflare Workers frontend for the ProofRig interactive arena, deterministic replay charts, progressive starter repo downloads, and live offline container grading.
+Review a proposed patch, inspect the recorded failure, then choose one of three test plans and run the replay. Open **Customise checks and time limit** to change any plan or build your own. You win when your checks catch every faulty version and accept both safe fixes.
+
+The review runs in the browser. A verdict link includes the case, checks and time limit. Flags and Python drafts stay in the current tab until you reload. Only the optional coding challenge needs the local grader.
+
+## Setup
+
+Run these commands in `apps/web` before the first repository check.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm exec playwright install --only-shell chromium
+```
 
 ## Scripts
 
@@ -11,6 +22,7 @@ pnpm lint         # type-aware oxlint with warnings denied
 pnpm typecheck    # strict tsc --noEmit (extends ../../tsconfig.strict.json)
 pnpm test         # Vitest black-box suite (grading parity, grader client, fonts, transport safety)
 pnpm build        # production Workers build (no deployment)
+pnpm test:e2e     # run after pnpm build. Playwright starts the preview on port 4296
 pnpm preview      # local preview of the built Worker
 ```
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import random
+import secrets
 import tempfile
 import time
 import urllib.error
@@ -77,6 +79,7 @@ class MutationGradeReport:
     valid_total: int
     false_approvals: tuple[str, ...]
     false_rejections: tuple[str, ...]
+    consistent: bool = True
 
 
 def make_visible_schedule() -> WorkloadSchedule:
@@ -395,8 +398,33 @@ def grade_spec_across_mutants(
     spec_name: str,
     spec_fn: LearnerSpec,
     runs_by_impl: dict[str, list[GradedRun]],
+    *,
+    rng: random.Random | None = None,
 ) -> MutationGradeReport:
-    """Approve an implementation only if spec_fn approves ALL schedules for it."""
+    """Evaluate every (impl, schedule) pair twice in shuffled order without short-circuiting."""
+    base_items: list[tuple[str, GradedRun]] = [
+        (impl_name, run) for impl_name, runs in runs_by_impl.items() for run in runs
+    ]
+    eval_items = base_items + base_items
+    shuffler = rng if rng is not None else secrets.SystemRandom()
+    shuffler.shuffle(eval_items)
+
+    verdicts_by_impl: dict[str, list[bool]] = {impl_name: [] for impl_name in runs_by_impl}
+    seen_verdicts: dict[ObservableTelemetry, bool] = {}
+    consistent = True
+    for impl_name, run in eval_items:
+        # Pass strictly leak-free telemetry (zero impl_name / expected_safe).
+        raw_verdict = spec_fn(run.telemetry)
+        if not isinstance(raw_verdict, bool):
+            raise TypeError(f"Spec must return bool, got {type(raw_verdict).__name__}")
+        accepted = raw_verdict
+        verdicts_by_impl[impl_name].append(accepted)
+        prev = seen_verdicts.get(run.telemetry)
+        if prev is None:
+            seen_verdicts[run.telemetry] = accepted
+        elif prev != accepted:
+            consistent = False
+
     false_approvals: list[str] = []
     false_rejections: list[str] = []
     defects_caught = 0
@@ -406,8 +434,7 @@ def grade_spec_across_mutants(
 
     for impl_name, runs in runs_by_impl.items():
         expected_safe = runs[0].expected_safe
-        # Pass strictly leak-free telemetry (zero impl_name / expected_safe).
-        spec_approves = all(spec_fn(r.telemetry) for r in runs)
+        spec_approves = all(verdicts_by_impl[impl_name])
         if expected_safe:
             valid_total += 1
             if spec_approves:
@@ -423,13 +450,14 @@ def grade_spec_across_mutants(
 
     return MutationGradeReport(
         spec_name=spec_name,
-        passed=(not false_approvals) and (not false_rejections),
+        passed=consistent and (not false_approvals) and (not false_rejections),
         defects_caught=defects_caught,
         defects_total=defects_total,
         valid_accepted=valid_accepted,
         valid_total=valid_total,
         false_approvals=tuple(false_approvals),
         false_rejections=tuple(false_rejections),
+        consistent=consistent,
     )
 
 
@@ -556,8 +584,33 @@ def main() -> None:
     assert not reports["Ablation_NoCrashRestart"].passed
     assert reports["Ablation_NoCrashRestart"].false_approvals == ("M5_ram_recon_lost_on_crash",)
     assert reports["Complete_Durable_Spec"].passed
+    assert reports["Complete_Durable_Spec"].consistent
     assert reports["Complete_Durable_Spec"].defects_caught == 8
     assert reports["Complete_Durable_Spec"].valid_accepted == 2
+
+    # Confirm non-short-circuiting duplicate replay catches stateful alternating-Boolean specs.
+    total_pairs = sum(len(runs) for runs in runs_by_impl.values())
+    reject_calls = 0
+
+    def _always_reject(_t: ObservableTelemetry) -> bool:
+        nonlocal reject_calls
+        reject_calls += 1
+        return False
+
+    reject_rep = grade_spec_across_mutants("AlwaysReject", _always_reject, runs_by_impl)
+    assert reject_calls == 2 * total_pairs, (reject_calls, 2 * total_pairs)
+    assert reject_rep.consistent
+
+    toggle = False
+
+    def _alternating(_t: ObservableTelemetry) -> bool:
+        nonlocal toggle
+        toggle = not toggle
+        return toggle
+
+    alt_rep = grade_spec_across_mutants("AlternatingBool", _alternating, runs_by_impl)
+    assert not alt_rep.consistent
+    assert not alt_rep.passed
 
 
 if __name__ == "__main__":

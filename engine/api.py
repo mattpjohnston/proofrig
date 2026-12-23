@@ -96,18 +96,35 @@ def normalize_scenario_id(raw: str) -> ScenarioId:
     return _SCENARIO_ALIASES[key]
 
 
+def _require_starter_hooks(scenario: ScenarioId) -> tuple[Callable[[Path], None], Callable[[Path], None]]:
+    """Load a scenario starter module and fail closed if export or leakage verification is missing."""
+    starter_mod = importlib.import_module(_STARTER_MODULES[scenario])
+    export_fn = getattr(starter_mod, "export_starter_repo", None)
+    if not callable(export_fn):
+        raise SandboxError(f"Scenario {scenario!r} starter module lacks required export_starter_repo().")
+    verify_fn = getattr(starter_mod, "verify_zero_leakage", None)
+    if not callable(verify_fn):
+        raise SandboxError(f"Scenario {scenario!r} starter module lacks required verify_zero_leakage().")
+    return cast(Callable[[Path], None], export_fn), cast(Callable[[Path], None], verify_fn)
+
+
+def validate_scenario_registry() -> None:
+    """Verify every registered scenario exposes both export_starter_repo() and verify_zero_leakage()."""
+    for scenario in _STARTER_MODULES:
+        _require_starter_hooks(scenario)
+
+
 def build_starter_tar_gz(scenario: ScenarioId) -> bytes:
     """Export a real runnable starter repository and pack it as a deterministic `.tar.gz`."""
-    starter_mod = importlib.import_module(_STARTER_MODULES[scenario])
-    export_fn = starter_mod.export_starter_repo
+    export_fn, verify_fn = _require_starter_hooks(scenario)
 
     with tempfile.TemporaryDirectory(prefix=f"proofrig-pack-{scenario}-") as tmpdir:
         repo_dir = Path(tmpdir) / f"proofrig-{scenario}-starter"
-        export_fn(repo_dir)
-
-        verify_fn = getattr(starter_mod, "verify_zero_leakage", None)
-        if callable(verify_fn):
+        try:
+            export_fn(repo_dir)
             verify_fn(repo_dir)
+        except AssertionError as exc:
+            raise SandboxError(f"Starter leakage verification failed for {scenario!r}: {exc}") from exc
 
         buf = io.BytesIO()
         with (
@@ -539,6 +556,7 @@ def create_app(
     slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
 ) -> Litestar:
     """Build the Litestar ASGI application for ProofRig's local Grader API."""
+    validate_scenario_registry()
     api_state = _ApiState(
         sandbox_config=sandbox_config or SandboxConfig(),
         max_concurrency=max_concurrency,

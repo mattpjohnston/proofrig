@@ -113,6 +113,7 @@ class MutationGradeReport:
     valid_total: int
     false_approvals: tuple[str, ...]
     false_rejections: tuple[str, ...]
+    consistent: bool = True
 
 
 def make_visible_dev_schedule() -> FanoutSchedule:
@@ -518,16 +519,28 @@ def grade_spec_across_mutants(
     *,
     rng: random.Random | None = None,
 ) -> MutationGradeReport:
-    """Evaluate every (impl, schedule) pair in unpredictable shuffled order without short-circuiting."""
-    eval_items: list[tuple[str, GradedRun]] = [
+    """Evaluate every (impl, schedule) pair twice in unpredictable shuffled order without short-circuiting."""
+    base_items: list[tuple[str, GradedRun]] = [
         (impl_name, run) for impl_name, runs in runs_by_impl.items() for run in runs
     ]
+    eval_items = base_items + base_items
     shuffler = rng if rng is not None else secrets.SystemRandom()
     shuffler.shuffle(eval_items)
 
     verdicts_by_impl: dict[str, list[bool]] = {impl_name: [] for impl_name in runs_by_impl}
+    seen_verdicts: dict[ObservableTelemetry, bool] = {}
+    consistent = True
     for impl_name, run in eval_items:
-        verdicts_by_impl[impl_name].append(bool(spec_fn(run.telemetry)))
+        raw_verdict = spec_fn(run.telemetry)
+        if not isinstance(raw_verdict, bool):
+            raise TypeError(f"Spec must return bool, got {type(raw_verdict).__name__}")
+        accepted = raw_verdict
+        verdicts_by_impl[impl_name].append(accepted)
+        prev = seen_verdicts.get(run.telemetry)
+        if prev is None:
+            seen_verdicts[run.telemetry] = accepted
+        elif prev != accepted:
+            consistent = False
 
     false_approvals: list[str] = []
     false_rejections: list[str] = []
@@ -554,13 +567,14 @@ def grade_spec_across_mutants(
 
     return MutationGradeReport(
         spec_name=spec_name,
-        passed=(not false_approvals) and (not false_rejections),
+        passed=consistent and (not false_approvals) and (not false_rejections),
         defects_caught=defects_caught,
         defects_total=defects_total,
         valid_accepted=valid_accepted,
         valid_total=valid_total,
         false_approvals=tuple(false_approvals),
         false_rejections=tuple(false_rejections),
+        consistent=consistent,
     )
 
 
@@ -742,6 +756,7 @@ def export_replay_fixture() -> dict[str, Any]:
         {
             "spec_name": rep.spec_name,
             "passed": rep.passed,
+            "consistent": rep.consistent,
             "defects_caught": rep.defects_caught,
             "defects_total": rep.defects_total,
             "valid_accepted": rep.valid_accepted,
@@ -843,12 +858,12 @@ def _make_bypass_cheat(mode: Literal["copy", "hardlink", "symlink"]) -> type[Fan
 
 
 def _verify_permutation_regressions(runs_by_impl: dict[str, list[GradedRun]]) -> None:
-    """Verify unpredictable shuffling defeats stateful call-counting and fixed-position specs."""
-    total_evals = sum(len(runs) for runs in runs_by_impl.values())
+    """Verify unpredictable shuffling and duplicate replay defeat stateful and fixed-position specs."""
+    total_evals = 2 * sum(len(runs) for runs in runs_by_impl.values())
 
     # Build a fixed-position spec that memorizes the exact defective indices of seed=101.
     ordered_items = [(impl_name, run) for impl_name, runs in runs_by_impl.items() for run in runs]
-    perm_101 = list(ordered_items)
+    perm_101 = ordered_items + ordered_items
     random.Random(101).shuffle(perm_101)
     safe_positions_101 = {idx for idx, (_, run) in enumerate(perm_101) if run.expected_safe}
 
@@ -856,7 +871,7 @@ def _verify_permutation_regressions(runs_by_impl: dict[str, list[GradedRun]]) ->
         complete_rep = grade_spec_across_mutants(
             f"Complete_Perm_{seed}", spec_complete_fanout, runs_by_impl, rng=random.Random(seed)
         )
-        if not complete_rep.passed:
+        if not complete_rep.passed or not complete_rep.consistent:
             raise AssertionError(f"Complete_Fanout_Spec failed on permutation seed={seed}")
 
         for reject_limit in (8, 24):
@@ -873,7 +888,20 @@ def _verify_permutation_regressions(runs_by_impl: dict[str, list[GradedRun]]) ->
             if rep.passed:
                 raise AssertionError(f"Call-counter spec (limit={reject_limit}) passed on seed={seed}")
             if calls != total_evals:
-                raise AssertionError("Grader must evaluate every (impl, schedule) pair without short-circuiting")
+                raise AssertionError(
+                    "Grader must evaluate every replayed (impl, schedule) pair without short-circuiting"
+                )
+
+        toggle = False
+
+        def _alternating(_t: ObservableTelemetry) -> bool:
+            nonlocal toggle
+            toggle = not toggle
+            return toggle
+
+        alt_rep = grade_spec_across_mutants(f"Alternating_{seed}", _alternating, runs_by_impl, rng=random.Random(seed))
+        if alt_rep.consistent or alt_rep.passed:
+            raise AssertionError(f"Stateful alternating-Boolean spec must fail consistent check on seed={seed}")
 
         if seed != 101:
             pos_idx = 0

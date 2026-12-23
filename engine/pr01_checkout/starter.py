@@ -33,9 +33,10 @@ python3 run_bench.py
 ## Review the PR
 
 Review and fix `checkout.py`. Keep the `CheckoutApp` implementation compatible
-with `CheckoutService` and preserve the `CheckoutHttpServer` API. Add tests
-for the failures you find. You can also write an acceptance check in `spec.py`
-using the public `ObservableTelemetry` fields listed there.
+with `CheckoutService` and preserve the `CheckoutHttpServer` API. Keep `tests/`
+unchanged for the baseline unit tests; place any extra local tests outside
+`tests/` (for example, under `extra_tests/`). You can also write an acceptance
+check in `spec.py` using the public `ObservableTelemetry` fields listed there.
 """
 
 _SERVICE_IMPORTS = """from __future__ import annotations

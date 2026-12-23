@@ -61,6 +61,7 @@ class SandboxConfig:
     pids_limit: int = 256
     tmpfs_size_mb: int = 128
     max_output_bytes: int = MAX_OUTPUT_BYTES
+    allow_env_image_override: bool = True
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,127 @@ class SandboxGradeResult:
     error: str | None = None
     stderr_tail: str = ""
     stderr_truncated: bool = False
+    cleanup_failed: bool = False
+    image_missing: bool = False
+    protocol_error: bool = False
+
+
+@dataclass(frozen=True)
+class SandboxStarterTestResult:
+    """Structured result from executing a read-only starter unit-test suite inside the offline OCI sandbox."""
+
+    scenario: ScenarioId
+    runtime: str
+    image: str
+    container_name: str
+    ok: bool
+    passed: bool
+    timed_out: bool
+    exit_code: int
+    wall_time_ms: float
+    output_tail: str = ""
+    output_truncated: bool = False
+    error: str | None = None
+    cleanup_failed: bool = False
+    image_missing: bool = False
+    tests_ran: int | None = None
+
+
+_OCI_LAUNCH_FAILURE_EXIT_CODES: frozenset[int] = frozenset({125, 126, 127})
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+_MISSING_IMAGE_MARKERS: tuple[str, ...] = (
+    "image not known",
+    "unable to find image",
+    "no such image",
+    'pull policy "never"',
+    'pull policy is "never"',
+    "pull=never",
+    "manifest unknown",
+)
+
+
+def parse_unittest_ran_count(output: str) -> int | None:
+    """Parse the final `Ran N tests in ...` count emitted by `python3 -m unittest`."""
+    matches = _UNITTEST_RAN_RE.findall(output)
+    if not matches:
+        return None
+    return int(matches[-1])
+
+
+def _is_missing_local_image_error(stderr_tail: str, *, exit_code: int) -> bool:
+    if exit_code not in _OCI_LAUNCH_FAILURE_EXIT_CODES:
+        return False
+    lowered = stderr_tail.lower()
+    return any(marker in lowered for marker in _MISSING_IMAGE_MARKERS)
+
+
+def _missing_image_message(image: str) -> str:
+    return (
+        f"Preloaded OCI image {image!r} is not available locally (--pull=never). "
+        f"Pull or load {image!r} before running offline grading."
+    )
+
+
+_INSPECT_MISSING_IMAGE_MARKERS: tuple[str, ...] = (
+    "no such image",
+    "image not known",
+    "object not found",
+    "unable to find image",
+    "manifest unknown",
+    "no such object",
+)
+
+
+def inspect_image_digest(
+    image: str,
+    runtime_choice: RuntimeKind | None = None,
+    *,
+    timeout_sec: float = RUNTIME_PROBE_TIMEOUT_SEC,
+) -> tuple[str | None, str | None, bool]:
+    """Inspect a local OCI image digest without pulling, distinguishing missing images from runtime errors."""
+    validated_image = _validate_image(image)
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+        raise SandboxValidationError("timeout_sec must be finite and positive.")
+    runtime_name, runtime_bin = detect_runtime(runtime_choice, timeout_sec=timeout_sec)
+    proc = _run_oci_bounded(
+        [runtime_bin, "image", "inspect", "--format", "{{json .RepoDigests}}\n{{.Id}}", validated_image],
+        deadline=time.monotonic() + timeout_sec,
+        capture_stdout=True,
+    )
+    if proc is None:
+        return None, f"OCI runtime {runtime_name!r} timed out inspecting image {validated_image!r}.", False
+    if proc.returncode != 0:
+        stderr_clean = (proc.stderr or "").strip()
+        lowered = stderr_clean.lower()
+        if any(marker in lowered for marker in _INSPECT_MISSING_IMAGE_MARKERS):
+            return None, _missing_image_message(validated_image), True
+        detail = stderr_clean[-400:] if stderr_clean else f"exit code {proc.returncode}"
+        return None, f"OCI runtime {runtime_name!r} failed to inspect image {validated_image!r}: {detail}", False
+
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if lines:
+        with contextlib.suppress(json.JSONDecodeError):
+            repo_digests = json.loads(lines[0])
+            if isinstance(repo_digests, list):
+                for item in repo_digests:
+                    if isinstance(item, str) and "@sha256:" in item:
+                        return item, None, False
+    if len(lines) >= 2 and lines[1]:
+        img_id = lines[1]
+        digest = img_id if img_id.startswith("sha256:") else f"sha256:{img_id}"
+        return digest, None, False
+    return None, f"OCI runtime {runtime_name!r} returned empty digest metadata for image {validated_image!r}.", False
+
+
+def resolve_image_digest(
+    image: str,
+    runtime_choice: RuntimeKind | None = None,
+    *,
+    timeout_sec: float = RUNTIME_PROBE_TIMEOUT_SEC,
+) -> str | None:
+    """Resolve the pinned local OCI image digest (`repo@sha256:...` or `sha256:...`) without pulling."""
+    digest, _, _ = inspect_image_digest(image, runtime_choice, timeout_sec=timeout_sec)
+    return digest
 
 
 def _repo_engine_root() -> Path:
@@ -348,7 +470,7 @@ def _stage_bundle(
     meta_file.chmod(0o644)
 
 
-def _build_container_args(
+def _build_base_container_args(
     runtime_bin: str,
     *,
     container_name: str,
@@ -363,6 +485,7 @@ def _build_container_args(
         runtime_bin,
         "run",
         "--rm",
+        "--pull=never",
         "--name",
         container_name,
     ]
@@ -399,17 +522,64 @@ def _build_container_args(
             "-w",
             "/work",
             image,
-            "python3",
-            "-I",
-            "-B",
-            "/work/engine/sandbox/worker.py",
-            "/work/request.json",
         ]
     )
     return args
 
 
-def _read_bounded_head(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool]]) -> None:
+def _build_container_args(
+    runtime_bin: str,
+    *,
+    container_name: str,
+    stage_dir: Path,
+    image: str,
+    config: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None = None,
+) -> list[str]:
+    return [
+        *_build_base_container_args(
+            runtime_bin,
+            container_name=container_name,
+            stage_dir=stage_dir,
+            image=image,
+            config=config,
+            selinux_enforcing=selinux_enforcing,
+            run_id=run_id,
+        ),
+        "python3",
+        "-I",
+        "-B",
+        "/work/engine/sandbox/worker.py",
+        "/work/request.json",
+    ]
+
+
+def _copy_clean_starter_tree(src: Path, dst: Path) -> None:
+    """Copy a pristine starter repository tree with strict umask-independent read-only permissions."""
+    if src.is_symlink() or not src.is_dir():
+        raise SandboxValidationError(f"Starter snapshot directory is invalid: {src}")
+    dst.mkdir(parents=True, exist_ok=True)
+    dst.chmod(0o755)
+    for item in sorted(src.iterdir()):
+        if item.name in {"__pycache__", ".git", ".venv", ".mypy_cache", ".ruff_cache"}:
+            continue
+        if item.is_symlink():
+            raise SandboxValidationError(f"Refusing to stage symlink in starter snapshot: {item}")
+        target = dst / item.name
+        if item.is_dir():
+            _copy_clean_starter_tree(item, target)
+        elif item.is_file():
+            shutil.copyfile(item, target)
+            target.chmod(0o644)
+
+
+def _read_bounded_head(
+    stream: Any,
+    max_bytes: int,
+    sink: list[tuple[bytes, bool]],
+    errors: list[Exception] | None = None,
+) -> None:
     """Drain stdout while retaining only the first `max_bytes` bytes."""
     kept = bytearray()
     truncated = False
@@ -423,12 +593,22 @@ def _read_bounded_head(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool
                 kept.extend(chunk[:remaining])
             if len(chunk) > remaining:
                 truncated = True
+    except Exception as exc:
+        if errors is None:
+            raise
+        errors.append(exc)
     finally:
-        stream.close()
+        with contextlib.suppress(OSError):
+            stream.close()
     sink.append((bytes(kept), truncated))
 
 
-def _read_bounded_tail(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool]]) -> None:
+def _read_bounded_tail(
+    stream: Any,
+    max_bytes: int,
+    sink: list[tuple[bytes, bool]],
+    errors: list[Exception] | None = None,
+) -> None:
     """Drain stderr while retaining a rolling tail of the final `max_bytes` bytes."""
     kept = bytearray()
     truncated = False
@@ -446,8 +626,13 @@ def _read_bounded_tail(stream: Any, max_bytes: int, sink: list[tuple[bytes, bool
                 truncated = True
             else:
                 kept.extend(chunk)
+    except Exception as exc:
+        if errors is None:
+            raise
+        errors.append(exc)
     finally:
-        stream.close()
+        with contextlib.suppress(OSError):
+            stream.close()
     sink.append((bytes(kept), truncated))
 
 
@@ -518,6 +703,60 @@ def _wait_container_proc(
             continue
 
 
+def _teardown_container_and_proc(
+    proc: subprocess.Popen[bytes],
+    *,
+    runtime_bin: str,
+    container_name: str,
+    cleanup_timeout_sec: float,
+) -> tuple[int, bool]:
+    """Kill and reap the OCI CLI process and re-confirm container removal after startup races."""
+    _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        exit_code = proc.wait(timeout=min(cleanup_timeout_sec, 3.0))
+    except subprocess.TimeoutExpired:
+        exit_code = -9
+    removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
+    return exit_code, removed
+
+
+def _start_stream_readers(
+    proc: subprocess.Popen[bytes],
+    *,
+    max_output_bytes: int,
+    stdout_sink: list[tuple[bytes, bool]],
+    stderr_sink: list[tuple[bytes, bool]],
+    reader_errors: list[Exception],
+    started: list[threading.Thread],
+) -> None:
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    for target, stream, sink in (
+        (_read_bounded_head, proc.stdout, stdout_sink),
+        (_read_bounded_tail, proc.stderr, stderr_sink),
+    ):
+        thread = threading.Thread(target=target, args=(stream, max_output_bytes, sink, reader_errors), daemon=True)
+        thread.start()
+        started.append(thread)
+
+
+def _join_stream_readers(
+    started: list[threading.Thread],
+    reader_errors: list[Exception],
+    *,
+    container_name: str,
+) -> None:
+    for thread in started:
+        thread.join(timeout=1.5)
+    still_alive = any(thread.is_alive() for thread in started)
+    if reader_errors:
+        raise reader_errors[0]
+    if still_alive:
+        raise RuntimeError(f"Container stream reader did not finish after process exit for {container_name}.")
+
+
 def _execute_container(
     cmd: list[str],
     *,
@@ -534,58 +773,74 @@ def _execute_container(
 
     stdout_sink: list[tuple[bytes, bool]] = []
     stderr_sink: list[tuple[bytes, bool]] = []
+    reader_errors: list[Exception] = []
     timed_out = False
     cancelled = False
     removed = False
     cleanup_failed = False
     exit_code = -1
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    assert proc.stderr is not None
-
-    t_out = threading.Thread(
-        target=_read_bounded_head,
-        args=(proc.stdout, max_output_bytes, stdout_sink),
-        daemon=True,
-    )
-    t_err = threading.Thread(
-        target=_read_bounded_tail,
-        args=(proc.stderr, max_output_bytes, stderr_sink),
-        daemon=True,
-    )
-    t_out.start()
-    t_err.start()
     try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SandboxError(f"Failed to launch container runtime {runtime_bin!r} for {container_name}: {exc}") from exc
+
+    started_threads: list[threading.Thread] = []
+    try:
+        _start_stream_readers(
+            proc,
+            max_output_bytes=max_output_bytes,
+            stdout_sink=stdout_sink,
+            stderr_sink=stderr_sink,
+            reader_errors=reader_errors,
+            started=started_threads,
+        )
         exit_code, timed_out, cancelled = _wait_container_proc(
             proc,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
         )
         if timed_out or cancelled:
-            _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
-            proc.kill()
-            try:
-                exit_code = proc.wait(timeout=min(cleanup_timeout_sec, 3.0))
-            except subprocess.TimeoutExpired:
-                exit_code = -9
-            # Re-confirm removal AFTER killing and reaping the CLI process so a
-            # startup race cannot leave an orphaned container behind.
-            removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
-            if not removed:
-                cleanup_failed = True
+            exit_code, removed = _teardown_container_and_proc(
+                proc,
+                runtime_bin=runtime_bin,
+                container_name=container_name,
+                cleanup_timeout_sec=cleanup_timeout_sec,
+            )
+            cleanup_failed = not removed
+        _join_stream_readers(started_threads, reader_errors, container_name=container_name)
+    except Exception as exc:
+        _, removed = _teardown_container_and_proc(
+            proc,
+            runtime_bin=runtime_bin,
+            container_name=container_name,
+            cleanup_timeout_sec=cleanup_timeout_sec,
+        )
+        cleanup_failed = not removed
+        msg = f"Container execution failed for {container_name}: {exc}"
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
+        raise SandboxError(msg) from exc
+    except BaseException:
+        _, removed = _teardown_container_and_proc(
+            proc,
+            runtime_bin=runtime_bin,
+            container_name=container_name,
+            cleanup_timeout_sec=cleanup_timeout_sec,
+        )
+        cleanup_failed = not removed
+        raise
     finally:
         if (timed_out or cancelled or exit_code != 0) and not removed and not cleanup_failed:
             removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
-            if not removed:
-                cleanup_failed = True
-        t_out.join(timeout=1.5)
-        t_err.join(timeout=1.5)
+            cleanup_failed = not removed
+        for thread in started_threads:
+            thread.join(timeout=1.5)
 
     out_bytes, _ = stdout_sink[0] if stdout_sink else (b"", False)
     err_bytes, err_truncated = stderr_sink[0] if stderr_sink else (b"", False)
@@ -631,10 +886,15 @@ def _parse_worker_verdict(
             error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
         )
 
     if not raw_stdout:
-        msg = f"Sandbox worker exited with code {exit_code} without JSON verdict."
+        image_missing = _is_missing_local_image_error(stderr_tail, exit_code=exit_code)
+        if image_missing:
+            msg = _missing_image_message(image)
+        else:
+            msg = f"Sandbox worker exited with code {exit_code} without JSON verdict."
         if cleanup_failed:
             msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
@@ -651,6 +911,8 @@ def _parse_worker_verdict(
             error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
+            image_missing=image_missing,
         )
 
     try:
@@ -673,10 +935,16 @@ def _parse_worker_verdict(
             error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
+            protocol_error=True,
         )
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
-        msg = "Sandbox worker JSON missing required 'ok' boolean."
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("ok"), bool)
+        or not isinstance(payload.get("passed"), bool)
+    ):
+        msg = "Sandbox worker JSON missing required boolean 'ok' or 'passed' field."
         if cleanup_failed:
             msg += f" Failed to confirm removal of container {container_name}."
         return SandboxGradeResult(
@@ -693,10 +961,12 @@ def _parse_worker_verdict(
             error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
+            protocol_error=True,
         )
 
-    worker_ok = bool(payload["ok"]) and exit_code == 0 and not cleanup_failed
-    passed = bool(payload.get("passed", False)) and worker_ok
+    worker_ok = payload["ok"] and exit_code == 0 and not cleanup_failed
+    passed = payload["passed"] and worker_ok
     error_val = payload.get("error")
     error_str = str(error_val) if error_val is not None else None
     if not worker_ok and error_str is None:
@@ -722,6 +992,7 @@ def _parse_worker_verdict(
         error=error_str,
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
+        cleanup_failed=cleanup_failed,
     )
 
 
@@ -747,7 +1018,8 @@ def grade_submission_in_sandbox(
         raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
 
     validated_source = _validate_submission_source(submission_source)
-    image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image))
+    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
+    image = _validate_image(raw_image)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
@@ -804,6 +1076,7 @@ def grade_submission_in_sandbox(
             error=msg,
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
         )
     return _parse_worker_verdict(
         scenario=scenario,
@@ -812,6 +1085,202 @@ def grade_submission_in_sandbox(
         image=image,
         container_name=container_name,
         timed_out=timed_out,
+        exit_code=exit_code,
+        wall_ms=wall_ms,
+        raw_stdout=raw_stdout,
+        stderr_tail=stderr_tail,
+        stderr_truncated=stderr_truncated,
+        cleanup_failed=cleanup_failed,
+        timeout_sec=cfg.timeout_sec,
+    )
+
+
+def _build_starter_test_result(
+    *,
+    scenario: ScenarioId,
+    runtime_name: str,
+    image: str,
+    container_name: str,
+    timed_out: bool,
+    cancelled: bool,
+    exit_code: int,
+    wall_ms: float,
+    raw_stdout: str,
+    stderr_tail: str,
+    stderr_truncated: bool,
+    cleanup_failed: bool,
+    timeout_sec: float,
+) -> SandboxStarterTestResult:
+    combined_tail = "\n".join(part for part in (raw_stdout, stderr_tail) if part)[-STDERR_TAIL_CHARS:]
+    if cancelled:
+        msg = "Sandbox starter unit tests cancelled due to server shutdown."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
+        return SandboxStarterTestResult(
+            scenario=scenario,
+            runtime=runtime_name,
+            image=image,
+            container_name=container_name,
+            ok=False,
+            passed=False,
+            timed_out=False,
+            exit_code=exit_code,
+            wall_time_ms=wall_ms,
+            output_tail=combined_tail,
+            output_truncated=stderr_truncated,
+            error=msg,
+            cleanup_failed=cleanup_failed,
+        )
+    if timed_out:
+        msg = f"Sandbox starter unit tests exceeded {timeout_sec:.1f}s timeout."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
+        return SandboxStarterTestResult(
+            scenario=scenario,
+            runtime=runtime_name,
+            image=image,
+            container_name=container_name,
+            ok=False,
+            passed=False,
+            timed_out=True,
+            exit_code=exit_code,
+            wall_time_ms=wall_ms,
+            output_tail=combined_tail,
+            output_truncated=stderr_truncated,
+            error=msg,
+            cleanup_failed=cleanup_failed,
+        )
+    if _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
+        msg = _missing_image_message(image)
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
+        return SandboxStarterTestResult(
+            scenario=scenario,
+            runtime=runtime_name,
+            image=image,
+            container_name=container_name,
+            ok=False,
+            passed=False,
+            timed_out=False,
+            exit_code=exit_code,
+            wall_time_ms=wall_ms,
+            output_tail=combined_tail,
+            output_truncated=stderr_truncated,
+            error=msg,
+            cleanup_failed=cleanup_failed,
+            image_missing=True,
+        )
+    tests_ran = parse_unittest_ran_count(stderr_tail)
+    if tests_ran is None:
+        tests_ran = parse_unittest_ran_count(combined_tail)
+    infra_error = exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES or cleanup_failed
+    error_msg: str | None = None
+    if exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES:
+        error_msg = f"Container runtime launch failed with exit code {exit_code}."
+    if cleanup_failed:
+        suffix = f"Failed to confirm removal of container {container_name}."
+        error_msg = f"{error_msg} {suffix}".strip() if error_msg else suffix
+    passed = exit_code == 0 and not infra_error
+    if passed and (tests_ran is None or tests_ran < 1):
+        passed = False
+        error_msg = f"Starter unit-test runner exited 0 with {tests_ran or 0} tests executed (expected >= 1)."
+    return SandboxStarterTestResult(
+        scenario=scenario,
+        runtime=runtime_name,
+        image=image,
+        container_name=container_name,
+        ok=not infra_error,
+        passed=passed,
+        timed_out=False,
+        exit_code=exit_code,
+        wall_time_ms=wall_ms,
+        output_tail=combined_tail,
+        output_truncated=stderr_truncated,
+        error=error_msg,
+        cleanup_failed=cleanup_failed,
+        tests_ran=tests_ran,
+    )
+
+
+def run_starter_tests_in_sandbox(
+    *,
+    scenario: ScenarioId,
+    clean_starter_dir: Path,
+    target_rel_path: str,
+    submission_source: str,
+    config: SandboxConfig | None = None,
+) -> SandboxStarterTestResult:
+    """Run the pristine read-only starter unit tests with only the candidate fix overlaid inside OCI."""
+    cfg = config or SandboxConfig()
+    if scenario not in _SCENARIO_PACKAGES:
+        raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+    if (
+        not math.isfinite(cfg.timeout_sec)
+        or cfg.timeout_sec <= 0
+        or not math.isfinite(cfg.cleanup_timeout_sec)
+        or cfg.cleanup_timeout_sec <= 0
+    ):
+        raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
+    rel = Path(target_rel_path)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) != 1 or rel.suffix != ".py":
+        raise SandboxValidationError(f"Invalid starter target path: {target_rel_path!r}")
+
+    validated_source = _validate_submission_source(submission_source)
+    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
+    image = _validate_image(raw_image)
+    run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
+    cancel_event = _active_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
+    runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    container_name = f"proofrig-utest-{secrets.token_hex(8)}"
+
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="proofrig-utest-stage-") as tmpdir:
+        stage_dir = Path(tmpdir)
+        _copy_clean_starter_tree(clean_starter_dir, stage_dir)
+        target_path = stage_dir / rel.name
+        target_path.write_text(validated_source, encoding="utf-8")
+        target_path.chmod(0o644)
+        cmd = [
+            *_build_base_container_args(
+                runtime_bin,
+                container_name=container_name,
+                stage_dir=stage_dir,
+                image=image,
+                config=cfg,
+                selinux_enforcing=is_selinux_enforcing(),
+                run_id=run_id,
+            ),
+            "python3",
+            "-B",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tests",
+            "-v",
+        ]
+        if cancel_event is not None and cancel_event.is_set():
+            raise SandboxError("Sandbox execution cancelled due to server shutdown.")
+        timed_out, cancelled, exit_code, raw_stdout, stderr_tail, stderr_truncated, cleanup_failed = _execute_container(
+            cmd,
+            runtime_bin=runtime_bin,
+            container_name=container_name,
+            timeout_sec=cfg.timeout_sec,
+            cleanup_timeout_sec=cfg.cleanup_timeout_sec,
+            max_output_bytes=cfg.max_output_bytes,
+            cancel_event=cancel_event,
+        )
+
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return _build_starter_test_result(
+        scenario=scenario,
+        runtime_name=runtime_name,
+        image=image,
+        container_name=container_name,
+        timed_out=timed_out,
+        cancelled=cancelled,
         exit_code=exit_code,
         wall_ms=wall_ms,
         raw_stdout=raw_stdout,

@@ -50,7 +50,8 @@ During staging and production rollouts on 8-node clusters, operators observed fo
 1. Run `python3 run_trace.py` and inspect the trace spans and per-host metrics to locate the bottlenecks.
 2. Update `fanout.py` so healthy workers stay within latency, integrity, memory, and file descriptor limits
    without changing the public `fabric.py` or `resources.py` contracts.
-3. Add tests in `tests/` that check on-disk files, resource bounds, and failure recovery.
+3. Keep `tests/` unchanged for the baseline unit tests; place any extra local tests outside `tests/`
+   (for example, under `extra_tests/`) that check on-disk files, resource bounds, and failure recovery.
 """
 
 _STARTER_FABRIC = """\

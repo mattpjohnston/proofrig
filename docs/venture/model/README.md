@@ -37,9 +37,9 @@ Also verifies leak-free static browser teaser bundle compression (`670 bytes` gz
 
 ## 2. Real executable engine graders (`engine/pr01_checkout/`, `engine/pr02_llm_batcher/`, `engine/pr03_checkpoint_fanout/`)
 
-- `PR-01` runs real bounded SQLite connection pools (`max_size=8`), a localhost Stripe HTTP mock, 8 defective mutants (`M0..M7`), 2 valid durable architectures (`V1_outbox`, `V2_async_saga`), and 3 schedules including isolated-pool `crash_restart`. Known pre-release gap: `grade_spec_across_mutants()` runs fixed order and short-circuits on `all(...)`.
-- `PR-02` runs a virtual-clock CPU token kernel and virtual KV block pool with 11 defective mutants (`M0..M10`), 2 valid batchers (`V1_preemptive_recompute_batcher`, `V2_kv_swap_offload_batcher`), 3 schedules, and 6 single-invariant ablations. Known pre-release gap: `starter.py` lacks `verify_zero_leakage()`.
-- `PR-03` runs an 8-worker disk fabric with fabric-clock timestamps, 16 SHA-256-verified chunks (512 KiB), 8 defective mutants (`M0..M7`), 2 valid fan-out architectures (`V1_pipelined_tree_atomic`, `V2_bitfield_swarm_atomic`), 3 schedules, shuffled non-short-circuiting spec grading, and authenticated `(st_dev, st_ino)` provenance across restarts.
+- `PR-01` runs real bounded SQLite connection pools (`max_size=8`), a localhost Stripe HTTP mock, 8 defective mutants (`M0..M7`), 2 valid durable architectures (`V1_outbox`, `V2_async_saga`), 3 schedules including isolated-pool `crash_restart`, and shuffled non-short-circuiting duplicate-replay spec grading (`consistent`).
+- `PR-02` runs a virtual-clock CPU token kernel and virtual KV block pool with 11 defective mutants (`M0..M10`), 2 valid batchers (`V1_preemptive_recompute_batcher`, `V2_kv_swap_offload_batcher`), 3 schedules, 6 single-invariant ablations, duplicate-replay spec grading (`consistent`), and zero-leakage starter verification (`verify_zero_leakage()`).
+- `PR-03` runs an 8-worker disk fabric with fabric-clock timestamps, 16 SHA-256-verified chunks (512 KiB), 8 defective mutants (`M0..M7`), 2 valid fan-out architectures (`V1_pipelined_tree_atomic`, `V2_bitfield_swarm_atomic`), 3 schedules, shuffled non-short-circuiting duplicate-replay spec grading (`consistent`), and authenticated `(st_dev, st_ino)` provenance across restarts.
 
 ## 3. Preserved UK founder economics (`model/economics.py`)
 

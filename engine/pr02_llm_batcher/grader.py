@@ -1,5 +1,6 @@
 """Grade public serving invariants against live scheduler runs."""
 
+import random
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, fields
@@ -44,7 +45,12 @@ def without(check: str) -> LearnerSpec:
     return ablated
 
 
-def grade_spec_across_mutants(spec: LearnerSpec, matrix: Matrix) -> dict[str, Any]:
+def grade_spec_across_mutants(
+    spec: LearnerSpec,
+    matrix: Matrix,
+    *,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
     if matrix.keys() != ALL_IMPLEMENTATIONS.keys():
         raise ValueError("The grading matrix must contain every implementation and no others.")
     expected = {schedule.name for schedule in schedules()}
@@ -52,12 +58,26 @@ def grade_spec_across_mutants(spec: LearnerSpec, matrix: Matrix) -> dict[str, An
         if runs.keys() != expected or any(key != run.telemetry.schedule_name for key, run in runs.items()):
             raise ValueError(f"Missing or mismatched schedules for {name}.")
 
-    observations = [(name, run.telemetry) for name, runs in matrix.items() for run in runs.values()]
-    SystemRandom().shuffle(observations)
-    verdicts = [(name, t, bool(spec(t))) for name, t in observations]
+    base_observations = [(name, run.telemetry) for name, runs in matrix.items() for run in runs.values()]
+    observations = base_observations + base_observations
+    shuffler = rng if rng is not None else SystemRandom()
+    shuffler.shuffle(observations)
+    verdicts: list[tuple[str, ObservableTelemetry, bool]] = []
+    for name, telemetry in observations:
+        raw_verdict = spec(telemetry)
+        if not isinstance(raw_verdict, bool):
+            raise TypeError(f"Spec must return bool, got {type(raw_verdict).__name__}")
+        verdicts.append((name, telemetry, raw_verdict))
     approved = matrix.keys() - {name for name, _, accepted in verdicts if not accepted}
-    # Identical observations cannot legitimately have different verdicts.
-    consistent = len({(t, ok) for _, t, ok in verdicts}) == len({t for _, t, _ in verdicts})
+    # Deliberately replayed identical observations must receive identical verdicts.
+    seen_verdicts: dict[ObservableTelemetry, bool] = {}
+    consistent = True
+    for _, t, ok in verdicts:
+        prev = seen_verdicts.get(t)
+        if prev is None:
+            seen_verdicts[t] = ok
+        elif prev != ok:
+            consistent = False
     missed = sorted(approved.intersection(DEFECTIVE))
     rejected = sorted(VALID.keys() - approved)
     return {
@@ -85,7 +105,18 @@ def check_call_counting(matrix: Matrix) -> None:
 
     report = grade_spec_across_mutants(by_position, matrix)
     assert not report["passed"], report
-    assert calls == sum(map(len, matrix.values()))
+    assert calls == 2 * sum(map(len, matrix.values()))
+
+    toggle = False
+
+    def alternating(_t: ObservableTelemetry) -> bool:
+        nonlocal toggle
+        toggle = not toggle
+        return toggle
+
+    alt_report = grade_spec_across_mutants(alternating, matrix)
+    assert not alt_report["consistent"], alt_report
+    assert not alt_report["passed"], alt_report
 
 
 def grade(matrix: Matrix) -> dict[str, dict[str, Any]]:

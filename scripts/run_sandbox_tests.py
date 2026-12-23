@@ -39,14 +39,17 @@ from engine.sandbox import (  # noqa: E402
 ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_sandbox_runner",
     "tests.test_api_and_starters",
+    "tests.test_eval_and_packs",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
     "tests.test_api_and_starters.StarterArchiveContractTests",
+    "tests.test_eval_and_packs.PackAndEvalFastContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",
     "tests.test_api_and_starters.GraderApiAndStartersTests",
+    "tests.test_eval_and_packs.EvalSandboxContractTests",
 )
 
 # Schedule longest tests first (LPT) so slow timeout/PR-01 runs overlap with fast tests.
@@ -62,6 +65,9 @@ _LPT_PRIORITY: dict[str, int] = {
     "test_pr01_custom_outbox_schema_does_not_collide_with_reference_tables": 2,
     "test_pr02_spec_and_fix_in_offline_container": 3,
     "test_pr03_spec_and_fix_in_offline_container": 3,
+    "test_worker_propagates_consistent_and_catches_alternating_spec_in_real_containers": 1,
+    "test_proofrig_eval_live_podman_sandbox_p0_a3_a6_and_spec_a5c": 2,
+    "test_pull_never_fails_with_clear_missing_image_error_in_real_container_runtime": 4,
 }
 
 

@@ -376,12 +376,28 @@ class StarterArchiveContractTests(unittest.TestCase):
                 assert resp.status_code == 400, (raw[:40], resp.status_code, resp.text)
                 assert resp.json()["ok"] is False
 
+    def _post_oversized_content_length(self) -> tuple[int, dict[str, object], dict[str, str]]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10.0)
+        try:
+            oversized = b"y" * (MAX_HTTP_BODY_BYTES + 1)
+            conn.putrequest("POST", "/api/grade")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(oversized)))
+            conn.endheaders()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                conn.send(oversized)
+            resp = conn.getresponse()
+            return (
+                resp.status,
+                json.loads(resp.read().decode("utf-8")),
+                {k.lower(): v for k, v in resp.getheaders()},
+            )
+        finally:
+            conn.close()
+
     def test_http_wire_body_cap_chunked_missing_and_invalid_content_length(self) -> None:
         # 1. Oversized Content-Length rejected with 413 JSON + Cache-Control: no-store.
-        status_big, payload_big, headers_big = _http_post_raw(
-            f"{self.server.base_url}/api/grade",
-            b"y" * (MAX_HTTP_BODY_BYTES + 1),
-        )
+        status_big, payload_big, headers_big = self._post_oversized_content_length()
         assert status_big == 413
         assert payload_big["ok"] is False
         assert headers_big.get("cache-control") == "no-store"

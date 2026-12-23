@@ -33,6 +33,12 @@ def _extract_spec_fn(module: ModuleType) -> Callable[[Any], bool]:
     raise ValueError("Spec submission must define a callable `check(telemetry) -> bool` (or `spec(telemetry)`).")
 
 
+def _require_bool_verdict(raw: Any) -> bool:
+    if not isinstance(raw, bool):
+        raise TypeError(f"Spec must return bool, got {type(raw).__name__}")
+    return raw
+
+
 def _select_submitted_subclass(
     module: ModuleType,
     *,
@@ -130,7 +136,7 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
         raw_spec = _extract_spec_fn(module)
 
         def safe_spec(t: Any) -> bool:
-            return bool(raw_spec(t))
+            return _require_bool_verdict(raw_spec(t))
 
         runs_by_impl = pr01_grader.run_all_implementations(schedules)
 
@@ -141,6 +147,7 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             "report": {
                 "scenario": "pr01",
                 "kind": "spec",
+                "consistent": bool(report.consistent),
                 "defects_caught": report.defects_caught,
                 "defects_total": report.defects_total,
                 "valid_accepted": report.valid_accepted,
@@ -207,7 +214,7 @@ def _grade_pr02(submission_kind: str, submission_path: Path) -> dict[str, Any]:
         raw_spec = _extract_spec_fn(module)
 
         def safe_spec(t: Any) -> bool:
-            return bool(raw_spec(t))
+            return _require_bool_verdict(raw_spec(t))
 
         matrix = pr02_grader.run_matrix()
         report = pr02_grader.grade_spec_across_mutants(safe_spec, matrix)
@@ -272,7 +279,7 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
         raw_spec = _extract_spec_fn(module)
 
         def safe_spec(t: Any) -> bool:
-            return bool(raw_spec(t))
+            return _require_bool_verdict(raw_spec(t))
 
         runs_by_impl, _ = pr03_grader.evaluate_all()
         report = pr03_grader.grade_spec_across_mutants("learner_spec", safe_spec, runs_by_impl)
@@ -282,6 +289,7 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
             "report": {
                 "scenario": "pr03",
                 "kind": "spec",
+                "consistent": bool(report.consistent),
                 "defects_caught": report.defects_caught,
                 "defects_total": report.defects_total,
                 "valid_accepted": report.valid_accepted,

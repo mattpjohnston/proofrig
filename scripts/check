@@ -208,7 +208,8 @@ PY
 
   python3 -m unittest \
     tests.test_sandbox_runner.SandboxValidationAndCliTests \
-    tests.test_api_and_starters.StarterArchiveContractTests
+    tests.test_api_and_starters.StarterArchiveContractTests \
+    tests.test_eval_and_packs.PackAndEvalFastContractTests
 }
 
 run_web_lane() {

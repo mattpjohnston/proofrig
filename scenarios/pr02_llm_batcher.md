@@ -17,7 +17,7 @@ The grader uses nearest-rank percentiles. The CLI prints `short_prompt_ttft_p99_
 
 ## Run the scenario
 
-From the repository root, run `python3 -m engine.pr02_llm_batcher.grader` with Python 3.12 or later. The grader needs no GPU, network access or model weights.
+From the repository root, run `uv run python -m engine.pr02_llm_batcher.grader` with Python 3.14 or later. The grader needs no GPU, network access or model weights.
 
 The CPU kernel stores a rolling state per token in blocks of 16 tokens. Each decode step reads the current state and attends to the prompt. The kernel decides whether to emit `EOS_TOKEN` at that step. The scheduler receives `max_tokens`, not the final output length.
 

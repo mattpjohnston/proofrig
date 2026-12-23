@@ -449,6 +449,8 @@ export -f run_policy_and_static_python run_pr02_and_pr03_graders run_web_lane
 export LOG_DIR USE_SETSID USE_DEFAULT_INT
 
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
+  uv sync --locked --quiet
+  export PATH="$PWD/.venv/bin:$PATH"
   spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
   spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
   spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'

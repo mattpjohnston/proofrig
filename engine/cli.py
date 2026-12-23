@@ -195,10 +195,13 @@ def main(argv: list[str] | None = None) -> int:
             timeout_sec=args.timeout,
         )
         server = GraderApiServer(host=args.host, port=args.port, sandbox_config=config)
-        sys.stdout.write(f"ProofRig grader API listening on {server.base_url} (Ctrl-C to stop)\n")
-        sys.stdout.flush()
+
+        def _announce_ready() -> None:
+            sys.stdout.write(f"ProofRig grader API listening on {server.base_url} (Ctrl-C to stop)\n")
+            sys.stdout.flush()
+
         try:
-            server.serve_forever()
+            server.serve_forever(on_ready=_announce_ready)
         except KeyboardInterrupt:
             pass
         finally:

@@ -31,7 +31,7 @@ pnpm preview      # local preview of the built Worker
 Start the offline container Grader API from the repository root before downloading starter archives or grading submissions from the browser:
 
 ```sh
-python3 -m engine.cli serve --host 127.0.0.1 --port 8787
+uv run python -m engine.cli serve --host 127.0.0.1 --port 8787
 ```
 
 Set `PROOFRIG_GRADER_URL` in the server environment to override the default `http://127.0.0.1:8787` origin. Both server functions (`src/server/grade-submission.ts`) and the progressive starter proxy route (`GET /api/starter/:scenario`) read `PROOFRIG_GRADER_URL` on the server so starter downloads work with or without JavaScript.

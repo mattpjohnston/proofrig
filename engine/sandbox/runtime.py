@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -116,7 +118,7 @@ def _runtime_is_ready(runtime_bin: str, *, timeout_sec: float = RUNTIME_PROBE_TI
             timeout=timeout_sec,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return False
     return proc.returncode == 0
 
@@ -198,7 +200,7 @@ def _run_oci_bounded(
             timeout=remaining,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return None
 
 
@@ -463,12 +465,57 @@ def _force_remove_container(runtime_bin: str, container_name: str, timeout_sec: 
             timeout=timeout_sec,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return False
     if proc.returncode == 0:
         return True
     err_lower = proc.stderr.lower()
     return "no such container" in err_lower or "no container with name" in err_lower
+
+
+_CANCEL_EVENT_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def sandbox_cancellation_scope(cancel_event: threading.Event | None) -> Generator[None]:
+    """Bind an optional cooperative cancellation event to the current worker thread."""
+    prev = getattr(_CANCEL_EVENT_LOCAL, "event", None)
+    _CANCEL_EVENT_LOCAL.event = cancel_event
+    try:
+        yield
+    finally:
+        _CANCEL_EVENT_LOCAL.event = prev
+
+
+def _active_cancel_event() -> threading.Event | None:
+    ev = getattr(_CANCEL_EVENT_LOCAL, "event", None)
+    return ev if isinstance(ev, threading.Event) else None
+
+
+def _wait_container_proc(
+    proc: subprocess.Popen[bytes],
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+) -> tuple[int, bool, bool]:
+    """Wait for a container subprocess while respecting an optional cooperative cancel event."""
+    if cancel_event is None:
+        try:
+            return proc.wait(timeout=timeout_sec), False, False
+        except subprocess.TimeoutExpired:
+            return -1, True, False
+
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        if cancel_event.is_set():
+            return -1, False, True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return -1, True, False
+        try:
+            return proc.wait(timeout=min(0.1, remaining)), False, False
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _execute_container(
@@ -479,11 +526,16 @@ def _execute_container(
     timeout_sec: float,
     cleanup_timeout_sec: float,
     max_output_bytes: int,
-) -> tuple[bool, int, str, str, bool, bool]:
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, bool, int, str, str, bool, bool]:
     """Run the container command with bounded stream readers and bounded teardown."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, True, -1, "", "", False, False
+
     stdout_sink: list[tuple[bytes, bool]] = []
     stderr_sink: list[tuple[bytes, bool]] = []
     timed_out = False
+    cancelled = False
     removed = False
     cleanup_failed = False
     exit_code = -1
@@ -510,10 +562,12 @@ def _execute_container(
     t_out.start()
     t_err.start()
     try:
-        try:
-            exit_code = proc.wait(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        exit_code, timed_out, cancelled = _wait_container_proc(
+            proc,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+        )
+        if timed_out or cancelled:
             _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             proc.kill()
             try:
@@ -526,7 +580,7 @@ def _execute_container(
             if not removed:
                 cleanup_failed = True
     finally:
-        if (timed_out or exit_code != 0) and not removed and not cleanup_failed:
+        if (timed_out or cancelled or exit_code != 0) and not removed and not cleanup_failed:
             removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             if not removed:
                 cleanup_failed = True
@@ -540,7 +594,7 @@ def _execute_container(
     if len(raw_stderr) > STDERR_TAIL_CHARS:
         raw_stderr = raw_stderr[-STDERR_TAIL_CHARS:]
         err_truncated = True
-    return timed_out, exit_code, raw_stdout, raw_stderr, err_truncated, cleanup_failed
+    return timed_out, cancelled, exit_code, raw_stdout, raw_stderr, err_truncated, cleanup_failed
 
 
 def _parse_worker_verdict(
@@ -695,6 +749,9 @@ def grade_submission_in_sandbox(
     validated_source = _validate_submission_source(submission_source)
     image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image))
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
+    cancel_event = _active_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
     container_name = f"proofrig-grade-{secrets.token_hex(8)}"
 
@@ -716,16 +773,38 @@ def grade_submission_in_sandbox(
             selinux_enforcing=is_selinux_enforcing(),
             run_id=run_id,
         )
-        timed_out, exit_code, raw_stdout, stderr_tail, stderr_truncated, cleanup_failed = _execute_container(
+        if cancel_event is not None and cancel_event.is_set():
+            raise SandboxError("Sandbox execution cancelled due to server shutdown.")
+        timed_out, cancelled, exit_code, raw_stdout, stderr_tail, stderr_truncated, cleanup_failed = _execute_container(
             cmd,
             runtime_bin=runtime_bin,
             container_name=container_name,
             timeout_sec=cfg.timeout_sec,
             cleanup_timeout_sec=cfg.cleanup_timeout_sec,
             max_output_bytes=cfg.max_output_bytes,
+            cancel_event=cancel_event,
         )
 
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    if cancelled:
+        msg = "Sandbox execution cancelled due to server shutdown."
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {container_name}."
+        return SandboxGradeResult(
+            scenario=scenario,
+            submission_kind=submission_kind,
+            runtime=runtime_name,
+            image=image,
+            container_name=container_name,
+            ok=False,
+            passed=False,
+            timed_out=False,
+            exit_code=exit_code,
+            wall_time_ms=wall_ms,
+            error=msg,
+            stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
+        )
     return _parse_worker_verdict(
         scenario=scenario,
         submission_kind=submission_kind,

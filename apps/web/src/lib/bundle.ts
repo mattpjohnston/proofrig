@@ -52,8 +52,8 @@ export function getCliWorkflowCommand(
   const fixFile = getStarterFileName(scenarioId);
   const fixPath = `${repoDir}/${fixFile}`;
   const server = graderOrigin.trim().replace(/\/+$/, "");
-  const initStep = `python3 -m engine.cli init ${slug}\n(cd ${repoDir} && python3 -m unittest discover -s tests -v)`;
-  const gradeStep = `python3 -m engine.cli grade --scenario ${slug} --kind fix --file ${fixPath} --server ${server}`;
+  const initStep = `uv run python -m engine.cli init ${slug}\n(cd ${repoDir} && python3 -m unittest discover -s tests -v)`;
+  const gradeStep = `uv run python -m engine.cli grade --scenario ${slug} --kind fix --file ${fixPath} --server ${server}`;
 
   switch (tool) {
     case "claude":

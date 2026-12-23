@@ -4,7 +4,7 @@ import { SCENARIO_IDS, type ScenarioId } from "../data/schema";
 export const MAX_SUBMISSION_BYTES = 256 * 1024;
 export const MAX_LABEL_CHARS = 120;
 export const DEFAULT_GRADER_URL = "http://127.0.0.1:8787";
-export const START_GRADER_COMMAND = "python3 -m engine.cli serve";
+export const START_GRADER_COMMAND = "uv run python -m engine.cli serve";
 export const HEALTH_TIMEOUT_MS = 3_000;
 export const STARTER_TIMEOUT_MS = 10_000;
 export const GRADE_TIMEOUT_MS = 65_000;
@@ -82,7 +82,7 @@ export type GraderHealthResult =
   | {
       readonly online: false;
       readonly error: string;
-      readonly startCommand: "python3 -m engine.cli serve";
+      readonly startCommand: typeof START_GRADER_COMMAND;
     };
 
 export const SpecGradeReportSchema = z.object({

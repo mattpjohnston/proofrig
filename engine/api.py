@@ -3,38 +3,59 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import gzip
 import importlib
 import io
 import json
+import re
+import socket
 import sys
 import tarfile
 import tempfile
 import threading
+from collections.abc import AsyncGenerator, Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
+
+import uvicorn
+from litestar import Litestar, Request, Response, get, post
+from litestar.datastructures import MutableScopeHeaders, State
+from litestar.enums import ScopeType
+from litestar.exceptions import ClientException, HTTPException, MethodNotAllowedException, NotFoundException
+from litestar.middleware import ASGIMiddleware
+from litestar.params import FromPath
+from litestar.types import ASGIApp, Message, Receive, Scope, Send
 
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
     SandboxConfig,
     SandboxError,
+    SandboxGradeResult,
     SandboxValidationError,
     ScenarioId,
     SubmissionKind,
     available_scenarios,
     detect_runtime,
     grade_submission_in_sandbox,
+    sandbox_cancellation_scope,
 )
 
 MAX_HTTP_BODY_BYTES = 512 * 1024
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 MAX_CONCURRENT_CONTAINERS = 2
+DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC = 15.0
+_SERVER_BACKLOG = 64
+_CONTENT_LENGTH_RE = re.compile(r"^-?[0-9]+$")
+_ALLOWED_CORS_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_API_STATE_KEY = "proofrig_api_state"
 
 _SCENARIO_ALIASES: dict[str, ScenarioId] = {
     "pr01": "pr01",
@@ -56,6 +77,15 @@ _GRADER_MODULES: dict[ScenarioId, str] = {
     "pr02": "engine.pr02_llm_batcher.grader",
     "pr03": "engine.pr03_checkpoint_fanout.grader",
 }
+
+
+class _HttpBodyError(Exception):
+    """Internal error carrying an HTTP status code and message for body framing violations."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
 
 
 def normalize_scenario_id(raw: str) -> ScenarioId:
@@ -129,189 +159,200 @@ def _parse_grade_payload(raw_bytes: bytes) -> tuple[ScenarioId, SubmissionKind, 
     return scenario, cast(SubmissionKind, raw_kind), raw_source, str(raw_label)[:120]
 
 
-class _BacklogApiServer(ThreadingHTTPServer):
-    request_queue_size = 64
+def _allowed_cors_origin(raw_origin: str | None) -> str | None:
+    if not raw_origin:
+        return None
+    parsed = urlparse(raw_origin)
+    if parsed.scheme != "http" or parsed.hostname not in _ALLOWED_CORS_HOSTS:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or port <= 0:
+        return None
+    canonical = f"http://{parsed.hostname}:{port}"
+    return raw_origin if raw_origin == canonical else None
 
 
-class GraderApiServer:
-    """Local HTTP server bridging ProofRig's web UI and CLI to real starter repos and OCI grading."""
+def _cors_headers_for_origin(raw_origin: str | None) -> dict[str, str]:
+    cors_origin = _allowed_cors_origin(raw_origin)
+    if cors_origin is None:
+        return {}
+    return {
+        "Access-Control-Allow-Origin": cors_origin,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Vary": "Origin",
+    }
+
+
+def _response_headers(request: Request[Any, Any, Any], extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {"Cache-Control": "no-store"}
+    headers.update(_cors_headers_for_origin(request.headers.get("origin")))
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+class _LocalhostCorsMiddleware(ASGIMiddleware):
+    """Ensure Cache-Control: no-store, OPTIONS text/plain parity, and localhost-only CORS on matched routes."""
+
+    scopes = (ScopeType.HTTP,)
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        raw_origin: str | None = None
+        for key, value in scope.get("headers", ()):
+            if key.lower() == b"origin":
+                raw_origin = value.decode("latin-1")
+                break
+        cors_headers = _cors_headers_for_origin(raw_origin)
+        is_options = scope.get("method") == "OPTIONS"
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableScopeHeaders.from_message(message=message)
+                headers["cache-control"] = "no-store"
+                if is_options and "content-type" not in headers:
+                    headers["content-type"] = "text/plain"
+                for key, value in cors_headers.items():
+                    headers[key] = value
+            await send(message)
+
+        await next_app(scope, receive, send_with_headers)
+
+
+def _json_response(request: Request[Any, Any, Any], status_code: int, payload: Mapping[str, Any]) -> Response[bytes]:
+    return Response(
+        content=json.dumps(payload).encode("utf-8"),
+        status_code=status_code,
+        media_type="application/json; charset=utf-8",
+        headers=_response_headers(request),
+    )
+
+
+def _body_size_error_message() -> str:
+    return f"Request body must be between 1 and {MAX_HTTP_BODY_BYTES} bytes."
+
+
+def _has_chunked_transfer_encoding(request: Request[Any, Any, Any]) -> bool:
+    for raw_val in request.headers.getall("transfer-encoding", []):
+        tokens = [token.strip().lower() for token in raw_val.split(",") if token.strip()]
+        if "chunked" in tokens:
+            return True
+    return False
+
+
+def _validate_body_framing(request: Request[Any, Any, Any]) -> int | None:
+    """Validate Content-Length / Transfer-Encoding headers; return declared length or None for chunked."""
+    content_lengths = request.headers.getall("content-length", [])
+    if len(content_lengths) > 1:
+        raise _HttpBodyError(400, "Invalid Content-Length header.")
+    raw_len = content_lengths[0] if content_lengths else None
+    is_chunked = _has_chunked_transfer_encoding(request)
+
+    if raw_len is not None and is_chunked:
+        raise _HttpBodyError(400, "Cannot send both Content-Length and Transfer-Encoding headers.")
+
+    if raw_len is None:
+        if not is_chunked:
+            raise _HttpBodyError(411, _body_size_error_message())
+        return None
+
+    stripped = raw_len.strip()
+    if not _CONTENT_LENGTH_RE.fullmatch(stripped):
+        raise _HttpBodyError(400, "Invalid Content-Length header.")
+    declared_len = int(stripped)
+    if declared_len <= 0 or declared_len > MAX_HTTP_BODY_BYTES:
+        raise _HttpBodyError(413, _body_size_error_message())
+    return declared_len
+
+
+async def _read_bounded_body(request: Request[Any, Any, Any]) -> bytes:
+    declared_len = _validate_body_framing(request)
+    chunks = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(chunks) + len(chunk) > MAX_HTTP_BODY_BYTES:
+                raise _HttpBodyError(413, _body_size_error_message())
+            chunks.extend(chunk)
+    except ClientException as exc:
+        if exc.status_code == 413:
+            raise _HttpBodyError(413, _body_size_error_message()) from exc
+        raise
+
+    if declared_len is not None and len(chunks) != declared_len:
+        raise _HttpBodyError(400, "Request body length does not match Content-Length header.")
+    if not chunks:
+        raise _HttpBodyError(413 if declared_len is not None else 411, _body_size_error_message())
+    return bytes(chunks)
+
+
+class _ApiState:
+    """Mutable per-application runtime state (fixture cache, bounded grader executor, and concurrency gate)."""
 
     def __init__(
         self,
         *,
-        host: str = DEFAULT_HOST,
-        port: int = DEFAULT_PORT,
-        sandbox_config: SandboxConfig | None = None,
-        max_concurrency: int = MAX_CONCURRENT_CONTAINERS,
+        sandbox_config: SandboxConfig,
+        max_concurrency: int,
+        slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
     ) -> None:
-        self.host = host
-        self.sandbox_config = sandbox_config or SandboxConfig()
-        self._sem = threading.Semaphore(max(1, max_concurrency))
+        self.sandbox_config = sandbox_config
+        self.max_concurrency = max(1, max_concurrency)
+        self.slot_acquire_timeout_sec = slot_acquire_timeout_sec
+        self.shutdown_event = threading.Event()
         self._fixture_cache: dict[ScenarioId, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
-        api = self
+        self._semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+        self._sem_lock = threading.Lock()
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._shutdown_started = False
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+    def get_semaphore(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        with self._sem_lock:
+            sem = self._semaphores.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self.max_concurrency)
+                self._semaphores[loop] = sem
+            return sem
 
-            def log_message(self, format: str, *args: Any) -> None:
-                _ = (format, args)
+    def reset_for_startup(self) -> None:
+        with self._executor_lock:
+            self._shutdown_started = False
+            self.shutdown_event.clear()
 
-            def _cors_origin(self) -> str | None:
-                origin = self.headers.get("Origin", "")
-                if origin.startswith(("http://127.0.0.1:", "http://localhost:")):
-                    return origin
-                return None
+    def submit_grade(self, fn: Callable[[], SandboxGradeResult]) -> Future[SandboxGradeResult]:
+        with self._executor_lock:
+            if self._shutdown_started or self.shutdown_event.is_set():
+                raise SandboxError("Grader server is shutting down.")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self.max_concurrency,
+                    thread_name_prefix="proofrig-grader",
+                )
+            return self._executor.submit(fn)
 
-            def _send_bytes(
-                self,
-                status: int,
-                body: bytes,
-                *,
-                content_type: str,
-                extra_headers: dict[str, str] | None = None,
-            ) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "close")
-                cors = self._cors_origin()
-                if cors is not None:
-                    self.send_header("Access-Control-Allow-Origin", cors)
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                if extra_headers:
-                    for key, value in extra_headers.items():
-                        self.send_header(key, value)
-                self.end_headers()
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                    self.wfile.write(body)
+    def request_shutdown(self) -> None:
+        """Signal active sandboxes to abort cleanly and reject new grading submissions."""
+        with self._executor_lock:
+            self._shutdown_started = True
+            self.shutdown_event.set()
 
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                raw = json.dumps(payload).encode("utf-8")
-                self._send_bytes(status, raw, content_type="application/json; charset=utf-8")
+    def shutdown(self) -> None:
+        """Abort active sandboxes and wait for every running grading worker to finish cleanup."""
+        with self._executor_lock:
+            self._shutdown_started = True
+            self.shutdown_event.set()
+            executor = self._executor
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+            with self._executor_lock:
+                if self._executor is executor:
+                    self._executor = None
 
-            def do_OPTIONS(self) -> None:
-                self._send_bytes(204, b"", content_type="text/plain")
-
-            def do_GET(self) -> None:
-                path = urlparse(self.path).path
-                if path == "/api/health":
-                    try:
-                        runtime_name, _ = detect_runtime(api.sandbox_config.runtime)
-                        self._send_json(
-                            200,
-                            {
-                                "ok": True,
-                                "executionMode": "container-sandbox",
-                                "runtime": runtime_name,
-                                "image": api.sandbox_config.image,
-                                "scenarios": list(available_scenarios()),
-                            },
-                        )
-                    except (SandboxError, SandboxValidationError) as exc:
-                        self._send_json(
-                            503,
-                            {
-                                "ok": False,
-                                "executionMode": "container-sandbox",
-                                "error": str(exc),
-                                "scenarios": list(available_scenarios()),
-                            },
-                        )
-                    return
-
-                if path.startswith("/api/starters/") and path.endswith(".tar.gz"):
-                    raw_id = path.removeprefix("/api/starters/").removesuffix(".tar.gz")
-                    try:
-                        scenario = normalize_scenario_id(raw_id)
-                        archive = build_starter_tar_gz(scenario)
-                    except (SandboxValidationError, ModuleNotFoundError, AttributeError) as exc:
-                        self._send_json(404, {"ok": False, "error": str(exc)})
-                        return
-                    self._send_bytes(
-                        200,
-                        archive,
-                        content_type="application/gzip",
-                        extra_headers={
-                            "Content-Disposition": f'attachment; filename="proofrig-{scenario}-starter.tar.gz"'
-                        },
-                    )
-                    return
-
-                if path.startswith("/api/scenarios/") and path.endswith("/fixture"):
-                    raw_id = path.removeprefix("/api/scenarios/").removesuffix("/fixture")
-                    try:
-                        scenario = normalize_scenario_id(raw_id)
-                        fixture = api._get_replay_fixture(scenario)
-                    except (SandboxValidationError, ModuleNotFoundError, AttributeError) as exc:
-                        self._send_json(404, {"ok": False, "error": str(exc)})
-                        return
-                    self._send_json(200, {"ok": True, "scenario": scenario, "fixture": fixture})
-                    return
-
-                self._send_json(404, {"ok": False, "error": "Not found."})
-
-            def _read_bounded_body(self) -> tuple[bytes | None, tuple[int, dict[str, Any]] | None]:
-                raw_len = self.headers.get("Content-Length")
-                try:
-                    length = int(raw_len) if raw_len is not None else -1
-                except ValueError:
-                    return None, (400, {"ok": False, "error": "Invalid Content-Length header."})
-                if length <= 0 or length > MAX_HTTP_BODY_BYTES:
-                    status = 411 if raw_len is None else 413
-                    return None, (
-                        status,
-                        {"ok": False, "error": f"Request body must be between 1 and {MAX_HTTP_BODY_BYTES} bytes."},
-                    )
-                return self.rfile.read(length), None
-
-            def _handle_grade_post(self) -> tuple[int, dict[str, Any]]:
-                raw_body, err_resp = self._read_bounded_body()
-                if err_resp is not None or raw_body is None:
-                    return err_resp or (400, {"ok": False, "error": "Empty request body."})
-
-                try:
-                    scenario, kind, source, label = _parse_grade_payload(raw_body)
-                except SandboxValidationError as exc:
-                    return 400, {"ok": False, "error": str(exc)}
-
-                if not api._sem.acquire(timeout=15.0):
-                    return 503, {"ok": False, "error": "Grader container slots are busy. Retry in a few seconds."}
-                try:
-                    result = grade_submission_in_sandbox(
-                        scenario=scenario,
-                        submission_kind=kind,
-                        submission_source=source,
-                        config=api.sandbox_config,
-                    )
-                except (SandboxValidationError, SandboxError) as exc:
-                    code = 400 if isinstance(exc, SandboxValidationError) else 503
-                    return code, {"ok": False, "error": str(exc)}
-                finally:
-                    api._sem.release()
-
-                payload = asdict(result)
-                payload["executionMode"] = "container-sandbox"
-                payload["label"] = label
-                return 200, payload
-
-            def do_POST(self) -> None:
-                if urlparse(self.path).path != "/api/grade":
-                    self._send_json(404, {"ok": False, "error": "Not found."})
-                    return
-                status, payload = self._handle_grade_post()
-                self._send_json(status, payload)
-
-        self._server = _BacklogApiServer((host, port), Handler)
-        self._server.daemon_threads = True
-        bound_host, bound_port = self._server.server_address[:2]
-        self.port = int(bound_port)
-        self.base_url = f"http://{bound_host}:{self.port}"
-        self._thread: threading.Thread | None = None
-
-    def _get_replay_fixture(self, scenario: ScenarioId) -> dict[str, Any]:
+    def get_replay_fixture(self, scenario: ScenarioId) -> dict[str, Any]:
         with self._cache_lock:
             cached = self._fixture_cache.get(scenario)
             if cached is not None:
@@ -325,22 +366,343 @@ class GraderApiServer:
             self._fixture_cache[scenario] = fixture
         return fixture
 
-    def start_background(self) -> None:
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.01},
-            daemon=True,
-        )
-        self._thread.start()
 
-    def serve_forever(self) -> None:
-        self._server.serve_forever()
+def _get_api_state(request: Request[Any, Any, Any]) -> _ApiState:
+    return cast(_ApiState, request.app.state[_API_STATE_KEY])
+
+
+@get("/api/health")
+async def _get_health(request: Request[Any, Any, Any]) -> Response[bytes]:
+    api_state = _get_api_state(request)
+    try:
+        runtime_name, _ = await asyncio.to_thread(detect_runtime, api_state.sandbox_config.runtime)
+    except (SandboxError, SandboxValidationError) as exc:
+        return _json_response(
+            request,
+            503,
+            {
+                "ok": False,
+                "executionMode": "container-sandbox",
+                "error": str(exc),
+                "scenarios": list(available_scenarios()),
+            },
+        )
+    return _json_response(
+        request,
+        200,
+        {
+            "ok": True,
+            "executionMode": "container-sandbox",
+            "runtime": runtime_name,
+            "image": api_state.sandbox_config.image,
+            "scenarios": list(available_scenarios()),
+        },
+    )
+
+
+@get("/api/starters/{archive_name:str}")
+async def _get_starter_archive(request: Request[Any, Any, Any], archive_name: FromPath[str]) -> Response[bytes]:
+    if not archive_name.endswith(".tar.gz"):
+        return _json_response(request, 404, {"ok": False, "error": "Not found."})
+    raw_id = archive_name.removesuffix(".tar.gz")
+    try:
+        scenario = normalize_scenario_id(raw_id)
+        archive = await asyncio.to_thread(build_starter_tar_gz, scenario)
+    except (SandboxValidationError, ModuleNotFoundError, AttributeError) as exc:
+        return _json_response(request, 404, {"ok": False, "error": str(exc)})
+    return Response(
+        content=archive,
+        status_code=200,
+        media_type="application/gzip",
+        headers=_response_headers(
+            request,
+            {"Content-Disposition": f'attachment; filename="proofrig-{scenario}-starter.tar.gz"'},
+        ),
+    )
+
+
+@get("/api/scenarios/{raw_id:str}/fixture")
+async def _get_scenario_fixture(request: Request[Any, Any, Any], raw_id: FromPath[str]) -> Response[bytes]:
+    api_state = _get_api_state(request)
+    try:
+        scenario = normalize_scenario_id(raw_id)
+        fixture = await asyncio.to_thread(api_state.get_replay_fixture, scenario)
+    except (SandboxValidationError, ModuleNotFoundError, AttributeError) as exc:
+        return _json_response(request, 404, {"ok": False, "error": str(exc)})
+    return _json_response(request, 200, {"ok": True, "scenario": scenario, "fixture": fixture})
+
+
+async def _execute_bounded_grade(
+    api_state: _ApiState,
+    *,
+    scenario: ScenarioId,
+    kind: SubmissionKind,
+    source: str,
+) -> SandboxGradeResult:
+    """Submit a grading job while binding container-slot ownership to the underlying worker future."""
+    loop = asyncio.get_running_loop()
+    sem = api_state.get_semaphore(loop)
+    async with asyncio.timeout(api_state.slot_acquire_timeout_sec):
+        await sem.acquire()
+
+    released = False
+    release_lock = threading.Lock()
+
+    def _release_slot_once() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(sem.release)
+
+    def _run_grade() -> SandboxGradeResult:
+        with sandbox_cancellation_scope(api_state.shutdown_event):
+            return grade_submission_in_sandbox(
+                scenario=scenario,
+                submission_kind=kind,
+                submission_source=source,
+                config=api_state.sandbox_config,
+            )
+
+    try:
+        cf_future = api_state.submit_grade(_run_grade)
+    except BaseException:
+        _release_slot_once()
+        raise
+
+    # Binding release to the underlying concurrent.futures.Future handles both cancellation cases:
+    # queued futures cancelled before starting release immediately, while already-running futures
+    # keep the slot until container execution and cleanup finish.
+    cf_future.add_done_callback(lambda _fut: _release_slot_once())
+    return await asyncio.wrap_future(cf_future, loop=loop)
+
+
+@post("/api/grade")
+async def _post_grade(request: Request[Any, Any, Any]) -> Response[bytes]:
+    api_state = _get_api_state(request)
+    try:
+        raw_body = await _read_bounded_body(request)
+    except _HttpBodyError as exc:
+        return _json_response(request, exc.status_code, {"ok": False, "error": exc.message})
+
+    try:
+        scenario, kind, source, label = _parse_grade_payload(raw_body)
+    except SandboxValidationError as exc:
+        return _json_response(request, 400, {"ok": False, "error": str(exc)})
+
+    try:
+        result = await _execute_bounded_grade(api_state, scenario=scenario, kind=kind, source=source)
+    except TimeoutError:
+        return _json_response(
+            request,
+            503,
+            {"ok": False, "error": "Grader container slots are busy. Retry in a few seconds."},
+        )
+    except (SandboxValidationError, SandboxError) as exc:
+        code = 400 if isinstance(exc, SandboxValidationError) else 503
+        return _json_response(request, code, {"ok": False, "error": str(exc)})
+
+    payload = asdict(result)
+    payload["executionMode"] = "container-sandbox"
+    payload["label"] = label
+    return _json_response(request, 200, payload)
+
+
+def _handle_http_exception(request: Request[Any, Any, Any], exc: HTTPException) -> Response[bytes] | Response[None]:
+    if request.method == "OPTIONS" and isinstance(exc, (NotFoundException, MethodNotAllowedException)):
+        return Response(
+            content=None,
+            status_code=204,
+            headers=_response_headers(request, {"Content-Type": "text/plain"}),
+        )
+    if isinstance(exc, NotFoundException):
+        return _json_response(request, 404, {"ok": False, "error": "Not found."})
+    if isinstance(exc, MethodNotAllowedException):
+        if request.method in {"GET", "POST"}:
+            return _json_response(request, 404, {"ok": False, "error": "Not found."})
+        return _json_response(request, 405, {"ok": False, "error": "Method not allowed."})
+    if exc.status_code == 413:
+        return _json_response(request, 413, {"ok": False, "error": _body_size_error_message()})
+    return _json_response(request, exc.status_code, {"ok": False, "error": exc.detail or "Request error."})
+
+
+def _handle_unexpected_exception(request: Request[Any, Any, Any], _exc: Exception) -> Response[bytes]:
+    return _json_response(request, 500, {"ok": False, "error": "Internal server error."})
+
+
+def create_app(
+    *,
+    sandbox_config: SandboxConfig | None = None,
+    max_concurrency: int = MAX_CONCURRENT_CONTAINERS,
+    slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
+) -> Litestar:
+    """Build the Litestar ASGI application for ProofRig's local Grader API."""
+    api_state = _ApiState(
+        sandbox_config=sandbox_config or SandboxConfig(),
+        max_concurrency=max_concurrency,
+        slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+    )
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Litestar) -> AsyncGenerator[None]:
+        api_state.reset_for_startup()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(api_state.shutdown)
+
+    return Litestar(
+        route_handlers=[
+            _get_health,
+            _get_starter_archive,
+            _get_scenario_fixture,
+            _post_grade,
+        ],
+        middleware=[_LocalhostCorsMiddleware()],
+        state=State({_API_STATE_KEY: api_state}),
+        lifespan=[_lifespan],
+        exception_handlers={
+            HTTPException: _handle_http_exception,
+            Exception: _handle_unexpected_exception,
+        },
+        request_max_body_size=MAX_HTTP_BODY_BYTES,
+        openapi_config=None,
+        logging_config=None,
+    )
+
+
+def _bind_tcp_socket(host: str, port: int) -> tuple[socket.socket, str, int]:
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise SandboxValidationError(f"Port must be an integer between 0 and 65535, got {port!r}.")
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    last_exc: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        sock = socket.socket(family=family, type=socktype, proto=proto)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            sock.listen(_SERVER_BACKLOG)
+            bound_host, bound_port = sock.getsockname()[:2]
+            return sock, str(bound_host), int(bound_port)
+        except OSError as exc:
+            sock.close()
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f"Could not bind TCP socket for {host!r}:{port}")
+
+
+class _ReadyNotifyingUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that announces readiness after startup and aborts active sandboxes on shutdown."""
+
+    def __init__(self, config: uvicorn.Config, *, on_shutdown: Callable[[], None] | None = None) -> None:
+        super().__init__(config)
+        self._on_ready: Callable[[], None] | None = None
+        self._on_shutdown = on_shutdown
+
+    def set_on_ready(self, callback: Callable[[], None] | None) -> None:
+        self._on_ready = callback
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self._on_ready is not None:
+            self._on_ready()
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        if self._on_shutdown is not None:
+            self._on_shutdown()
+        await super().shutdown(sockets=sockets)
+
+
+class GraderApiServer:
+    """Local HTTP server bridging ProofRig's web UI and CLI to real starter repos and OCI grading."""
+
+    def __init__(
+        self,
+        *,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        sandbox_config: SandboxConfig | None = None,
+        max_concurrency: int = MAX_CONCURRENT_CONTAINERS,
+        slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
+    ) -> None:
+        self.host = host
+        self.sandbox_config = sandbox_config or SandboxConfig()
+        self.app = create_app(
+            sandbox_config=self.sandbox_config,
+            max_concurrency=max_concurrency,
+            slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+        )
+        self._api_state = cast(_ApiState, self.app.state[_API_STATE_KEY])
+        self._socket, bound_host, bound_port = _bind_tcp_socket(host, port)
+        self.port = bound_port
+        formatted_host = f"[{bound_host}]" if ":" in bound_host else bound_host
+        self.base_url = f"http://{formatted_host}:{self.port}"
+        config = uvicorn.Config(
+            app=self.app,
+            host=bound_host,
+            port=self.port,
+            backlog=_SERVER_BACKLOG,
+            log_level="warning",
+            access_log=False,
+            timeout_graceful_shutdown=3,
+        )
+        self._uvicorn = _ReadyNotifyingUvicornServer(config, on_shutdown=self._api_state.request_shutdown)
+        self._thread: threading.Thread | None = None
+        self._start_error: BaseException | None = None
+        self._ready_event = threading.Event()
+        self._exited_event = threading.Event()
+        self._closed = False
+
+    def _run_background(self) -> None:
+        try:
+            self._uvicorn.run(sockets=[self._socket])
+        except BaseException as exc:
+            self._start_error = exc
+        finally:
+            self._exited_event.set()
+            self._ready_event.set()
+
+    def start_background(self) -> None:
+        if self._closed:
+            raise RuntimeError("Cannot start a closed GraderApiServer.")
+        if self._thread is not None:
+            return
+        self._uvicorn.set_on_ready(self._ready_event.set)
+        self._thread = threading.Thread(target=self._run_background, daemon=True)
+        self._thread.start()
+        if not self._ready_event.wait(timeout=10.0):
+            self.close()
+            raise RuntimeError("Timed out waiting for ProofRig grader API server to start.")
+        if self._start_error is not None:
+            self.close()
+            raise RuntimeError("Failed to start ProofRig grader API server.") from self._start_error
+        if not self._uvicorn.started:
+            self.close()
+            raise RuntimeError("ProofRig grader API server exited before becoming ready.")
+
+    def serve_forever(self, *, on_ready: Callable[[], None] | None = None) -> None:
+        if self._closed:
+            raise RuntimeError("Cannot serve on a closed GraderApiServer.")
+        self._uvicorn.set_on_ready(on_ready)
+        self._uvicorn.run(sockets=[self._socket])
 
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        if self._closed:
+            return
+        self._closed = True
+        self._api_state.request_shutdown()
+        self._uvicorn.should_exit = True
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=10.0)
+            if self._thread.is_alive():
+                self._uvicorn.force_exit = True
+                self._thread.join(timeout=5.0)
+        self._api_state.shutdown()
+        with contextlib.suppress(OSError):
+            self._socket.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -357,11 +719,18 @@ def main(argv: list[str] | None = None) -> int:
         image=args.image,
         timeout_sec=args.timeout,
     )
-    server = GraderApiServer(host=args.host, port=args.port, sandbox_config=config)
-    sys.stdout.write(f"ProofRig grader API listening on {server.base_url} (Ctrl-C to stop)\n")
-    sys.stdout.flush()
     try:
-        server.serve_forever()
+        server = GraderApiServer(host=args.host, port=args.port, sandbox_config=config)
+    except (SandboxValidationError, OSError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
+    def _announce_ready() -> None:
+        sys.stdout.write(f"ProofRig grader API listening on {server.base_url} (Ctrl-C to stop)\n")
+        sys.stdout.flush()
+
+    try:
+        server.serve_forever(on_ready=_announce_ready)
     except KeyboardInterrupt:
         pass
     finally:

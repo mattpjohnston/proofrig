@@ -422,7 +422,7 @@ class ReconOnlyNoIdempService(CheckoutService):
                     (charge_id, time.time(), order_id),
                 )
             return True
-        except (InjectedCommitFailureError, PoolExhaustedError):
+        except InjectedCommitFailureError, PoolExhaustedError:
             # Remains PENDING in payment_outbox; reconciled durably across restarts.
             return False
 
@@ -522,7 +522,7 @@ class SafeOutboxService(CheckoutService):
                     (charge_id, time.time(), order_id),
                 )
             return True
-        except (InjectedCommitFailureError, PoolExhaustedError):
+        except InjectedCommitFailureError, PoolExhaustedError:
             # Leave PENDING in payment_outbox; background worker drains cleanly.
             return False
 
@@ -640,7 +640,7 @@ class SafeAsyncSagaService(CheckoutService):
                 "status": "PAID",
                 "charge_id": charge_id,
             }
-        except (InjectedCommitFailureError, PoolExhaustedError):
+        except InjectedCommitFailureError, PoolExhaustedError:
             # Saga sweeper queries Stripe ledger and heals uncommitted CHARGING sagas.
             return 202, {"order_id": order_id, "status": "RECONCILING"}
 
@@ -755,7 +755,7 @@ class InMemoryReconLostOnCrashService(CheckoutService):
                 "status": "PAID",
                 "charge_id": charge_id,
             }
-        except (InjectedCommitFailureError, PoolExhaustedError):
+        except InjectedCommitFailureError, PoolExhaustedError:
             with self._pending_lock:
                 self._pending_commits[order_id] = charge_id
             return 202, {"order_id": order_id, "status": "PENDING"}

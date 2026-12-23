@@ -2,18 +2,46 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import http.client
 import io
 import json
+import os
+import secrets
+import signal
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
+from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
+from unittest import mock
 
-from engine.api import GraderApiServer
+import engine.api as api_mod
+import engine.sandbox.runtime as sandbox_runtime_mod
+from engine.api import MAX_HTTP_BODY_BYTES, GraderApiServer, create_app
+from engine.sandbox.runtime import (
+    SANDBOX_RUN_LABEL_KEY,
+    SandboxConfig,
+    SandboxError,
+    SandboxGradeResult,
+    SandboxValidationError,
+    cleanup_labeled_containers,
+    detect_runtime,
+    grade_submission_in_sandbox,
+    sandbox_cancellation_scope,
+)
+from litestar.testing import TestClient
+from litestar.types import Receive, Scope, Send
 
 _SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
     ("pr01", "checkout.py"),
@@ -24,7 +52,7 @@ _SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> tuple[int, bytes, dict[str, str]]:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.status, resp.read(), dict(resp.headers.items())
+        return resp.status, resp.read(), {k.lower(): v for k, v in resp.headers.items()}
 
 
 def _http_post_json(url: str, body: dict[str, object], *, timeout: float = 60.0) -> tuple[int, dict[str, object]]:
@@ -38,8 +66,125 @@ def _http_post_json(url: str, body: dict[str, object], *, timeout: float = 60.0)
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
+def _http_post_raw(
+    url: str,
+    raw_body: bytes,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, object], dict[str, str]]:
+    req = urllib.request.Request(
+        url,
+        data=raw_body,
+        headers=headers or {"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return (
+                resp.status,
+                json.loads(resp.read().decode("utf-8")),
+                {k.lower(): v for k, v in resp.headers.items()},
+            )
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        return exc.code, json.loads(raw), {k.lower(): v for k, v in exc.headers.items()}
+
+
+def _make_fake_grade_result(scenario: str = "pr01", kind: str = "spec", idx: int = 1) -> SandboxGradeResult:
+    return SandboxGradeResult(
+        scenario="pr01" if scenario == "pr01" else "pr02",
+        submission_kind="spec" if kind == "spec" else "fix",
+        runtime="podman",
+        image="python:3.14-slim",
+        container_name=f"fake-{idx}",
+        ok=True,
+        passed=True,
+        timed_out=False,
+        exit_code=0,
+        wall_time_ms=12.5,
+        report={"scenario": scenario, "kind": kind},
+    )
+
+
+@contextlib.asynccontextmanager
+async def _asgi_lifespan(app: api_mod.Litestar) -> AsyncGenerator[None]:
+    events: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        return await events.get()
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "lifespan.startup.complete":
+            started.set()
+        elif message["type"] == "lifespan.shutdown.complete":
+            stopped.set()
+
+    task = asyncio.create_task(
+        app(cast(Scope, {"type": "lifespan", "asgi": {"version": "3.0"}}), cast(Receive, receive), cast(Send, send))
+    )
+    await events.put({"type": "lifespan.startup"})
+    await asyncio.wait_for(started.wait(), timeout=3.0)
+    try:
+        yield
+    finally:
+        await events.put({"type": "lifespan.shutdown"})
+        await asyncio.wait_for(stopped.wait(), timeout=5.0)
+        await task
+
+
+async def _send_asgi_grade(
+    app: api_mod.Litestar,
+    body: bytes,
+    *,
+    content_length: str | None = None,
+) -> tuple[int, bytes]:
+    sent_request = False
+    status_code = 0
+    chunks: list[bytes] = []
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(60.0)
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(str(message["status"]))
+        elif message["type"] == "http.response.body":
+            raw = message.get("body", b"")
+            if isinstance(raw, bytes):
+                chunks.append(raw)
+
+    declared = content_length if content_length is not None else str(len(body))
+    scope: dict[str, object] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/grade",
+        "raw_path": b"/api/grade",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", declared.encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8787),
+    }
+    await app(cast(Scope, scope), cast(Receive, receive), cast(Send, send))
+    return status_code, b"".join(chunks)
+
+
 class StarterArchiveContractTests(unittest.TestCase):
-    """Fast non-container tests verifying exported starter archives over HTTP."""
+    """Fast non-container tests verifying exported starter archives and Litestar HTTP/ASGI contracts."""
 
     server: GraderApiServer
 
@@ -57,7 +202,9 @@ class StarterArchiveContractTests(unittest.TestCase):
             scenario, fix_file = item
             status, raw, headers = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
             assert status == 200
-            assert "application/gzip" in headers.get("Content-Type", "")
+            assert "application/gzip" in headers.get("content-type", "")
+            assert headers.get("cache-control") == "no-store"
+            assert headers.get("content-disposition") == f'attachment; filename="proofrig-{scenario}-starter.tar.gz"'
             with tempfile.TemporaryDirectory(prefix=f"proofrig-e2e-{scenario}-") as tmp:
                 dest = Path(tmp)
                 with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
@@ -87,6 +234,596 @@ class StarterArchiveContractTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
             list(pool.map(_check_determinism, _SCENARIO_FIX_FILES))
+
+    def test_litestar_asgi_routes_cors_and_error_contracts(self) -> None:
+        app = create_app(sandbox_config=SandboxConfig(image="python:3.14-slim"))
+        with TestClient(app=app) as client:
+            for path in ("/api/grade", "/api/unknown"):
+                for allowed_origin in ("http://127.0.0.1:4173", "http://localhost:5173"):
+                    resp = client.options(path, headers={"Origin": allowed_origin})
+                    assert resp.status_code == 204, (path, allowed_origin, resp.status_code)
+                    assert resp.headers.get("content-type", "").startswith("text/plain"), (path, resp.headers)
+                    assert resp.headers.get("cache-control") == "no-store"
+                    assert resp.headers.get("access-control-allow-origin") == allowed_origin
+                    assert resp.headers.get("access-control-allow-methods") == "GET, POST, OPTIONS"
+                    assert resp.headers.get("access-control-allow-headers") == "Content-Type"
+                    assert resp.headers.get("vary") == "Origin"
+
+            for bad_origin in (
+                "https://evil.example",
+                "https://127.0.0.1:4173",
+                "http://localhost:evil.example",
+                "http://127.0.0.1:4173/extra",
+                "http://127.0.0.1:0",
+                "http://127.0.0.1",
+            ):
+                resp = client.options("/api/grade", headers={"Origin": bad_origin})
+                assert resp.status_code == 204, bad_origin
+                assert resp.headers.get("cache-control") == "no-store", bad_origin
+                assert "access-control-allow-origin" not in resp.headers, bad_origin
+
+            alias_resp = client.get("/api/starters/PR-01.tar.gz", headers={"Origin": "http://127.0.0.1:4173"})
+            assert alias_resp.status_code == 200
+            assert alias_resp.headers.get("content-type") == "application/gzip"
+            expected_disposition = 'attachment; filename="proofrig-pr01-starter.tar.gz"'
+            assert alias_resp.headers.get("content-disposition") == expected_disposition
+            assert alias_resp.headers.get("access-control-allow-origin") == "http://127.0.0.1:4173"
+            assert alias_resp.headers.get("cache-control") == "no-store"
+
+            for method, path in (
+                ("GET", "/api/starters/pr01"),
+                ("GET", "/api/starters/unknown.tar.gz"),
+                ("GET", "/api/scenarios/unknown/fixture"),
+                ("GET", "/api/does-not-exist"),
+                ("POST", "/api/does-not-exist"),
+                ("GET", "/api/grade"),
+                ("POST", "/api/health"),
+            ):
+                missing = client.request(method, path, headers={"Origin": "http://127.0.0.1:4173"})
+                assert missing.status_code == 404, (method, path, missing.status_code)
+                assert missing.json()["ok"] is False
+                assert missing.headers.get("cache-control") == "no-store"
+                assert missing.headers.get("access-control-allow-origin") == "http://127.0.0.1:4173"
+
+            unsupported = client.delete("/api/health")
+            assert unsupported.status_code == 405
+            assert unsupported.json() == {"ok": False, "error": "Method not allowed."}
+            assert unsupported.headers.get("cache-control") == "no-store"
+
+            with mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")):
+                healthy = client.get("/api/health")
+                assert healthy.status_code == 200
+                assert healthy.headers.get("cache-control") == "no-store"
+                assert healthy.json() == {
+                    "ok": True,
+                    "executionMode": "container-sandbox",
+                    "runtime": "podman",
+                    "image": "python:3.14-slim",
+                    "scenarios": ["pr01", "pr02", "pr03"],
+                }
+
+            with mock.patch.object(api_mod, "detect_runtime", side_effect=SandboxError("runtime missing")):
+                unhealthy = client.get("/api/health")
+                assert unhealthy.status_code == 503
+                assert unhealthy.headers.get("cache-control") == "no-store"
+                assert unhealthy.json() == {
+                    "ok": False,
+                    "executionMode": "container-sandbox",
+                    "error": "runtime missing",
+                    "scenarios": ["pr01", "pr02", "pr03"],
+                }
+
+    def test_litestar_asgi_body_cap_and_payload_validation(self) -> None:
+        app = create_app()
+        with TestClient(app=app) as client:
+            too_big = b"x" * (MAX_HTTP_BODY_BYTES + 1)
+            resp_big = client.post("/api/grade", content=too_big, headers={"Content-Type": "application/json"})
+            assert resp_big.status_code == 413
+            assert resp_big.json() == {
+                "ok": False,
+                "error": f"Request body must be between 1 and {MAX_HTTP_BODY_BYTES} bytes.",
+            }
+
+            resp_empty = client.post("/api/grade", content=b"", headers={"Content-Type": "application/json"})
+            assert resp_empty.status_code == 413
+            assert resp_empty.json()["ok"] is False
+
+            resp_bad_len = client.post(
+                "/api/grade",
+                content=b"{}",
+                headers={"Content-Type": "application/json", "Content-Length": "not-an-int"},
+            )
+            assert resp_bad_len.status_code == 400
+            assert resp_bad_len.json() == {"ok": False, "error": "Invalid Content-Length header."}
+
+            valid_payload = json.dumps({"scenario": "pr01", "kind": "spec", "source": "def check(t): return True\n"})
+            valid_bytes = valid_payload.encode("utf-8")
+            for declared_len, actual_bytes in (
+                (str(len(valid_bytes) + 10), valid_bytes),
+                ("100", b""),
+                ("1", valid_bytes),
+            ):
+                resp_mismatch = client.post(
+                    "/api/grade",
+                    content=actual_bytes,
+                    headers={"Content-Type": "application/json", "Content-Length": declared_len},
+                )
+                assert resp_mismatch.status_code == 400, (declared_len, len(actual_bytes), resp_mismatch.status_code)
+                assert resp_mismatch.json() == {
+                    "ok": False,
+                    "error": "Request body length does not match Content-Length header.",
+                }
+
+            # Exact MAX_HTTP_BODY_BYTES payload must pass the HTTP body cap and reach payload validation.
+            prefix = b'{"scenario":"pr99","kind":"spec","source":"'
+            suffix = b'"}'
+            exact_cap = prefix + (b"a" * (MAX_HTTP_BODY_BYTES - len(prefix) - len(suffix))) + suffix
+            assert len(exact_cap) == MAX_HTTP_BODY_BYTES
+            resp_exact = client.post("/api/grade", content=exact_cap, headers={"Content-Type": "application/json"})
+            assert resp_exact.status_code == 400
+            assert "Unknown scenario" in resp_exact.json()["error"]
+
+            invalid_bodies: tuple[bytes, ...] = (
+                b"\xff\xfe",
+                b"{not json",
+                b"[]",
+                json.dumps({"scenario": 123, "kind": "spec", "source": "x"}).encode("utf-8"),
+                json.dumps({"scenario": "pr01", "kind": "patch", "source": "x"}).encode("utf-8"),
+                json.dumps({"scenario": "pr99", "kind": "spec", "source": "x"}).encode("utf-8"),
+            )
+            for raw in invalid_bodies:
+                resp = client.post("/api/grade", content=raw, headers={"Content-Type": "application/json"})
+                assert resp.status_code == 400, (raw[:40], resp.status_code, resp.text)
+                assert resp.json()["ok"] is False
+
+    def test_http_wire_body_cap_chunked_missing_and_invalid_content_length(self) -> None:
+        # 1. Oversized Content-Length rejected with 413 JSON + Cache-Control: no-store.
+        status_big, payload_big, headers_big = _http_post_raw(
+            f"{self.server.base_url}/api/grade",
+            b"y" * (MAX_HTTP_BODY_BYTES + 1),
+        )
+        assert status_big == 413
+        assert payload_big["ok"] is False
+        assert headers_big.get("cache-control") == "no-store"
+
+        # 2. Missing Content-Length rejected with 411 JSON.
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10.0)
+        try:
+            conn.putrequest("POST", "/api/grade")
+            conn.putheader("Content-Type", "application/json")
+            conn.endheaders()
+            resp_no_len = conn.getresponse()
+            body_no_len = json.loads(resp_no_len.read().decode("utf-8"))
+            assert resp_no_len.status == 411
+            assert body_no_len["ok"] is False
+        finally:
+            conn.close()
+
+        # 3. Malformed HTTP/1.1 Content-Length rejected fail-closed with 400 by Uvicorn/h11 before dispatch.
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=5.0) as raw_sock:
+            raw_sock.sendall(
+                b"POST /api/grade HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: not-an-int\r\n"
+                b"\r\n{}"
+            )
+            raw_response = raw_sock.recv(4096)
+        assert raw_response.startswith(b"HTTP/1.1 400 "), raw_response[:80]
+
+        # 4. Oversized chunked stream rejected with 413 JSON.
+        conn_chunked = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10.0)
+        try:
+            conn_chunked.putrequest("POST", "/api/grade")
+            conn_chunked.putheader("Content-Type", "application/json")
+            conn_chunked.putheader("Transfer-Encoding", "chunked")
+            conn_chunked.endheaders()
+            chunk = b"z" * (64 * 1024)
+            for _ in range(9):
+                try:
+                    conn_chunked.send(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                except OSError:
+                    break
+            else:
+                with contextlib.suppress(OSError):
+                    conn_chunked.send(b"0\r\n\r\n")
+            resp_chunked = conn_chunked.getresponse()
+            body_chunked = json.loads(resp_chunked.read().decode("utf-8"))
+            assert resp_chunked.status == 413
+            assert body_chunked["ok"] is False
+        finally:
+            conn_chunked.close()
+
+    def test_litestar_grade_concurrency_limit_returns_503_and_recovers(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        call_count = 0
+        call_lock = threading.Lock()
+
+        def _fake_grade(
+            *,
+            scenario: str,
+            submission_kind: str,
+            submission_source: str,
+            config: SandboxConfig,
+        ) -> SandboxGradeResult:
+            nonlocal call_count
+            _ = (submission_source, config)
+            with call_lock:
+                call_count += 1
+                idx = call_count
+            if idx == 1:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return _make_fake_grade_result(scenario, submission_kind, idx)
+
+        limited_server = GraderApiServer(
+            host="127.0.0.1",
+            port=0,
+            max_concurrency=1,
+            slot_acquire_timeout_sec=0.15,
+        )
+        limited_server.start_background()
+        try:
+            with mock.patch.object(api_mod, "grade_submission_in_sandbox", side_effect=_fake_grade):
+                long_label = "L" * 150
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first_fut = pool.submit(
+                        _http_post_raw,
+                        f"{limited_server.base_url}/api/grade",
+                        json.dumps(
+                            {
+                                "scenario": "PR-01",
+                                "kind": "spec",
+                                "source": "def check(t): return True\n",
+                                "label": long_label,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    assert entered.wait(timeout=3.0)
+                    second_status, second_payload, _ = _http_post_raw(
+                        f"{limited_server.base_url}/api/grade",
+                        json.dumps(
+                            {
+                                "scenario": "pr01",
+                                "kind": "spec",
+                                "source": "def check(t): return True\n",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    release.set()
+                    first_status, first_payload, _ = first_fut.result(timeout=5.0)
+
+                assert second_status == 503
+                assert second_payload == {
+                    "ok": False,
+                    "error": "Grader container slots are busy. Retry in a few seconds.",
+                }
+                assert first_status == 200
+                assert first_payload["executionMode"] == "container-sandbox"
+                assert first_payload["label"] == "L" * 120
+                assert first_payload["ok"] is True
+
+                third_status, third_payload, _ = _http_post_raw(
+                    f"{limited_server.base_url}/api/grade",
+                    json.dumps(
+                        {
+                            "scenario": "pr01",
+                            "kind": "spec",
+                            "source": "def check(t): return True\n",
+                            "label": "recovered",
+                        }
+                    ).encode("utf-8"),
+                )
+                assert third_status == 200
+                assert third_payload["label"] == "recovered"
+        finally:
+            limited_server.close()
+            limited_server.close()
+
+    def test_litestar_queued_cancellation_releases_slot(self) -> None:
+        async def _verify() -> None:
+            blocker_started = threading.Event()
+            blocker_release = threading.Event()
+            busy_executor = ThreadPoolExecutor(max_workers=1)
+            blocker_fut = busy_executor.submit(lambda: (blocker_started.set(), blocker_release.wait(timeout=5.0)))
+            assert blocker_started.wait(timeout=2.0)
+            grade_calls = 0
+
+            def _counting_grade(**_kwargs: object) -> SandboxGradeResult:
+                nonlocal grade_calls
+                grade_calls += 1
+                return _make_fake_grade_result(idx=grade_calls)
+
+            body = json.dumps({"scenario": "pr01", "kind": "spec", "source": "def check(t): return True\n"}).encode(
+                "utf-8"
+            )
+            app = create_app(max_concurrency=1, slot_acquire_timeout_sec=0.15)
+            try:
+                async with _asgi_lifespan(app):
+                    with (
+                        mock.patch.object(api_mod, "ThreadPoolExecutor", return_value=busy_executor),
+                        mock.patch.object(api_mod, "grade_submission_in_sandbox", side_effect=_counting_grade),
+                    ):
+                        queued_task = asyncio.create_task(_send_asgi_grade(app, body))
+                        await asyncio.sleep(0.05)
+                        queued_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await queued_task
+                        blocker_release.set()
+                        blocker_fut.result(timeout=5.0)
+                        await asyncio.sleep(0.05)
+
+                        status, raw = await _send_asgi_grade(app, body)
+                        assert status == 200, (status, raw)
+                        assert json.loads(raw.decode("utf-8"))["ok"] is True
+                        assert grade_calls == 1
+            finally:
+                blocker_release.set()
+                busy_executor.shutdown(wait=True, cancel_futures=True)
+
+        asyncio.run(_verify())
+
+    def test_litestar_explicit_asgi_cancellation_holds_running_slot_until_completion(self) -> None:
+        async def _verify() -> None:
+            loop = asyncio.get_running_loop()
+            run_entered = asyncio.Event()
+            run_release = threading.Event()
+            calls = 0
+            calls_lock = threading.Lock()
+
+            def _blocking_grade(**_kwargs: object) -> SandboxGradeResult:
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                    idx = calls
+                if idx == 1:
+                    loop.call_soon_threadsafe(run_entered.set)
+                    assert run_release.wait(timeout=5.0)
+                return _make_fake_grade_result(idx=idx)
+
+            body = json.dumps({"scenario": "pr01", "kind": "spec", "source": "def check(t): return True\n"}).encode(
+                "utf-8"
+            )
+            app = create_app(max_concurrency=1, slot_acquire_timeout_sec=0.15)
+            try:
+                async with _asgi_lifespan(app):
+                    with mock.patch.object(api_mod, "grade_submission_in_sandbox", side_effect=_blocking_grade):
+                        running_task = asyncio.create_task(_send_asgi_grade(app, body))
+                        await asyncio.wait_for(run_entered.wait(), timeout=3.0)
+                        running_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await running_task
+
+                        # Explicit ASGI task cancellation must NOT release the slot while worker 1 is still active.
+                        busy_status, busy_raw = await _send_asgi_grade(app, body)
+                        assert busy_status == 503, (busy_status, busy_raw)
+                        assert json.loads(busy_raw.decode("utf-8"))["ok"] is False
+
+                        # Once worker 1 finishes, the slot is released and a subsequent request succeeds.
+                        run_release.set()
+                        ok_status = 503
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            ok_status, _ = await _send_asgi_grade(app, body)
+                            if ok_status == 200:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert ok_status == 200
+                        assert calls == 2
+            finally:
+                run_release.set()
+
+        asyncio.run(_verify())
+
+    def test_sandbox_cancellation_during_preparation_skips_container_launch(self) -> None:
+        cancel_event = threading.Event()
+
+        def _detect_then_cancel(_choice: object = None) -> tuple[str, str]:
+            cancel_event.set()
+            return ("podman", "/usr/bin/podman")
+
+        with (
+            mock.patch.object(sandbox_runtime_mod, "detect_runtime", side_effect=_detect_then_cancel),
+            mock.patch.object(sandbox_runtime_mod.subprocess, "Popen") as popen_mock,
+            sandbox_cancellation_scope(cancel_event),
+        ):
+            caught: SandboxError | None = None
+            try:
+                grade_submission_in_sandbox(
+                    scenario="pr02",
+                    submission_kind="spec",
+                    submission_source="def check(t): return False\n",
+                )
+            except SandboxError as exc:
+                caught = exc
+            assert caught is not None
+            assert "cancelled" in str(caught).lower()
+            assert popen_mock.call_count == 0
+
+    def test_litestar_running_cancellation_holds_slot_until_completion(self) -> None:
+        run_entered = threading.Event()
+        run_release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        def _blocking_grade(**_kwargs: object) -> SandboxGradeResult:
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                idx = calls
+            if idx == 1:
+                run_entered.set()
+                assert run_release.wait(timeout=5.0)
+            return _make_fake_grade_result(idx=idx)
+
+        limited_server = GraderApiServer(
+            host="127.0.0.1",
+            port=0,
+            max_concurrency=1,
+            slot_acquire_timeout_sec=0.15,
+        )
+        limited_server.start_background()
+        body = json.dumps({"scenario": "pr01", "kind": "spec", "source": "def check(t): return True\n"}).encode("utf-8")
+        try:
+            with mock.patch.object(api_mod, "grade_submission_in_sandbox", side_effect=_blocking_grade):
+                # Open a real HTTP connection, start grading, then disconnect abruptly before response.
+                with socket.create_connection(("127.0.0.1", limited_server.port), timeout=5.0) as raw_sock:
+                    req = (
+                        b"POST /api/grade HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                    raw_sock.sendall(req)
+                    assert run_entered.wait(timeout=3.0)
+
+                # Even after client disconnect, the running worker must still hold the slot.
+                busy_status, busy_payload, _ = _http_post_raw(f"{limited_server.base_url}/api/grade", body)
+                assert busy_status == 503
+                assert busy_payload["ok"] is False
+
+                # Once worker 1 finishes, the slot is released and the next request succeeds.
+                run_release.set()
+                deadline = time.monotonic() + 3.0
+                ok_status = 503
+                while time.monotonic() < deadline:
+                    ok_status, _, _ = _http_post_raw(f"{limited_server.base_url}/api/grade", body)
+                    if ok_status == 200:
+                        break
+                    time.sleep(0.02)
+                assert ok_status == 200
+                assert calls == 2
+        finally:
+            run_release.set()
+            limited_server.close()
+
+    def test_port_validation_rejects_out_of_range_ports(self) -> None:
+        for bad_port in (-1, 65536, 87878):
+            try:
+                GraderApiServer(host="127.0.0.1", port=bad_port)
+                raise AssertionError(f"Expected SandboxValidationError for port={bad_port}")
+            except SandboxValidationError:
+                pass
+        assert api_mod.main(["--port", "65536"]) == 2
+
+    def test_cli_serve_announces_readiness_only_after_accepting_connections(self) -> None:
+        serve_proc = subprocess.Popen(
+            [sys.executable, "-m", "engine.cli", "serve", "--host", "127.0.0.1", "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert serve_proc.stdout is not None
+        try:
+            banner = serve_proc.stdout.readline().strip()
+            assert "listening on http://127.0.0.1:" in banner, banner
+            base_url = banner.split("listening on ", 1)[1].split(" ", 1)[0]
+            # Connect immediately without any retry loop; must succeed on the first try.
+            status, raw, _ = _http_get_bytes(f"{base_url}/api/starters/pr01.tar.gz", timeout=5.0)
+            assert status == 200
+            assert raw[:2] == b"\x1f\x8b"
+            serve_proc.send_signal(signal.SIGINT)
+            _, err = serve_proc.communicate(timeout=10.0)
+            assert serve_proc.returncode == 0, (serve_proc.returncode, err)
+        finally:
+            if serve_proc.poll() is None:
+                serve_proc.kill()
+                serve_proc.communicate(timeout=5.0)
+
+    def test_sigint_and_sigterm_drain_active_grader_cleanup(self) -> None:
+        # Both SIGINT and SIGTERM must wait for in-flight grader worker cleanup before process exit,
+        # even when worker duration exceeds Uvicorn's 3s graceful HTTP timeout.
+        with tempfile.TemporaryDirectory(prefix="proofrig-sigdrain-") as tmp:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                started_file = Path(tmp) / f"started-{sig.name}"
+                cleaned_file = Path(tmp) / f"cleaned-{sig.name}"
+                driver = (
+                    "import pathlib, time\n"
+                    "import engine.api as api_mod\n"
+                    "from engine.sandbox.runtime import SandboxGradeResult\n"
+                    f"started = pathlib.Path({str(started_file)!r})\n"
+                    f"cleaned = pathlib.Path({str(cleaned_file)!r})\n"
+                    "def slow_grade(**_kw):\n"
+                    "    started.write_text('1', encoding='utf-8')\n"
+                    "    try:\n"
+                    "        time.sleep(3.5)\n"
+                    "    finally:\n"
+                    "        cleaned.write_text('done', encoding='utf-8')\n"
+                    "    return SandboxGradeResult(\n"
+                    "        scenario='pr01', submission_kind='spec', runtime='podman',\n"
+                    "        image='python:3.14-slim', container_name='c', ok=True, passed=True,\n"
+                    "        timed_out=False, exit_code=0, wall_time_ms=1.0,\n"
+                    "    )\n"
+                    "api_mod.grade_submission_in_sandbox = slow_grade\n"
+                    "raise SystemExit(api_mod.main(['--host', '127.0.0.1', '--port', '0']))\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", driver],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                assert proc.stdout is not None
+                try:
+                    banner = proc.stdout.readline().strip()
+                    base_url = banner.split("listening on ", 1)[1].split(" ", 1)[0]
+                    req_body = json.dumps({"scenario": "pr01", "kind": "spec", "source": "x"}).encode("utf-8")
+
+                    def _fire_request(url: str = base_url, data: bytes = req_body) -> None:
+                        with contextlib.suppress(Exception):
+                            _http_post_raw(f"{url}/api/grade", data, timeout=10.0)
+
+                    caller = threading.Thread(target=_fire_request, daemon=True)
+                    caller.start()
+                    deadline = time.monotonic() + 5.0
+                    while not started_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    assert started_file.exists(), f"Worker did not start before {sig.name}"
+                    proc.send_signal(sig)
+                    _, err = proc.communicate(timeout=15.0)
+                    caller.join(timeout=2.0)
+                    expected_rc = 0 if sig == signal.SIGINT else -sig
+                    assert proc.returncode == expected_rc, (sig.name, proc.returncode, err)
+                    assert cleaned_file.is_file(), f"Worker cleanup did not finish before {sig.name} exit"
+                    assert cleaned_file.read_text(encoding="utf-8") == "done"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5.0)
+
+    def test_background_close_drains_active_grader_cleanup(self) -> None:
+        bg_started = threading.Event()
+        bg_cleaned = threading.Event()
+
+        def _bg_grade(**_kwargs: object) -> SandboxGradeResult:
+            bg_started.set()
+            try:
+                time.sleep(0.6)
+            finally:
+                bg_cleaned.set()
+            return _make_fake_grade_result()
+
+        bg_server = GraderApiServer(host="127.0.0.1", port=0, max_concurrency=1)
+        bg_server.start_background()
+        try:
+            with mock.patch.object(api_mod, "grade_submission_in_sandbox", side_effect=_bg_grade):
+                caller = threading.Thread(
+                    target=lambda: _http_post_raw(
+                        f"{bg_server.base_url}/api/grade",
+                        json.dumps({"scenario": "pr01", "kind": "spec", "source": "x"}).encode("utf-8"),
+                        timeout=5.0,
+                    ),
+                    daemon=True,
+                )
+                caller.start()
+                assert bg_started.wait(timeout=3.0)
+                bg_server.close()
+                assert bg_cleaned.is_set(), "close() returned before active worker cleanup completed."
+                caller.join(timeout=2.0)
+        finally:
+            bg_server.close()
 
 
 class GraderApiAndStartersTests(unittest.TestCase):
@@ -288,6 +1025,91 @@ class CheckoutApp(CheckoutService):
         assert status == 200
         assert payload["ok"] is True, payload
         assert payload["passed"] is True, payload
+
+    def test_sigterm_aborts_and_removes_running_sandbox_container(self) -> None:
+        _, runtime_bin = detect_runtime()
+        # Preserve runner-assigned PROOFRIG_SANDBOX_RUN_ID so parent runner cleanup tracks this test too.
+        run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID", "").strip() or f"sigterm-{secrets.token_hex(6)}"
+        env = dict(os.environ, PROOFRIG_SANDBOX_RUN_ID=run_id)
+        hang_spec = "import time\ndef check(t):\n    time.sleep(60)\n    return False\n"
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "engine.cli", "serve", "--host", "127.0.0.1", "--port", "0"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        found_container: str | None = None
+        leaked_after_sigterm: str = ""
+        try:
+            banner = proc.stdout.readline().strip()
+            base_url = banner.split("listening on ", 1)[1].split(" ", 1)[0]
+            body = json.dumps({"scenario": "pr02", "kind": "spec", "source": hang_spec}).encode("utf-8")
+
+            def _fire() -> None:
+                with contextlib.suppress(Exception):
+                    _http_post_raw(f"{base_url}/api/grade", body, timeout=30.0)
+
+            caller = threading.Thread(target=_fire, daemon=True)
+            caller.start()
+
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                ps = subprocess.run(
+                    [
+                        runtime_bin,
+                        "ps",
+                        "-a",
+                        "--filter",
+                        f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                        "--format",
+                        "{{.Names}}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                names = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+                if names:
+                    found_container = names[0]
+                    break
+                time.sleep(0.1)
+
+            assert found_container is not None, "Expected real OCI sandbox container to start before SIGTERM."
+            t_sig = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            _, err = proc.communicate(timeout=15.0)
+            elapsed = time.monotonic() - t_sig
+            caller.join(timeout=2.0)
+            assert proc.returncode == -signal.SIGTERM, (proc.returncode, err)
+            assert elapsed < 10.0, f"SIGTERM abort took {elapsed:.2f}s instead of tearing down container promptly."
+
+            ps_after = subprocess.run(
+                [
+                    runtime_bin,
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                    "--format",
+                    "{{.Names}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            leaked_after_sigterm = ps_after.stdout.strip()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5.0)
+            # Always clean up any surviving labeled container after recording server behavior so failures never leak.
+            cleanup_labeled_containers(run_id, timeout_sec=5.0)
+
+        assert not leaked_after_sigterm, f"Container leaked after server SIGTERM: {leaked_after_sigterm}"
 
 
 if __name__ == "__main__":

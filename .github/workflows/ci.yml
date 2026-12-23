@@ -21,17 +21,14 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
-      - name: Install Python 3.12 and pinned tools
+          cache-dependency-glob: uv.lock
+      - name: Install Python 3.14 and locked dependencies
         run: |
-          uv python install 3.12
-          py_dir="$(dirname "$(uv python find 3.12)")"
-          echo "$py_dir" >> "$GITHUB_PATH"
-          uv tool install ruff==0.17.8
-          uv tool install ty==1.5.0
-      - name: Verify Python 3.12 interpreter and run Python checks
+          uv python install 3.14
+          uv sync --locked
+      - name: Verify Python 3.14 interpreter and run Python checks
         run: |
-          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
           ./scripts/check --python-only
 
   web:
@@ -67,16 +64,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
-      - name: Install Python 3.12
+          cache-dependency-glob: uv.lock
+      - name: Install Python 3.14 and locked dependencies
         run: |
-          uv python install 3.12
-          py_dir="$(dirname "$(uv python find 3.12)")"
-          echo "$py_dir" >> "$GITHUB_PATH"
-      - name: Verify Python 3.12 and pre-pull offline sandbox image
+          uv python install 3.14
+          uv sync --locked
+      - name: Verify Python 3.14 and pre-pull offline sandbox image
         run: |
-          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
-          python3 - <<'PY'
+          .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
+          .venv/bin/python - <<'PY'
           import subprocess
           from engine.sandbox import DEFAULT_IMAGE, detect_runtime
 

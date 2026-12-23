@@ -932,10 +932,10 @@ describe("Starter repository links and CLI workflow helpers", () => {
     expect(getStarterDownloadFilename("PR-02")).toBe("proofrig-pr02-starter.tar.gz");
 
     const cmd = getCliWorkflowCommand("PR-02", "claude", "http://127.0.0.1:8787");
-    expect(cmd).toContain("python3 -m engine.cli init pr02");
+    expect(cmd).toContain("uv run python -m engine.cli init pr02");
     expect(cmd).toContain("(cd proofrig-pr02 && python3 -m unittest discover -s tests -v)");
     expect(cmd).toContain(
-      "python3 -m engine.cli grade --scenario pr02 --kind fix --file proofrig-pr02/scheduler.py --server http://127.0.0.1:8787",
+      "uv run python -m engine.cli grade --scenario pr02 --kind fix --file proofrig-pr02/scheduler.py --server http://127.0.0.1:8787",
     );
     expect(cmd).not.toMatch(/^cd proofrig-pr02$/m);
     expect(cmd).not.toContain("static signal preview");

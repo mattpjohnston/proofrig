@@ -2,4 +2,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
-exec python3 scripts/run_sandbox_tests.py "$@"
+uv sync --locked --quiet
+exec .venv/bin/python scripts/run_sandbox_tests.py "$@"

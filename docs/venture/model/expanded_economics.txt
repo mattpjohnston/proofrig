@@ -1,0 +1,32 @@
+PROOFRIG EXPANDED UK FOUNDER ECONOMICS [HYPOTHESIS INPUTS] (MID-YEAR AVG COUNTS, RECURRING VS ONE-OFF, ENGLISH 2026/27 DIV TAX, FLAT 24% CGT)
+Assumptions: 100% AIA on CapEx, zero share base cost, NO BADR claimed, no external VC; one-off exclusive packs excluded from Recurring ARR.
+Scenario                               | Period    | FTE |  RecARR |  TotRev |   GM% |  EBITDA |     FCF | DivNet | PersCGT
+---------------------------------------------------------------------------------------------------------------------------
+Expanded Boutique (Base Y3, 6 FTE)     | Y3 (2029) |   6 | £ 0.75M | £ 0.67M | 84.1% | £-0.19M | £-0.27M | £0.00M | £ 0.00M
+Expanded Boutique (Base Y5, 10 FTE)    | Y5 (2031) |  10 | £ 3.31M | £ 3.17M | 89.9% | £ 1.45M | £ 0.92M | £0.44M | £ 3.74M
+Expanded Scale (Y5, 16 FTE)            | Y5 Scale  |  16 | £ 5.90M | £ 5.52M | 90.6% | £ 2.64M | £ 1.70M | £0.79M | £ 8.16M
+Stress: -2 Lab Licenses -1 Excl Pack   | Y5 Lab-   |  10 | £ 3.15M | £ 2.95M | 89.5% | £ 1.24M | £ 0.80M | £0.38M | £ 3.21M
+Stress: Lab-Only (No Ent, 8 FTE)       | Y5 LabO   |   8 | £ 0.95M | £ 1.40M | 83.4% | £ 0.08M | £-0.00M | £0.00M | £ 0.20M
+Bear: Slow Conversion (Y5, 6 FTE)      | Y5 Bear   |   6 | £ 0.86M | £ 0.83M | 83.2% | £-0.07M | £-0.12M | £0.00M | £ 0.00M
+Bear: Bootstrapped (Y5, 3 FTE)         | Y5 Bear3  |   3 | £ 0.86M | £ 0.83M | 83.2% | £ 0.27M | £ 0.15M | £0.07M | £ 0.72M
+
+REVENUE SPLIT, PACK COGS, NAMED CONTRACT LOSS, AND RECURRING-ONLY (ZERO EXCLUSIVE PACKS):
+Period    |  RecRev |  1-Off | PackCOGS | TopLoss DivNet | RecOnly EBITDA | RecOnly DivNet | RecOnly CGT
+--------------------------------------------------------------------------------------------------------
+Y3 (2029) | £  550k | £ 120k | £    73k | £0.00M/yr     | £-0.31M        | £0.00M/yr     | £ 0.00M
+Y5 (2031) | £ 2749k | £ 420k | £   163k | £0.40M/yr     | £ 1.05M        | £0.30M/yr     | £ 2.71M
+Y5 Scale  | £ 4922k | £ 600k | £   242k | £0.75M/yr     | £ 2.07M        | £0.60M/yr     | £ 6.40M
+Y5 Lab-   | £ 2669k | £ 280k | £   163k | £0.34M/yr     | £ 0.98M        | £0.29M/yr     | £ 2.52M
+Y5 LabO   | £  844k | £ 560k | £   163k | £0.00M/yr     | £-0.45M        | £0.00M/yr     | £ 0.00M
+Y5 Bear   | £  713k | £ 120k | £    90k | £0.00M/yr     | £-0.19M        | £0.00M/yr     | £ 0.00M
+Y5 Bear3  | £  713k | £ 120k | £    90k | £0.04M/yr     | £ 0.16M        | £0.03M/yr     | £ 0.42M
+
+RECURRING-ONLY BREAK-EVENS (10 FTEs, ZERO EXCLUSIVE PACKS, FIXED PAYROLL & PACK COGS):
+  Closing RecARR for £1.00M/yr DivNet:   £6.05M (Recognized £5.05M, EBITDA £3.16M)
+  Closing RecARR for £10.0M PersCGT:     £6.09M (Recognized £5.08M, EBITDA £3.18M)
+
+COMPARISON VS PRESERVED ORIGINAL MODEL (docs/venture/model/economics.py, closing-count basis):
+  Original Y5 Base (25 FTE, B2C+£15k Team): £8.80M ARR | 78.9% GM | £3.32M EBITDA | £1.05M DivNet | £10.25M PersCGT
+  Original Y5 PLG BYOP (12 FTE, £5k Team):  £6.16M ARR | 89.5% GM | £3.88M EBITDA | £1.29M DivNet | £11.96M PersCGT
+  Expanded Y5 Scale (16 FTE, mid-yr avg):   £5.90M RecARR (£5.52M TotRev) | 90.6% GM | £2.64M EBITDA | £0.79M DivNet | £8.16M PersCGT
+  Tax taper spot-check (£120k salary + £6,097 div -> net cash): £3,034 (vs £3,698 flat 39.35% naive formula)

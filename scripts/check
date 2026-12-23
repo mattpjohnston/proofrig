@@ -172,6 +172,7 @@ run_policy_and_static_python() {
 
   python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
   python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
+  python3 docs/venture/model/expanded_economics.py | diff -u docs/venture/model/expanded_economics.txt -
 
   python3 - <<'PY'
 import csv

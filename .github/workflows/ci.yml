@@ -73,15 +73,21 @@ jobs:
         run: |
           .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
           .venv/bin/python - <<'PY'
+          import os
           import subprocess
-          from engine.sandbox import DEFAULT_IMAGE, detect_runtime
+          from engine.sandbox import DEFAULT_IMAGE, detect_runtime, inspect_image_digest
 
-          _, runtime_bin = detect_runtime()
+          runtime_name, runtime_bin = detect_runtime()
           mirror = "mirror.gcr.io/library/python:3.14-slim"
           if subprocess.run([runtime_bin, "pull", mirror], check=False).returncode == 0:
               subprocess.run([runtime_bin, "tag", mirror, DEFAULT_IMAGE], check=True)
           else:
               subprocess.run([runtime_bin, "pull", DEFAULT_IMAGE], check=True)
+          digest, err, _ = inspect_image_digest(DEFAULT_IMAGE, runtime_name)
+          assert digest and err is None, (runtime_name, digest, err)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"PROOFRIG_CONTAINER_RUNTIME={runtime_name}\n")
+          print(f"Preloaded {DEFAULT_IMAGE} ({digest}) on {runtime_name}")
           PY
       - name: Run disjoint OCI sandbox and Grader API contract suite
         env:

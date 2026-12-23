@@ -1,19 +1,19 @@
 # ProofRig
 
-The flight simulator for engineers who build and operate production systems with AI agents.
+The independent proving ground for AI software engineering.
 
-ProofRig pairs brownfield systems failures with server-side mutation-graded invariant checks. An AI agent proposes a plausible fix with passing unit tests. The engineer inspects recorded probes and traces, writes invariants that must hold, commands a local coding agent (BYOP with Claude Code, Codex, or Cursor), and submits against withheld fault and crash-restart schedules inside an offline container runner.
+Engineers, AI agents, and engineering organisations use ProofRig to demonstrate that software survives realistic production failures that ordinary tests miss. This checkout ships **ProofRig Learn** (interactive browser arena, BYOP CLI, local Litestar/Uvicorn Grader HTTP API, and `--network=none` OCI sandbox runner across `PR-01..03`, using a preloaded image; `--pull=never` enforcement is planned in Step 1). Planned expansions (**ProofRig Eval**, **ProofRig Enterprise**, and the gated **Environment Factory** 20-fix validation) are documented in [docs/venture/brief.md](docs/venture/brief.md), [docs/venture/architecture.md](docs/venture/architecture.md), [docs/venture/roadmap.md](docs/venture/roadmap.md), [docs/venture/research-release-1.md](docs/venture/research-release-1.md), and [docs/venture/environment-factory-validation.md](docs/venture/environment-factory-validation.md).
 
 ## Repository layout
 
 - `engine/pr01_checkout/` contains the runnable `PR-01` checkout service (bounded SQLite pool, localhost Stripe HTTP mock, 8 defective mutants `M0..M7`, 2 valid durable architectures `V1_outbox` and `V2_async_saga`, 3 schedules including `crash_restart`, single-invariant ablations, and zero-leakage starter exporter `starter.py`).
-- `engine/pr02_llm_batcher/` contains the runnable `PR-02` LLM inference batcher and paged KV-cache scheduler (shared prefix-cache refcounting, early EOS stops against over-declared `max_tokens`, 11 defective mutants `M0..M10`, 2 valid architectures `V1_preemptive_recompute_batcher` and `V2_kv_swap_offload_batcher`, 3 schedules, 6 single-invariant ablations, and zero-leakage starter exporter `starter.py`).
+- `engine/pr02_llm_batcher/` contains the runnable `PR-02` LLM inference batcher and paged KV-cache scheduler (shared prefix-cache refcounting, early EOS stops against over-declared `max_tokens`, 11 defective mutants `M0..M10`, 2 valid architectures `V1_preemptive_recompute_batcher` and `V2_kv_swap_offload_batcher`, 3 schedules, 6 single-invariant ablations, and starter exporter `starter.py`; `verify_zero_leakage()` is an outstanding pre-release requirement).
 - `engine/pr03_checkpoint_fanout/` contains the runnable `PR-03` bandwidth-constrained distributed checkpoint fan-out engine (real on-disk 16-chunk SHA-256 transfers, bounded memory and FD accounting, 8 defective mutants `M0..M7`, 2 valid architectures `V1_pipelined_tree_atomic` and `V2_bitfield_swarm_atomic`, 3 schedules, 5 single-invariant ablations, authenticated inode provenance across restarts, and zero-leakage starter exporter `starter.py`).
-- `engine/sandbox/` contains the OCI-neutral offline container grader (`podman` and `docker`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `python:3.14-slim`) with black-box contract tests in `tests/test_sandbox_runner.py`.
-- `engine/api.py` and `engine/cli.py` provide the local Litestar/Uvicorn Grader HTTP API (`serve`) and BYOP CLI (`init`, `grade`, `serve`) serving deterministic runnable starter `.tar.gz` archives and offline container grading, verified in `tests/test_api_and_starters.py`.
+- `engine/sandbox/` contains the OCI-neutral offline container grader (`podman` and `docker`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `python:3.14-slim`) with black-box contract tests in `tests/test_sandbox_runner.py`. Offline execution requires a preloaded image. Step 1 adds `--pull=never` to prevent automatic downloads.
+- `engine/api.py` and `engine/cli.py` provide the local Litestar/Uvicorn Grader HTTP API (`serve`) and BYOP CLI (`init`, `grade`, `serve`) serving deterministic runnable starter `.tar.gz` archives and `--network=none` container grading (with a preloaded image), verified in `tests/test_api_and_starters.py`.
 - `scenarios/` contains the v1 launch trio specifications (`PR-01`, `PR-02`, `PR-03`).
-- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, deterministic replay UI, self-hosted Instrument Sans and Paper Mono fonts, progressive starter repo download (`/api/starter/<slug>`), and live offline container grading against the local Grader API (`PROOFRIG_GRADER_URL`, default `http://127.0.0.1:8787`).
-- `docs/venture/` contains the venture brief, competitive evidence, build plan, Gate 0 audit (`audits/`), append-only `experiments/ledger.tsv`, and deterministic UK founder economics models (`model/`).
+- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, incident-first replay UI, self-hosted Instrument Sans and Paper Mono fonts, progressive starter repo download (`/api/starter/<slug>`), and live offline container grading via `src/server/grade-submission.ts` against the local Grader API (`PROOFRIG_GRADER_URL`, default `http://127.0.0.1:8787`).
+- `docs/venture/` contains the canonical strategy docs (`brief.md`, `evidence.md`, `architecture.md`, `roadmap.md`, `research-release-1.md`, `environment-factory-validation.md`), Gate 0 audit (`audits/`), append-only `experiments/ledger.tsv`, and deterministic UK founder economics models (`model/`).
 
 ## Local workflow
 
@@ -40,7 +40,7 @@ Run the repository check from the root:
 ./scripts/check
 ```
 
-Run the full offline OCI container, API, starter, and CLI E2E suite across `PR-01`, `PR-02`, and `PR-03` (requires `podman` or `docker` with `python:3.14-slim`):
+Run the full offline OCI container, API, starter, and CLI E2E suite across `PR-01`, `PR-02`, and `PR-03` (requires `podman` or `docker` with a preloaded `python:3.14-slim` image for offline execution):
 
 ```sh
 ./scripts/test-sandbox

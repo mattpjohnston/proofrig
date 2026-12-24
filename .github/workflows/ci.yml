@@ -47,12 +47,21 @@ jobs:
       - name: Install web dependencies
         run: pnpm --dir apps/web install --frozen-lockfile
       - name: Cache Playwright headless shell
+        id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
-      - name: Ensure Chromium headless shell and OS deps
-        run: pnpm --dir apps/web exec playwright install --with-deps --only-shell chromium
+      - name: Install Chromium headless shell
+        id: playwright-install
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 2
+        continue-on-error: true
+        run: pnpm --dir apps/web exec playwright install --only-shell chromium
+      - name: Retry Chromium headless shell install
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && steps.playwright-install.outcome == 'failure'
+        timeout-minutes: 2
+        run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
       - name: Run web lint, unit, build, and Playwright journeys
         run: ./scripts/check --web-only
 
@@ -96,7 +105,7 @@ jobs:
 
   check:
     name: check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [python, web, sandbox]
     if: always()
     steps:

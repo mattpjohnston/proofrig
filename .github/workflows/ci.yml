@@ -13,6 +13,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  hygiene:
+    name: hygiene
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run pinned gitleaks secret scan
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks dir . --no-banner --redact
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Run Python hygiene checks
+        run: |
+          set -euo pipefail
+          uv python install 3.14
+          uvx --python 3.14 vulture engine tests docs/venture/model --min-confidence 80
+          uvx --python 3.14 deptry .
+          uv export --frozen --no-dev --no-emit-project --output-file /tmp/proofrig-reqs.txt
+          uvx --python 3.14 pip-audit -r /tmp/proofrig-reqs.txt --no-deps --disable-pip
+
   python:
     name: python
     runs-on: ubuntu-latest
@@ -64,6 +92,12 @@ jobs:
         run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
       - name: Run web lint, unit, build, and Playwright journeys
         run: ./scripts/check --web-only
+      - name: Run web dead-code, audit, and bundle-size checks
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/web run knip
+          pnpm --dir apps/web audit --prod --audit-level=high
+          ./scripts/check-bundle-size
 
   sandbox:
     name: sandbox
@@ -106,15 +140,16 @@ jobs:
   check:
     name: check
     runs-on: ubuntu-slim
-    needs: [python, web, sandbox]
+    needs: [hygiene, python, web, sandbox]
     if: always()
     steps:
       - name: Verify all CI lanes succeeded
         run: |
-          if [[ "${{ needs.python.result }}" != "success" \
+          if [[ "${{ needs.hygiene.result }}" != "success" \
+             || "${{ needs.python.result }}" != "success" \
              || "${{ needs.web.result }}" != "success" \
              || "${{ needs.sandbox.result }}" != "success" ]]; then
-            echo "CI lane failed: python=${{ needs.python.result }} web=${{ needs.web.result }} sandbox=${{ needs.sandbox.result }}" >&2
+            echo "CI lane failed: hygiene=${{ needs.hygiene.result }} python=${{ needs.python.result }} web=${{ needs.web.result }} sandbox=${{ needs.sandbox.result }}" >&2
             exit 1
           fi
           echo "All ProofRig CI lanes passed."

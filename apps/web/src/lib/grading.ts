@@ -34,7 +34,7 @@ export interface ParsedUnifiedDiff {
 
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/;
 
-export function parseHunkHeader(line: string): DiffHunkHeader | null {
+function parseHunkHeader(line: string): DiffHunkHeader | null {
   const match = HUNK_HEADER_RE.exec(line);
   if (!match) {
     return null;
@@ -58,7 +58,7 @@ export function parseHunkHeader(line: string): DiffHunkHeader | null {
   return { oldStart, oldCount, newStart, newCount };
 }
 
-export function validateStructuredDiffLines(diffLines: readonly DiffLine[], label: string): string[] {
+function validateStructuredDiffLines(diffLines: readonly DiffLine[], label: string): string[] {
   const issues: string[] = [];
   let activeHeader: DiffHunkHeader | null = null;
   let seenOld = 0;

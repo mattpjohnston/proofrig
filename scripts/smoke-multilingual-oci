@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+IMAGE="${PROOFRIG_SANDBOX_IMAGE:-docker.io/library/python:3.14-slim}"
+
+if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+else
+  PYTHON_BIN="python3"
+fi
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "ERROR: go toolchain is required on PATH for scripts/smoke-multilingual-oci." >&2
+  exit 1
+fi
+
+TMP_ROOT="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+GO_SRC_DIR="${TMP_ROOT}/go_src"
+GO_WORK_DIR="${TMP_ROOT}/go_work"
+POSIX_WORK_DIR="${TMP_ROOT}/posix_work"
+mkdir -p "$GO_SRC_DIR" "$GO_WORK_DIR" "$POSIX_WORK_DIR"
+
+cat >"${GO_SRC_DIR}/go.mod" <<'EOF'
+module example.invalid/proofrigsmoke
+
+go 1.22
+EOF
+
+cat >"${GO_SRC_DIR}/ledger.go" <<'EOF'
+package proofrigsmoke
+
+import "strings"
+
+func NormalizeSlug(raw string) string {
+	cleaned := strings.TrimSpace(strings.ToLower(raw))
+	return strings.ReplaceAll(cleaned, " ", "-")
+}
+EOF
+
+cat >"${GO_SRC_DIR}/ledger_test.go" <<'EOF'
+package proofrigsmoke
+
+import "testing"
+
+func TestNormalizeSlug(t *testing.T) {
+	if got := NormalizeSlug("  ProofRig Alpha "); got != "proofrig-alpha" {
+		t.Fatalf("unexpected slug: %q", got)
+	}
+}
+
+func TestNormalizeSlugTable(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "ascii", in: "Core Engine", want: "core-engine"},
+		{name: "trimmed", in: "\tOffline OCI\n", want: "offline-oci"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeSlug(tc.in); got != tc.want {
+				t.Fatalf("NormalizeSlug(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOptionalSkippedCheck(t *testing.T) {
+	t.Skip("optional skipped check for parser verification")
+}
+EOF
+
+TARGET_GOARCH="$(go env GOARCH)"
+(
+  cd "$GO_SRC_DIR"
+  CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_GOARCH" \
+    go test -trimpath -c -o "${GO_WORK_DIR}/suite.test" .
+)
+chmod 0755 "${GO_WORK_DIR}/suite.test"
+
+cat >"${POSIX_WORK_DIR}/suite.sh" <<'EOF'
+#!/bin/sh
+set -eu
+
+printf 'TAP version 13\n'
+printf '1..3\n'
+
+if [ "$(printf '%s' 'offline-oci' | wc -c | tr -d ' ')" -eq 11 ]; then
+  printf 'ok 1 - byte count matches\n'
+else
+  printf 'not ok 1 - byte count mismatch\n'
+  exit 1
+fi
+
+if ! touch /work/readonly-escape 2>/dev/null; then
+  printf 'ok 2 - /work is read-only\n'
+else
+  printf 'not ok 2 - /work unexpectedly writable\n'
+  exit 1
+fi
+
+printf 'ok 3 - optional capability # SKIP not needed in smoke test\n'
+EOF
+chmod 0755 "${POSIX_WORK_DIR}/suite.sh"
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+"$PYTHON_BIN" - "$IMAGE" "$GO_WORK_DIR" "$POSIX_WORK_DIR" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from engine.sandbox.multilingual import MultilingualSuiteConfig, run_suite_in_offline_oci
+
+image = sys.argv[1]
+go_dir = Path(sys.argv[2])
+posix_dir = Path(sys.argv[3])
+
+go_res = run_suite_in_offline_oci(
+    MultilingualSuiteConfig(
+        ecosystem="go",
+        image=image,
+        command=("/work/suite.test", "-test.v"),
+        timeout_sec=30.0,
+    ),
+    go_dir,
+)
+posix_res = run_suite_in_offline_oci(
+    MultilingualSuiteConfig(
+        ecosystem="posix",
+        image=image,
+        command=("/bin/sh", "/work/suite.sh"),
+        timeout_sec=30.0,
+    ),
+    posix_dir,
+)
+
+for label, res, expected_parser, expected_counts in (
+    ("go", go_res, "go", (3, 0, 1, 4)),
+    ("posix", posix_res, "tap", (2, 0, 1, 3)),
+):
+    if not res.ok or not res.passed or res.image_missing or res.cleanup_failed:
+        raise SystemExit(
+            f"FAIL [{label}] ok={res.ok} passed={res.passed} rc={res.exit_code} "
+            f"error={res.error!r} stderr={res.stderr_tail!r}"
+        )
+    if not res.oci_image_digest or "sha256:" not in res.oci_image_digest:
+        raise SystemExit(f"FAIL [{label}] missing resolved oci_image_digest: {res.oci_image_digest!r}")
+    if res.summary is None:
+        raise SystemExit(f"FAIL [{label}] parser returned None; stdout={res.stdout_tail!r}")
+    actual_counts = (res.summary.passed, res.summary.failed, res.summary.skipped, res.summary.total)
+    if res.summary.parser != expected_parser or actual_counts != expected_counts:
+        raise SystemExit(
+            f"FAIL [{label}] unexpected summary: {res.summary} (expected parser={expected_parser}, counts={expected_counts})"
+        )
+    print(
+        json.dumps(
+            {
+                "fixture": label,
+                "runtime": res.runtime,
+                "image": res.image,
+                "oci_image_digest": res.oci_image_digest,
+                "exit_code": res.exit_code,
+                "wall_time_ms": res.wall_time_ms,
+                "summary": {
+                    "parser": res.summary.parser,
+                    "passed": res.summary.passed,
+                    "failed": res.summary.failed,
+                    "skipped": res.summary.skipped,
+                    "total": res.summary.total,
+                },
+            },
+            sort_keys=True,
+        )
+    )
+PY

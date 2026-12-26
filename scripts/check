@@ -216,7 +216,9 @@ PY
     tests.test_distribution.DistributionContractTests \
     tests.test_isolated_verifier.IsolatedVerifierContractTests \
     tests.test_harbor_adapter.HarborAdapterContractTests \
-    tests.test_inspect_adapter.InspectAdapterContractTests
+    tests.test_inspect_adapter.InspectAdapterContractTests \
+    tests.test_multilingual_sandbox.MultilingualSandboxContractTests \
+    tests.test_factory_scoring.FactoryScoringContractTests
 }
 
 run_web_lane() {

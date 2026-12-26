@@ -1,0 +1,1065 @@
+"""Contract and live offline OCI E2E tests for the multilingual sandbox runner."""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from unittest import mock
+
+from engine.sandbox import DEFAULT_IMAGE, SandboxConfig, SandboxValidationError, detect_runtime, resolve_image_digest
+from engine.sandbox import multilingual as ml
+from engine.sandbox.multilingual import (
+    CacheMount,
+    MultilingualSuiteConfig,
+    ParsedTestSummary,
+    _ContainerRunCapture,
+    _decode_stream_sink,
+    _read_bounded_tail_and_tap,
+    _StreamCapture,
+    build_multilingual_container_args,
+    build_runtime_process_env,
+    parse_cargo_test_output,
+    parse_go_test_output,
+    parse_node_test_output,
+    parse_pytest_output,
+    parse_tap_output,
+    parse_test_output,
+    parse_unittest_output,
+    run_suite_in_offline_oci,
+)
+from engine.sandbox.runtime import MAX_OUTPUT_BYTES
+
+
+def _capture_from_bytes(stdout: bytes, stderr: bytes = b"", *, exit_code: int = 0) -> _ContainerRunCapture:
+    out_sink: list[_StreamCapture] = []
+    err_sink: list[_StreamCapture] = []
+    _read_bounded_tail_and_tap(io.BytesIO(stdout), MAX_OUTPUT_BYTES, out_sink)
+    _read_bounded_tail_and_tap(io.BytesIO(stderr), MAX_OUTPUT_BYTES, err_sink)
+    raw_out, out_trunc, out_tap = _decode_stream_sink(out_sink)
+    raw_err, err_trunc, err_tap = _decode_stream_sink(err_sink)
+    return _ContainerRunCapture(
+        timed_out=False,
+        cancelled=False,
+        exit_code=exit_code,
+        raw_stdout=raw_out,
+        out_truncated=out_trunc,
+        stdout_tap_summary=out_tap,
+        raw_stderr=raw_err,
+        err_truncated=err_trunc,
+        stderr_tap_summary=err_tap,
+        cleanup_failed=False,
+    )
+
+
+def _expect_validation_error(fn: Callable[[], object], detail: str) -> None:
+    try:
+        fn()
+    except SandboxValidationError:
+        return
+    raise AssertionError(f"Expected SandboxValidationError: {detail}")
+
+
+class MultilingualSandboxContractTests(unittest.TestCase):
+    """Fast pure-Python parser, validation, hardening-arg, and host-env isolation tests."""
+
+    def test_pytest_parser_counts_passed_failed_errors_skipped_xfail_and_no_tests(self) -> None:
+        out_mixed = (
+            "collected 18 items\n"
+            "\x1b[31m=== 2 failed, 1 error, 10 passed, 2 skipped, 1 xfailed, 1 xpassed, 3 deselected, "
+            "4 warnings in 1.42s ===\x1b[0m\n"
+        )
+        summary = parse_pytest_output(out_mixed)
+        assert summary == ParsedTestSummary(passed=11, failed=3, skipped=3, total=17, parser="pytest")
+
+        out_pass = "12 passed in 0.19s\n"
+        assert parse_pytest_output(out_pass) == ParsedTestSummary(
+            passed=12, failed=0, skipped=0, total=12, parser="pytest"
+        )
+
+        out_empty = "=== no tests ran in 0.01s ===\n"
+        assert parse_pytest_output(out_empty) == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="pytest"
+        )
+        assert parse_pytest_output("plain log without summary") is None
+
+    def test_unittest_parser_counts_ok_failed_skipped_and_setup_errors(self) -> None:
+        stderr_ok = (
+            "....s.\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 6 tests in 0.012s\n\n"
+            "OK (skipped=1, expected failures=1)\n"
+        )
+        assert parse_unittest_output("", stderr_ok) == ParsedTestSummary(
+            passed=4, failed=0, skipped=2, total=6, parser="unittest"
+        )
+
+        stderr_fail = (
+            "F.E.s\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 5 tests in 0.025s\n\n"
+            "FAILED (failures=1, errors=1, skipped=1, unexpected successes=1)\n"
+        )
+        assert parse_unittest_output("", stderr_fail) == ParsedTestSummary(
+            passed=1, failed=3, skipped=1, total=5, parser="unittest"
+        )
+
+        stderr_setup_err = "Ran 0 tests in 0.001s\n\nFAILED (errors=1)\n"
+        assert parse_unittest_output("", stderr_setup_err) == ParsedTestSummary(
+            passed=0, failed=1, skipped=0, total=1, parser="unittest"
+        )
+
+        stderr_zero = "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n"
+        assert parse_unittest_output("", stderr_zero) == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="unittest"
+        )
+        assert parse_unittest_output("not unittest output") is None
+
+    def test_cargo_test_parser_sums_multiple_suites_and_ignores_filtered(self) -> None:
+        cargo_out = (
+            "running 5 tests\n"
+            "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.01s\n"
+            "running 3 tests\n"
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            "   Doc-tests demo\n"
+            "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s\n"
+        )
+        assert parse_cargo_test_output(cargo_out) == ParsedTestSummary(
+            passed=9, failed=1, skipped=2, total=12, parser="cargo"
+        )
+        assert parse_cargo_test_output("error[E0308]: mismatched types\n") is None
+
+    def test_go_test_parser_deduplicates_subtests_handles_parent_failure_and_panics(self) -> None:
+        go_out = (
+            "=== RUN   TestFlat\n"
+            "--- PASS: TestFlat (0.00s)\n"
+            "=== RUN   TestTable\n"
+            "=== RUN   TestTable/case_a\n"
+            "=== RUN   TestTable/case_b\n"
+            "--- FAIL: TestTable (0.00s)\n"
+            "    --- PASS: TestTable/case_a (0.00s)\n"
+            "    --- FAIL: TestTable/case_b (0.00s)\n"
+            "=== RUN   TestSkipped\n"
+            "--- SKIP: TestSkipped (0.00s)\n"
+            "FAIL\n"
+            "=== RUN   TestParentOnlyFail\n"
+            "=== RUN   TestParentOnlyFail/sub_ok\n"
+            "--- FAIL: TestParentOnlyFail (0.00s)\n"
+            "    --- PASS: TestParentOnlyFail/sub_ok (0.00s)\n"
+            "=== RUN   TestPanicsBeforeDone\n"
+            "panic: boom\n"
+            "FAIL\texample.invalid/pkg2\t0.01s\n"
+        )
+        # Leaves: TestFlat(P), TestTable/case_a(P), TestTable/case_b(F), TestSkipped(S),
+        # TestParentOnlyFail/sub_ok(P), TestParentOnlyFail(parent-only F), TestPanicsBeforeDone(unfinished F).
+        assert parse_go_test_output(go_out) == ParsedTestSummary(passed=3, failed=3, skipped=1, total=7, parser="go")
+        assert parse_go_test_output("testing: warning: no tests to run\nPASS\n") == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="go"
+        )
+        assert parse_go_test_output("not go output") is None
+
+    def test_node_test_parser_handles_spec_and_tap_reporters_and_cancelled_todo(self) -> None:
+        spec_out = (
+            "\u2139 tests 7\n"
+            "\u2139 suites 2\n"
+            "\u2139 pass 4\n"
+            "\u2139 fail 1\n"
+            "\u2139 cancelled 1\n"
+            "\u2139 skipped 1\n"
+            "\u2139 todo 0\n"
+            "\u2139 duration_ms 14.2\n"
+        )
+        assert parse_node_test_output(spec_out) == ParsedTestSummary(
+            passed=4, failed=2, skipped=1, total=7, parser="node"
+        )
+
+        tap_out = (
+            "TAP version 13\nok 1 - adds\n1..1\n# tests 3\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 1\n"
+        )
+        assert parse_node_test_output(tap_out) == ParsedTestSummary(
+            passed=1, failed=0, skipped=2, total=3, parser="node"
+        )
+        assert parse_node_test_output("no summary lines") is None
+
+    def test_tap_v13_parser_handles_skip_todo_bailout_and_missing_planned_tests(self) -> None:
+        tap_full = (
+            "TAP version 13\n"
+            "1..5\n"
+            "ok 1 - parses header\n"
+            "not ok 2 - checksum check\n"
+            "ok 3 - optional feature # SKIP unavailable\n"
+            "not ok 4 - known edge case # TODO follow-up\n"
+            "ok 5 - drains cleanly\n"
+        )
+        assert parse_tap_output(tap_full) == ParsedTestSummary(passed=2, failed=1, skipped=2, total=5, parser="tap")
+
+        tap_truncated = "TAP version 13\n1..5\nok 1 - step one\nok 2 - step two\n"
+        assert parse_tap_output(tap_truncated) == ParsedTestSummary(
+            passed=2, failed=3, skipped=0, total=5, parser="tap"
+        )
+
+        tap_bail = "TAP version 13\nok 1 - ok\nBail out! database unavailable\n"
+        assert parse_tap_output(tap_bail) == ParsedTestSummary(passed=1, failed=1, skipped=0, total=2, parser="tap")
+
+        assert parse_tap_output("1..0 # SKIP all disabled\n") == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="tap"
+        )
+        assert parse_tap_output("ordinary output") is None
+
+    def test_parse_test_output_dispatch_and_parser_hint_override(self) -> None:
+        ut_err = "Ran 3 tests in 0.002s\n\nOK\n"
+        assert parse_test_output("python", "", ut_err) == ParsedTestSummary(
+            passed=3, failed=0, skipped=0, total=3, parser="unittest"
+        )
+        assert parse_test_output(
+            "rust", "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        ) == ParsedTestSummary(passed=2, failed=0, skipped=0, total=2, parser="cargo")
+        assert parse_test_output("node", "TAP version 13\n1..2\nok 1\nok 2\n") == ParsedTestSummary(
+            passed=2, failed=0, skipped=0, total=2, parser="tap"
+        )
+        assert parse_test_output("posix", "1 passed in 0.01s\n", parser_hint="pytest") == ParsedTestSummary(
+            passed=1, failed=0, skipped=0, total=1, parser="pytest"
+        )
+
+    def test_config_and_workspace_validation_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-val-") as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir()
+
+            bad_configs = (
+                MultilingualSuiteConfig(ecosystem="posix", command=()),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "bad\x00arg")),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), image="--privileged"),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), timeout_sec=float("nan")),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), cleanup_timeout_sec=0.0),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), memory_limit="--bad"),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), cpus="0"),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), pids_limit=0),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), workdir="/etc"),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), workdir="/work/../etc"),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), env={"BAD KEY": "1"}),
+                MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), env={"OK_KEY": "a\x00b"}),
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    command=("/bin/true",),
+                    cache_mounts=(
+                        CacheMount(host_path=cache_dir, container_path="/cache/a"),
+                        CacheMount(host_path=cache_dir, container_path="/cache/a"),
+                    ),
+                ),
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    command=("/bin/true",),
+                    cache_mounts=(CacheMount(host_path=Path(tmp) / "missing", container_path="/cache/a"),),
+                ),
+            )
+            for cfg in bad_configs:
+                _expect_validation_error(lambda c=cfg: run_suite_in_offline_oci(c, ws), repr(cfg))
+
+            for bad_target in ("relative/path", "/", "/work", "/work/sub", "/tmp", "/cache/../etc", "/cache:ro"):
+                _expect_validation_error(
+                    lambda t=bad_target: CacheMount(host_path=cache_dir, container_path=t),
+                    repr(bad_target),
+                )
+
+            sym_ws = Path(tmp) / "sym_ws"
+            sym_ws.symlink_to(ws)
+            _expect_validation_error(
+                lambda: run_suite_in_offline_oci(
+                    MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",)), sym_ws
+                ),
+                "symlink workspace_dir",
+            )
+
+            (ws / "escape_link").symlink_to("/etc/passwd")
+            _expect_validation_error(
+                lambda: run_suite_in_offline_oci(
+                    MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",)), ws
+                ),
+                "symlink inside workspace_dir",
+            )
+
+    def test_build_container_args_hardening_selinux_writable_and_host_env_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-args-") as tmp:
+            stage = Path(tmp) / "stage"
+            stage.mkdir()
+            cache = Path(tmp) / "cargo-cache"
+            cache.mkdir()
+
+            cfg = MultilingualSuiteConfig(
+                ecosystem="rust",
+                image="docker.io/library/python:3.14-slim",
+                command=("cargo", "test"),
+                writable_workspace=False,
+                workdir="/work/crates/core",
+                env={
+                    "HOME": "/tmp/custom-home",
+                    "XDG_CACHE_HOME": "/cache/xdg",
+                    "CARGO_TERM_COLOR": "never",
+                },
+                cache_mounts=(CacheMount(host_path=cache, container_path="/cache/cargo"),),
+            )
+            args = build_multilingual_container_args(
+                "/usr/bin/podman",
+                container_name="proofrig-ml-test",
+                stage_dir=stage,
+                image=cfg.image,
+                config=cfg,
+                selinux_enforcing=True,
+                run_id="run-123",
+            )
+            assert "--pull=never" in args
+            assert "--read-only" in args
+            assert "--network" in args
+            assert args[args.index("--network") + 1] == "none"
+            assert "--cap-drop" in args
+            assert args[args.index("--cap-drop") + 1] == "ALL"
+            assert "--security-opt" in args
+            assert args[args.index("--security-opt") + 1] == "no-new-privileges:true"
+            assert "--user" in args
+            assert args[args.index("--user") + 1] == "65534:65534"
+            assert f"{stage}:/work:ro,Z" in args
+            # Shared dependency caches must use `:ro,z` (never `:ro,Z`) under enforcing SELinux.
+            assert f"{cache.resolve()}:/cache/cargo:ro,z" in args
+            assert f"{cache.resolve()}:/cache/cargo:ro,Z" not in args
+            assert args[args.index("-w") + 1] == "/work/crates/core"
+            assert "HOME=/tmp/custom-home" in args
+            assert "XDG_CACHE_HOME=/cache/xdg" in args
+            assert "CARGO_TERM_COLOR" in args
+            assert args[-3:] == [cfg.image, "cargo", "test"]
+
+            rw_cfg = MultilingualSuiteConfig(
+                ecosystem="go",
+                image=cfg.image,
+                command=("/work/suite.test", "-test.v"),
+                writable_workspace=True,
+            )
+            rw_args = build_multilingual_container_args(
+                "/usr/bin/podman",
+                container_name="proofrig-ml-rw",
+                stage_dir=stage,
+                image=rw_cfg.image,
+                config=rw_cfg,
+                selinux_enforcing=False,
+            )
+            assert f"{stage}:/work:rw" in rw_args
+            assert "--read-only" in rw_args
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": "/home/host-user",
+                    "TMPDIR": "/var/tmp/host-tmp",
+                    "XDG_RUNTIME_DIR": "/run/user/1000",
+                    "XDG_DATA_HOME": "/home/host-user/.local/share",
+                    "XDG_CONFIG_HOME": "/home/host-user/.config",
+                    "XDG_CACHE_HOME": "/home/host-user/.cache",
+                },
+                clear=False,
+            ):
+                proc_env = build_runtime_process_env(cfg.env)
+                assert proc_env["HOME"] == "/home/host-user"
+                assert proc_env["TMPDIR"] == "/var/tmp/host-tmp"
+                assert proc_env["XDG_RUNTIME_DIR"] == "/run/user/1000"
+                assert proc_env["XDG_DATA_HOME"] == "/home/host-user/.local/share"
+                assert proc_env["XDG_CONFIG_HOME"] == "/home/host-user/.config"
+                assert proc_env["XDG_CACHE_HOME"] == "/home/host-user/.cache"
+                assert proc_env["CARGO_TERM_COLOR"] == "never"
+
+    def test_summary_failure_fails_verdict_even_when_exit_code_is_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-mock-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "a" * 64
+                ),
+                mock.patch.object(
+                    ml,
+                    "_execute_multilingual_container",
+                    return_value=_capture_from_bytes(b"TAP version 13\n1..2\nok 1\nnot ok 2\n"),
+                ),
+            ):
+                res = run_suite_in_offline_oci(cfg, ws)
+            assert res.ok is True
+            assert res.exit_code == 0
+            assert res.passed is False
+            assert res.summary == ParsedTestSummary(passed=1, failed=1, skipped=0, total=2, parser="tap")
+            assert res.error is not None
+            assert "failing test" in res.error
+
+    def test_truncated_large_passing_tap_stream_stays_passing_and_marks_truncated(self) -> None:
+        # Build a >512 KiB passing TAP stream ending with trailing plan `1..5000`.
+        padding = "x" * 100
+        full_tap = "".join(f"ok {i} - case {i} {padding}\n" for i in range(1, 5001)) + "1..5000\n"
+        raw_bytes = full_tap.encode("utf-8")
+        assert len(raw_bytes) > MAX_OUTPUT_BYTES
+
+        capture = _capture_from_bytes(raw_bytes)
+        assert capture.out_truncated is True
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-tap-trunc-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/big.sh"))
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "b" * 64
+                ),
+                mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+            ):
+                res = run_suite_in_offline_oci(cfg, ws)
+
+        assert res.ok is True
+        assert res.passed is True
+        assert res.stdout_truncated is True
+        assert res.summary == ParsedTestSummary(
+            passed=5000, failed=0, skipped=0, total=5000, parser="tap", truncated=True
+        )
+
+        # Truncated TAP stream with an observed failure or Bail out! still reports failure.
+        failed_summary = parse_tap_output("ok 4999 - good\nnot ok 5000 - broken\n1..5000\n", truncated=True)
+        assert failed_summary == ParsedTestSummary(passed=1, failed=1, skipped=0, total=2, parser="tap", truncated=True)
+        bail_summary = parse_tap_output("ok 4999 - good\nBail out! fatal\n", truncated=True)
+        assert bail_summary == ParsedTestSummary(passed=1, failed=1, skipped=0, total=2, parser="tap", truncated=True)
+
+    def test_truncated_tap_stream_preserves_early_failure_bailout_and_missing_plan_on_exit_zero(self) -> None:
+        padding = "x" * 100
+        early_fail_tap = (
+            "TAP version 13\n"
+            "1..5001\n"
+            "not ok 1 - early failure\n" + "".join(f"ok {i} - case {i} {padding}\n" for i in range(2, 5002))
+        ).encode("utf-8")
+        assert len(early_fail_tap) > MAX_OUTPUT_BYTES
+
+        early_bail_tap = (
+            "TAP version 13\n"
+            "Bail out! early abort\n" + "".join(f"ok {i} - case {i} {padding}\n" for i in range(1, 5001))
+        ).encode("utf-8")
+        assert len(early_bail_tap) > MAX_OUTPUT_BYTES
+
+        missing_plan_tap = (
+            "TAP version 13\n1..5005\n" + "".join(f"ok {i} - case {i} {padding}\n" for i in range(1, 5001))
+        ).encode("utf-8")
+        assert len(missing_plan_tap) > MAX_OUTPUT_BYTES
+
+        overflow_fail_tap = (
+            b"TAP version 13\n1..2\nnot ok 1 - " + b"z" * 70_000 + b"\nok 2 - fine\n" + (b"y" * 100 + b"\n") * 6_000
+        )
+        assert len(overflow_fail_tap) > MAX_OUTPUT_BYTES
+
+        overflow_missing_plan_tap = (
+            b"TAP version 13\n1..10\nok 1 - one\nok 2 - two\nok 3 - three\n# " + b"d" * 70_000 + b"\n"
+        )
+
+        cases = (
+            (
+                early_fail_tap,
+                b"",
+                ParsedTestSummary(passed=5000, failed=1, skipped=0, total=5001, parser="tap", truncated=True),
+            ),
+            (
+                early_bail_tap,
+                b"",
+                ParsedTestSummary(passed=5000, failed=1, skipped=0, total=5001, parser="tap", truncated=True),
+            ),
+            (
+                missing_plan_tap,
+                b"",
+                ParsedTestSummary(passed=5000, failed=5, skipped=0, total=5005, parser="tap", truncated=True),
+            ),
+            (
+                overflow_fail_tap,
+                b"",
+                ParsedTestSummary(passed=1, failed=1, skipped=0, total=2, parser="tap", truncated=True),
+            ),
+            (
+                overflow_missing_plan_tap,
+                b"",
+                ParsedTestSummary(passed=3, failed=7, skipped=0, total=10, parser="tap", truncated=True),
+            ),
+            (
+                b"non-tap stdout\n",
+                early_fail_tap,
+                ParsedTestSummary(passed=5000, failed=1, skipped=0, total=5001, parser="tap", truncated=True),
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-tap-early-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/big_fail.sh"))
+            for stdout_bytes, stderr_bytes, expected in cases:
+                capture = _capture_from_bytes(stdout_bytes, stderr_bytes, exit_code=0)
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(
+                        ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "f" * 64
+                    ),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    res = run_suite_in_offline_oci(cfg, ws)
+                assert res.ok is True
+                assert res.exit_code == 0
+                assert res.passed is False, res
+                assert res.summary == expected, res
+                assert res.error is not None
+                assert f"{expected.failed} failing test" in res.error
+
+    def test_stderr_truncation_does_not_mask_missing_planned_tap_tests_on_complete_stdout(self) -> None:
+        # Complete stdout with `1..10` and only `ok 1..3` (7 missing), while stderr exceeds 512 KiB.
+        incomplete_stdout = b"TAP version 13\n1..10\nok 1 - one\nok 2 - two\nok 3 - three\n"
+        noisy_stderr_bytes = b"debug log line from harness\n" * 25_000
+        assert len(noisy_stderr_bytes) > MAX_OUTPUT_BYTES
+        capture = _capture_from_bytes(incomplete_stdout, noisy_stderr_bytes, exit_code=0)
+        assert capture.err_truncated is True
+        assert capture.out_truncated is False
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-tap-errtrunc-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/short.sh"))
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "e" * 64
+                ),
+                mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+            ):
+                res = run_suite_in_offline_oci(cfg, ws)
+
+        assert res.ok is True
+        assert res.exit_code == 0
+        assert res.stderr_truncated is True
+        assert res.stdout_truncated is False
+        assert res.summary == ParsedTestSummary(passed=3, failed=7, skipped=0, total=10, parser="tap", truncated=False)
+        assert res.passed is False
+        assert res.error is not None
+        assert "7 failing test" in res.error
+
+        # Conversely, when TAP falls back to stderr, stderr's own truncation flag governs parsing.
+        stderr_tap = parse_tap_output(
+            "non-tap stdout\n",
+            "ok 4999 - stderr tap\nok 5000 - stderr tap\n1..5000\n",
+            truncated=False,
+            stderr_truncated=True,
+        )
+        assert stderr_tap == ParsedTestSummary(passed=2, failed=0, skipped=0, total=2, parser="tap", truncated=True)
+
+    def test_stage_cleanup_docker_fallback_and_unrecoverable_cleanup_sets_cleanup_failed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-clean-") as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            cfg = MultilingualSuiteConfig(
+                ecosystem="posix",
+                command=("/bin/true",),
+                writable_workspace=True,
+            )
+
+            # 1. Docker fallback path runs root cleanup container on PermissionError and succeeds.
+            seen_cleanup_cmds: list[list[str]] = []
+            real_rmtree = shutil.rmtree
+            rmtree_calls = 0
+
+            def _fail_once_rmtree(path: Path | str) -> None:
+                nonlocal rmtree_calls
+                rmtree_calls += 1
+                if rmtree_calls == 1:
+                    raise PermissionError("subuid owned subdir")
+                real_rmtree(path)
+
+            def _fake_cleanup_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_cleanup_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("docker", "/usr/bin/docker")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "c" * 64
+                ),
+                mock.patch.object(ml, "is_selinux_enforcing", return_value=False),
+                mock.patch.object(
+                    ml,
+                    "_execute_multilingual_container",
+                    return_value=_capture_from_bytes(b"TAP version 13\n1..1\nok 1\n"),
+                ),
+                mock.patch.object(ml.shutil, "rmtree", side_effect=_fail_once_rmtree),
+                mock.patch.object(ml.subprocess, "run", side_effect=_fake_cleanup_run),
+            ):
+                res_docker = run_suite_in_offline_oci(cfg, ws)
+
+            assert res_docker.ok is True
+            assert res_docker.passed is True
+            assert res_docker.cleanup_failed is False
+            assert len(seen_cleanup_cmds) == 1
+            cleanup_cmd = seen_cleanup_cmds[0]
+            assert cleanup_cmd[:7] == ["/usr/bin/docker", "run", "--rm", "--network", "none", "--pull=never", "--user"]
+            assert cleanup_cmd[7] == "0:0"
+
+            # 2. Unrecoverable rmtree failure never raises PermissionError; sets cleanup_failed=True.
+            captured_dirs: list[Path] = []
+            real_mkdtemp = tempfile.mkdtemp
+
+            def _capture_mkdtemp(prefix: str = "tmp") -> str:
+                created = real_mkdtemp(prefix=prefix)
+                captured_dirs.append(Path(created))
+                return created
+
+            try:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("docker", "/usr/bin/docker")),
+                    mock.patch.object(
+                        ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "d" * 64
+                    ),
+                    mock.patch.object(ml.tempfile, "mkdtemp", side_effect=_capture_mkdtemp),
+                    mock.patch.object(
+                        ml,
+                        "_execute_multilingual_container",
+                        return_value=_capture_from_bytes(b"TAP version 13\n1..1\nok 1\n"),
+                    ),
+                    mock.patch.object(ml.shutil, "rmtree", side_effect=PermissionError("still stuck")),
+                    mock.patch.object(
+                        ml.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(["docker"], 1, "", "failed"),
+                    ),
+                ):
+                    res_stuck = run_suite_in_offline_oci(cfg, ws)
+                assert res_stuck.cleanup_failed is True
+                assert res_stuck.ok is False
+                assert res_stuck.passed is False
+            finally:
+                for leftover in captured_dirs:
+                    if leftover.exists():
+                        real_rmtree(leftover)
+
+
+class MultilingualSandboxContainerE2ETests(unittest.TestCase):
+    """Live offline OCI container E2E tests using ONLY preloaded `python:3.14-slim` and ZERO Python guest code."""
+
+    def test_posix_sh_tap_passing_and_failing_suites_and_digest_logging(self) -> None:
+        runtime_name, _ = detect_runtime()
+        expected_digest = resolve_image_digest(DEFAULT_IMAGE)
+        assert expected_digest is not None
+        assert "sha256:" in expected_digest
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-sh-") as tmp:
+            ws = Path(tmp)
+            pass_script = ws / "pass_suite.sh"
+            pass_script.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "printf 'TAP version 13\\n'\n"
+                "printf '1..3\\n'\n"
+                "printf 'ok 1 - arithmetic check\\n'\n"
+                "printf 'ok 2 - string match\\n'\n"
+                "printf 'ok 3 - optional check # SKIP not enabled\\n'\n",
+                encoding="utf-8",
+            )
+            pass_script.chmod(0o755)
+
+            fail_script = ws / "fail_suite.sh"
+            fail_script.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "printf 'TAP version 13\\n'\n"
+                "printf '1..3\\n'\n"
+                "printf 'ok 1 - baseline\\n'\n"
+                "printf 'not ok 2 - boundary mismatch\\n'\n"
+                "printf 'not ok 3 - invariant broken\\n'\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fail_script.chmod(0o755)
+
+            pass_res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/pass_suite.sh"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert pass_res.runtime == runtime_name
+            assert pass_res.ok is True, pass_res
+            assert pass_res.passed is True, pass_res
+            assert pass_res.exit_code == 0
+            assert pass_res.timed_out is False
+            assert pass_res.cleanup_failed is False
+            assert pass_res.image_missing is False
+            assert pass_res.oci_image_digest == expected_digest
+            assert pass_res.summary == ParsedTestSummary(passed=2, failed=0, skipped=1, total=3, parser="tap")
+
+            fail_res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/fail_suite.sh"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert fail_res.ok is True, fail_res
+            assert fail_res.passed is False, fail_res
+            assert fail_res.exit_code == 1
+            assert fail_res.oci_image_digest == expected_digest
+            assert fail_res.summary == ParsedTestSummary(passed=1, failed=2, skipped=0, total=3, parser="tap")
+
+    def test_perl_non_python_tap_passing_and_failing_suites(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-perl-") as tmp:
+            ws = Path(tmp)
+            perl_pass = ws / "suite_pass.pl"
+            perl_pass.write_text(
+                "use strict;\n"
+                "use warnings;\n"
+                'print "TAP version 13\\n1..4\\n";\n'
+                "my @vals = (2 + 2 == 4, 'proofrig' =~ /^proof/, length('offline') == 7);\n"
+                "for my $i (0 .. $#vals) {\n"
+                "    my $n = $i + 1;\n"
+                '    print(($vals[$i] ? "ok $n" : "not ok $n") . " - check $n\\n");\n'
+                "}\n"
+                'print "ok 4 - deferred check # SKIP optional\\n";\n'
+                "exit 0;\n",
+                encoding="utf-8",
+            )
+            perl_fail = ws / "suite_fail.pl"
+            perl_fail.write_text(
+                "use strict;\n"
+                "use warnings;\n"
+                'print "TAP version 13\\n1..3\\n";\n'
+                'print "ok 1 - check one\\n";\n'
+                'print "not ok 2 - expected 42 got 41\\n";\n'
+                'print "ok 3 - check three\\n";\n'
+                "exit 1;\n",
+                encoding="utf-8",
+            )
+
+            res_pass = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("perl", "/work/suite_pass.pl"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert res_pass.ok is True, res_pass
+            assert res_pass.passed is True, res_pass
+            assert res_pass.oci_image_digest is not None
+            assert "sha256:" in res_pass.oci_image_digest
+            assert res_pass.summary == ParsedTestSummary(passed=3, failed=0, skipped=1, total=4, parser="tap")
+
+            res_fail = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("perl", "/work/suite_fail.pl"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert res_fail.ok is True, res_fail
+            assert res_fail.passed is False, res_fail
+            assert res_fail.exit_code == 1
+            assert res_fail.summary == ParsedTestSummary(passed=2, failed=1, skipped=0, total=3, parser="tap")
+
+    def test_network_none_blocks_outbound_tcp_without_python_guest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-net-") as tmp:
+            ws = Path(tmp)
+            net_probe = ws / "net_probe.sh"
+            net_probe.write_text(
+                "#!/bin/bash\n"
+                "set -u\n"
+                "printf 'TAP version 13\\n1..2\\n'\n"
+                "if timeout 1 bash -c 'exec 3<>/dev/tcp/1.1.1.1/80' 2>/dev/null; then\n"
+                "  printf 'not ok 1 - bash tcp escaped network=none\\n'\n"
+                "  exit 1\n"
+                "else\n"
+                "  printf 'ok 1 - bash outbound tcp blocked\\n'\n"
+                "fi\n"
+                'if perl -MSocket -e \'socket(my $s, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or exit 2; '
+                'my $ok = connect($s, sockaddr_in(80, inet_aton("1.1.1.1"))); exit($ok ? 0 : 1);\' 2>/dev/null; then\n'
+                "  printf 'not ok 2 - perl tcp escaped network=none\\n'\n"
+                "  exit 1\n"
+                "else\n"
+                "  printf 'ok 2 - perl outbound tcp blocked\\n'\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            net_probe.chmod(0o755)
+
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/bash", "/work/net_probe.sh"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert res.ok is True, res
+            assert res.passed is True, res
+            assert res.summary == ParsedTestSummary(passed=2, failed=0, skipped=0, total=2, parser="tap")
+
+    def test_readonly_work_rejects_writes_and_writable_copy_protects_caller_workspace(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-ro-") as tmp:
+            ws = Path(tmp) / "caller_ws"
+            ws.mkdir(mode=0o700)
+            orig = ws / "fixture.txt"
+            orig.write_text("immutable-content\n", encoding="utf-8")
+
+            ro_script = ws / "check_ro.sh"
+            ro_script.write_text(
+                "#!/bin/sh\n"
+                "set -u\n"
+                "printf 'TAP version 13\\n1..3\\n'\n"
+                "if touch /work/escape.txt 2>/dev/null; then\n"
+                "  printf 'not ok 1 - /work was writable\\n'; exit 1\n"
+                "else\n"
+                "  printf 'ok 1 - /work rejects writes\\n'\n"
+                "fi\n"
+                "if touch /etc/escape.txt 2>/dev/null; then\n"
+                "  printf 'not ok 2 - /etc was writable\\n'; exit 1\n"
+                "else\n"
+                "  printf 'ok 2 - /etc rejects writes\\n'\n"
+                "fi\n"
+                "if printf 'scratch\\n' > /tmp/ok.txt && [ \"$(cat /tmp/ok.txt)\" = 'scratch' ]; then\n"
+                "  printf 'ok 3 - /tmp tmpfs writable\\n'\n"
+                "else\n"
+                "  printf 'not ok 3 - /tmp not writable\\n'; exit 1\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            ro_script.chmod(0o755)
+
+            ro_res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/check_ro.sh"),
+                    writable_workspace=False,
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert ro_res.ok is True, ro_res
+            assert ro_res.passed is True, ro_res
+            assert ro_res.summary == ParsedTestSummary(passed=3, failed=0, skipped=0, total=3, parser="tap")
+
+            rw_script = ws / "check_rw_copy.sh"
+            rw_script.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "printf 'generated-in-copy\\n' > /work/ephemeral.txt\n"
+                "printf 'mutated\\n' > /work/fixture.txt\n"
+                "printf 'TAP version 13\\n1..1\\nok 1 - isolated writable copy succeeded\\n'\n",
+                encoding="utf-8",
+            )
+            rw_script.chmod(0o755)
+
+            rw_res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/check_rw_copy.sh"),
+                    writable_workspace=True,
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert rw_res.ok is True, rw_res
+            assert rw_res.passed is True, rw_res
+            assert rw_res.summary == ParsedTestSummary(passed=1, failed=0, skipped=0, total=1, parser="tap")
+            assert not (ws / "ephemeral.txt").exists()
+            assert orig.read_text(encoding="utf-8") == "immutable-content\n"
+            assert stat.S_IMODE(ws.stat().st_mode) == 0o700
+
+    def test_writable_workspace_nested_subdirs_created_by_uid_65534_clean_up_without_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-nested-") as tmp:
+            ws = Path(tmp) / "caller_ws"
+            ws.mkdir()
+            (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
+            script = ws / "build_nested.sh"
+            script.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "mkdir -p /work/target/debug/deps\n"
+                "touch /work/target/debug/out.bin /work/target/debug/.stamp\n"
+                "printf 'TAP version 13\\n1..1\\nok 1 - nested build artifacts created\\n'\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+
+            created_stages: list[Path] = []
+            real_mkdtemp = tempfile.mkdtemp
+
+            def _record_mkdtemp(prefix: str = "tmp") -> str:
+                created = real_mkdtemp(prefix=prefix)
+                created_stages.append(Path(created))
+                return created
+
+            with mock.patch.object(ml.tempfile, "mkdtemp", side_effect=_record_mkdtemp):
+                res = run_suite_in_offline_oci(
+                    MultilingualSuiteConfig(
+                        ecosystem="posix",
+                        image=DEFAULT_IMAGE,
+                        command=("/bin/sh", "/work/build_nested.sh"),
+                        writable_workspace=True,
+                        timeout_sec=20.0,
+                    ),
+                    ws,
+                )
+
+            assert res.ok is True, res
+            assert res.passed is True, res
+            assert res.cleanup_failed is False, res
+            assert res.summary == ParsedTestSummary(passed=1, failed=0, skipped=0, total=1, parser="tap")
+            assert len(created_stages) == 1
+            assert not created_stages[0].exists(), f"Staging dir leaked: {created_stages[0]}"
+            assert not (ws / "target").exists()
+
+    def test_readonly_cache_mount_is_readable_and_rejects_writes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-cache-") as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            cache = root / "cache"
+            cache.mkdir(mode=0o755)
+            index_file = cache / "index.txt"
+            index_file.write_text("cached-artifact-v1\n", encoding="utf-8")
+            index_file.chmod(0o644)
+
+            probe = ws / "cache_probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -u\n"
+                "printf 'TAP version 13\\n1..2\\n'\n"
+                "if [ \"$(cat /cache/deps/index.txt)\" = 'cached-artifact-v1' ]; then\n"
+                "  printf 'ok 1 - cache mount readable\\n'\n"
+                "else\n"
+                "  printf 'not ok 1 - cache mount unreadable\\n'; exit 1\n"
+                "fi\n"
+                "if touch /cache/deps/poison.txt 2>/dev/null; then\n"
+                "  printf 'not ok 2 - cache mount writable\\n'; exit 1\n"
+                "else\n"
+                "  printf 'ok 2 - cache mount read-only\\n'\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/cache_probe.sh"),
+                    cache_mounts=(CacheMount(host_path=cache, container_path="/cache/deps"),),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert res.ok is True, res
+            assert res.passed is True, res
+            assert res.summary == ParsedTestSummary(passed=2, failed=0, skipped=0, total=2, parser="tap")
+            assert not (cache / "poison.txt").exists()
+
+    def test_pull_never_returns_image_missing_on_unpulled_image(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-missing-") as tmp:
+            ws = Path(tmp)
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image="docker.io/library/proofrig-unpulled-multilingual-fixture:0.0.0",
+                    command=("/bin/true",),
+                    timeout_sec=15.0,
+                ),
+                ws,
+            )
+            assert res.ok is False
+            assert res.passed is False
+            assert res.image_missing is True, res
+            assert res.oci_image_digest is None
+            assert res.cleanup_failed is False
+            assert res.error is not None
+            assert "--pull=never" in res.error
+
+    def test_timeout_kills_and_removes_container_cleanly(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-hang-") as tmp:
+            ws = Path(tmp)
+            hang_script = ws / "hang.sh"
+            hang_script.write_text("#!/bin/sh\necho ML_HANG_STARTED >&2\nsleep 30\n", encoding="utf-8")
+            hang_script.chmod(0o755)
+
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "/work/hang.sh"),
+                    timeout_sec=2.0,
+                    cleanup_timeout_sec=4.0,
+                ),
+                ws,
+            )
+            assert res.ok is False
+            assert res.passed is False
+            assert res.timed_out is True
+            assert res.cleanup_failed is False
+            assert "ML_HANG_STARTED" in res.stderr_tail
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            assert res.container_name not in ps.stdout.splitlines()
+
+    def test_live_truncated_tap_stream_catches_early_not_ok_on_exit_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-tap-live-") as tmp:
+            ws = Path(tmp)
+            perl_script = ws / "early_fail_big.pl"
+            perl_script.write_text(
+                "use strict;\n"
+                "use warnings;\n"
+                'my $pad = "x" x 120;\n'
+                'print "TAP version 13\\n1..5001\\nnot ok 1 - early failure\\n";\n'
+                'for my $i (2 .. 5001) { print "ok $i - case $i $pad\\n"; }\n'
+                "exit 0;\n",
+                encoding="utf-8",
+            )
+
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("perl", "/work/early_fail_big.pl"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert res.ok is True, res
+            assert res.exit_code == 0
+            assert res.stdout_truncated is True
+            assert res.passed is False, res
+            assert res.summary == ParsedTestSummary(
+                passed=5000, failed=1, skipped=0, total=5001, parser="tap", truncated=True
+            )
+            assert res.error is not None
+            assert "1 failing test" in res.error
+
+    def test_sandbox_config_type_exported_for_runtime_compatibility(self) -> None:
+        # Sanity check that runtime SandboxConfig defaults remain aligned with multilingual runner.
+        assert SandboxConfig().image == DEFAULT_IMAGE
+
+
+if __name__ == "__main__":
+    unittest.main()

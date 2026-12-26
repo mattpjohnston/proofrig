@@ -47,6 +47,8 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_isolated_verifier",
     "tests.test_harbor_adapter",
     "tests.test_inspect_adapter",
+    "tests.test_multilingual_sandbox",
+    "tests.test_factory_scoring",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
@@ -59,6 +61,8 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_isolated_verifier.IsolatedVerifierContractTests",
     "tests.test_harbor_adapter.HarborAdapterContractTests",
     "tests.test_inspect_adapter.InspectAdapterContractTests",
+    "tests.test_multilingual_sandbox.MultilingualSandboxContractTests",
+    "tests.test_factory_scoring.FactoryScoringContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",
@@ -69,6 +73,7 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_isolated_verifier.IsolatedVerifierContainerE2ETests",
     "tests.test_harbor_adapter.HarborAdapterContainerE2ETests",
     "tests.test_inspect_adapter.InspectAdapterContainerE2ETests",
+    "tests.test_multilingual_sandbox.MultilingualSandboxContainerE2ETests",
 )
 # OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)
 # because CI runners lack the optional `oap` CLI. Run explicitly when `oap` is installed:

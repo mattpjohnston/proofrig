@@ -1,4 +1,4 @@
-"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `harbor`, `serve`)."""
+"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `harbor`, `inspect`, `serve`)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from engine.eval_runner import (
     summarize_eval_records,
 )
 from engine.harbor_adapter import add_harbor_subparser, run_harbor_cli
+from engine.inspect_adapter import add_inspect_subparser, run_inspect_cli
 from engine.oap_scorer import add_oap_score_subparser, run_oap_score_cli
 from engine.pack import (
     _export_and_verify_starter,
@@ -366,6 +367,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_eval_subparser(sub)
     add_oap_score_subparser(sub)
     add_harbor_subparser(sub)
+    add_inspect_subparser(sub)
 
     p_serve = sub.add_parser("serve", help="Run the local ProofRig Grader HTTP API.")
     p_serve.add_argument("--host", default=DEFAULT_HOST)
@@ -416,6 +418,7 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         "eval": _cmd_eval,
         "oap-score": run_oap_score_cli,
         "harbor": run_harbor_cli,
+        "inspect": run_inspect_cli,
     }
     handler = dispatch.get(args.command, _cmd_serve)
     return handler(args)

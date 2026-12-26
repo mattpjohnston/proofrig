@@ -7,7 +7,9 @@ export default {
     compatibilityFlags: ["nodejs_compat"],
     entrypoint: "@tanstack/react-start/server-entry",
     env: {
-      PROOFRIG_GRADER_URL: { type: "secret" },
+      PROOFRIG_GRADER_URL: {
+        type: "secret",
+      },
     },
     observability: {
       enabled: false,

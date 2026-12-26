@@ -215,7 +215,8 @@ PY
     tests.test_release1_preflight.Release1PreflightFastTests \
     tests.test_distribution.DistributionContractTests \
     tests.test_isolated_verifier.IsolatedVerifierContractTests \
-    tests.test_harbor_adapter.HarborAdapterContractTests
+    tests.test_harbor_adapter.HarborAdapterContractTests \
+    tests.test_inspect_adapter.InspectAdapterContractTests
 }
 
 run_web_lane() {

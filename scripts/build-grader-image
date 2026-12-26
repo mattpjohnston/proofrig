@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CALLER_PWD="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+IMAGE_NAME="${PROOFRIG_GRADER_IMAGE_NAME:-proofrig-grader}"
+TAG="local"
+BASE_IMAGE="${PROOFRIG_BASE_IMAGE:-docker.io/library/python:3.14-slim}"
+DIGEST_OUT_RAW=""
+PULL_BASE=0
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/build-grader-image [--tag <tag>] [--image <name>] [--base-image <ref>] [--digest-out <file>] [--pull-base]
+
+Build the hardened ProofRig offline OCI grader image from
+packaging/grader.Containerfile, extract its immutable sha256 digest, and verify
+Python 3.14 execution under --network=none --read-only --cap-drop=ALL --pull=never.
+
+Environment:
+  PROOFRIG_CONTAINER_RUNTIME   Container runtime: auto (default), podman, or docker.
+  PROOFRIG_BASE_IMAGE          Base image override (default: docker.io/library/python:3.14-slim).
+  PROOFRIG_GRADER_IMAGE_NAME   Target image repository (default: proofrig-grader).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tag)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: --tag requires a value." >&2
+        exit 64
+      fi
+      TAG="$2"
+      shift 2
+      ;;
+    --image)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: --image requires a value." >&2
+        exit 64
+      fi
+      IMAGE_NAME="$2"
+      shift 2
+      ;;
+    --base-image)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: --base-image requires a value." >&2
+        exit 64
+      fi
+      BASE_IMAGE="$2"
+      shift 2
+      ;;
+    --digest-out)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: --digest-out requires a value." >&2
+        exit 64
+      fi
+      DIGEST_OUT_RAW="$2"
+      shift 2
+      ;;
+    --pull-base)
+      PULL_BASE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+validate_ref_part() {
+  local label="$1"
+  local value="$2"
+  if [[ -z "$value" || "$value" == -* || ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$ ]]; then
+    echo "ERROR: invalid ${label}: ${value}" >&2
+    exit 2
+  fi
+}
+
+validate_ref_part "image name" "$IMAGE_NAME"
+validate_ref_part "tag" "$TAG"
+validate_ref_part "base image" "$BASE_IMAGE"
+
+DIGEST_OUT=""
+if [[ -n "$DIGEST_OUT_RAW" ]]; then
+  if [[ "$DIGEST_OUT_RAW" = /* ]]; then
+    DIGEST_OUT="$DIGEST_OUT_RAW"
+  else
+    DIGEST_OUT="${CALLER_PWD}/${DIGEST_OUT_RAW}"
+  fi
+fi
+
+detect_runtime() {
+  local choice="${PROOFRIG_CONTAINER_RUNTIME:-auto}"
+  choice="$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')"
+  case "$choice" in
+    podman|docker)
+      if ! command -v "$choice" >/dev/null 2>&1; then
+        echo "ERROR: requested container runtime '${choice}' was not found on PATH." >&2
+        exit 2
+      fi
+      RUNTIME_NAME="$choice"
+      RUNTIME_BIN="$(command -v "$choice")"
+      ;;
+    auto)
+      local candidate
+      for candidate in podman docker; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+          if "$candidate" ps -n 1 -q >/dev/null 2>&1; then
+            RUNTIME_NAME="$candidate"
+            RUNTIME_BIN="$(command -v "$candidate")"
+            return 0
+          fi
+        fi
+      done
+      echo "ERROR: no operational container runtime found on PATH (checked: podman, docker)." >&2
+      exit 2
+      ;;
+    *)
+      echo "ERROR: unsupported PROOFRIG_CONTAINER_RUNTIME='${choice}' (expected auto, podman, or docker)." >&2
+      exit 2
+      ;;
+  esac
+}
+
+detect_runtime
+
+CONTAINERFILE="${REPO_ROOT}/packaging/grader.Containerfile"
+if [[ ! -f "$CONTAINERFILE" ]]; then
+  echo "ERROR: missing ${CONTAINERFILE}." >&2
+  exit 1
+fi
+
+if [[ "$PULL_BASE" -eq 0 ]]; then
+  if ! "$RUNTIME_BIN" image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+    echo "ERROR: base image '${BASE_IMAGE}' is not available locally in ${RUNTIME_NAME}. Preload it or pass --pull-base." >&2
+    exit 2
+  fi
+fi
+
+IMAGE_REF="${IMAGE_NAME}:${TAG}"
+SOURCE_REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
+SOURCE_CREATED="$(git -C "$REPO_ROOT" log -1 --format=%cI 2>/dev/null || echo "1970-01-01T00:00:00Z")"
+
+# Use an empty build context so the runtime never archives .venv or node_modules.
+BUILD_CTX="$(mktemp -d "${TMPDIR:-/tmp}/proofrig-grader-ctx.XXXXXX")"
+cleanup() {
+  rm -rf "$BUILD_CTX"
+}
+trap cleanup EXIT
+
+BUILD_ARGS=(
+  build
+  --network=none
+  -f "$CONTAINERFILE"
+  --build-arg "BASE_IMAGE=${BASE_IMAGE}"
+  --build-arg "SOURCE_VERSION=${TAG}"
+  --build-arg "SOURCE_REVISION=${SOURCE_REVISION}"
+  --build-arg "SOURCE_CREATED=${SOURCE_CREATED}"
+  -t "$IMAGE_REF"
+)
+
+if [[ "$RUNTIME_NAME" == "podman" ]]; then
+  if [[ "$PULL_BASE" -eq 1 ]]; then
+    BUILD_ARGS+=(--pull=missing)
+  else
+    BUILD_ARGS+=(--pull=never)
+  fi
+else
+  BUILD_ARGS+=(--progress=plain)
+  if [[ "$PULL_BASE" -eq 1 ]]; then
+    BUILD_ARGS+=(--pull=true)
+  else
+    BUILD_ARGS+=(--pull=false)
+  fi
+fi
+
+BUILD_ARGS+=("$BUILD_CTX")
+
+echo "Building ${IMAGE_REF} with ${RUNTIME_NAME} (base=${BASE_IMAGE})..." >&2
+"$RUNTIME_BIN" "${BUILD_ARGS[@]}" >&2
+
+RAW_ID="$("$RUNTIME_BIN" image inspect --format '{{.Id}}' "$IMAGE_REF" | tr -d '[:space:]')"
+if [[ -z "$RAW_ID" ]]; then
+  echo "ERROR: could not inspect image ID for ${IMAGE_REF}." >&2
+  exit 1
+fi
+if [[ "$RAW_ID" == sha256:* ]]; then
+  IMAGE_DIGEST="$RAW_ID"
+else
+  IMAGE_DIGEST="sha256:${RAW_ID}"
+fi
+if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "ERROR: unexpected image digest format: ${IMAGE_DIGEST}" >&2
+  exit 1
+fi
+
+VERIFY_SCRIPT='
+import os
+import pathlib
+import sys
+
+assert sys.version_info[:2] == (3, 14), f"Expected Python 3.14, got {sys.version}"
+assert os.geteuid() != 0, f"Expected non-root UID, got {os.geteuid()}"
+assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1", "PYTHONDONTWRITEBYTECODE must be 1"
+
+probe = pathlib.Path("/tmp/proofrig-verify.tmp")
+probe.write_text("ok", encoding="utf-8")
+assert probe.read_text(encoding="utf-8") == "ok"
+probe.unlink()
+
+try:
+    pathlib.Path("/work/should-fail").write_text("no", encoding="utf-8")
+except OSError:
+    pass
+else:
+    raise AssertionError("Root filesystem /work was unexpectedly writable under --read-only")
+
+print(f"verified python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro} uid={os.geteuid()}")
+'
+
+echo "Verifying ${IMAGE_REF} under --network=none --read-only --cap-drop=ALL --pull=never..." >&2
+"$RUNTIME_BIN" run --rm \
+  --pull=never \
+  --network=none \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges:true \
+  --pids-limit 64 \
+  --memory 256m \
+  "$IMAGE_REF" \
+  python3 -I -B -c "$VERIFY_SCRIPT" >&2
+
+# Also verify compatibility with engine/sandbox/runtime.py's explicit --user 65534:65534 execution.
+"$RUNTIME_BIN" run --rm \
+  --pull=never \
+  --network=none \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges:true \
+  --pids-limit 64 \
+  --memory 256m \
+  --user 65534:65534 \
+  "$IMAGE_REF" \
+  python3 -I -B -c "$VERIFY_SCRIPT" >&2
+
+if [[ -n "$DIGEST_OUT" ]]; then
+  mkdir -p "$(dirname "$DIGEST_OUT")"
+  printf '%s\n' "$IMAGE_DIGEST" > "$DIGEST_OUT"
+fi
+
+printf '%s %s\n' "$IMAGE_REF" "$IMAGE_DIGEST"

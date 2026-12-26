@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WEB_DIR="${REPO_ROOT}/apps/web"
+
+SKIP_BUILD=0
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/check-web-deploy [--skip-build]
+
+Validate Cloudflare Workers deployment readiness for apps/web without touching
+any live Cloudflare account:
+  1. Check config parity between apps/web/wrangler.jsonc and
+     apps/web/cloudflare.config.ts.
+  2. Build apps/web with pnpm (unless --skip-build is passed).
+  3. Verify Build Output v1 server bundle, client assets, worker config parity,
+     and self-hosted font files plus OFL licenses.
+  4. Run an isolated, credential-free `cf deploy --dry-run --prebuilt` check.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+for cmd in node pnpm python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: required tool '${cmd}' was not found on PATH." >&2
+    exit 1
+  fi
+done
+
+cd "$REPO_ROOT"
+
+if [[ ! -d "${WEB_DIR}/node_modules" ]]; then
+  echo "ERROR: apps/web/node_modules is missing; run 'pnpm --dir apps/web install --frozen-lockfile' first." >&2
+  exit 1
+fi
+
+echo "1. Checking wrangler.jsonc and cloudflare.config.ts parity..."
+CF_CONFIG_JSON="$(node -e 'import(process.argv[1]).then((m) => process.stdout.write(JSON.stringify(m.default)))' "${WEB_DIR}/cloudflare.config.ts")"
+
+python3 - "${WEB_DIR}/wrangler.jsonc" "$CF_CONFIG_JSON" "${WEB_DIR}/package.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+wrangler_path = Path(sys.argv[1])
+cf_config = json.loads(sys.argv[2])
+pkg_json = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+
+
+def strip_jsonc(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+
+    text = "".join(out)
+    # Remove trailing commas before } or ] outside strings.
+    cleaned: list[str] = []
+    in_str = False
+    escaped = False
+    i = 0
+    m = len(text)
+    while i < m:
+        ch = text[i]
+        if in_str:
+            cleaned.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < m and text[j] in " \t\r\n":
+                j += 1
+            if j < m and text[j] in "}]":
+                i += 1
+                continue
+        cleaned.append(ch)
+        i += 1
+    return "".join(cleaned)
+
+
+wrangler = json.loads(strip_jsonc(wrangler_path.read_text(encoding="utf-8")))
+worker = cf_config.get("worker", {})
+
+checks = [
+    ("worker name", wrangler.get("name"), worker.get("name")),
+    ("compatibility date", wrangler.get("compatibility_date"), worker.get("compatibilityDate")),
+    ("compatibility flags", wrangler.get("compatibility_flags"), worker.get("compatibilityFlags")),
+    ("entrypoint / main", wrangler.get("main"), worker.get("entrypoint")),
+    (
+        "observability.enabled",
+        (wrangler.get("observability") or {}).get("enabled"),
+        (worker.get("observability") or {}).get("enabled"),
+    ),
+]
+
+errors: list[str] = []
+for label, left, right in checks:
+    if left is None or right is None or left != right:
+        errors.append(f"{label}: wrangler.jsonc={left!r} != cloudflare.config.ts={right!r}")
+
+if "build" not in pkg_json.get("scripts", {}):
+    errors.append("apps/web/package.json is missing scripts.build")
+
+dev_deps = pkg_json.get("devDependencies", {})
+for req_dep in ("cf", "@cloudflare/vite-plugin", "vite"):
+    if req_dep not in dev_deps:
+        errors.append(f"apps/web/package.json is missing devDependency {req_dep!r}")
+
+if errors:
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    raise SystemExit(1)
+
+print(
+    f"Parity OK: name={worker['name']} compatibilityDate={worker['compatibilityDate']} "
+    f"flags={worker['compatibilityFlags']} entrypoint={worker['entrypoint']} "
+    f"observability.enabled={worker['observability']['enabled']}"
+)
+PY
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "2. Building apps/web..."
+  pnpm --dir "$WEB_DIR" run build
+else
+  echo "2. Skipping apps/web build (--skip-build)."
+fi
+
+echo "3. Verifying Build Output v1 server bundle, client assets, and self-hosted fonts..."
+python3 - "$WEB_DIR" "$CF_CONFIG_JSON" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+web_dir = Path(sys.argv[1])
+cf_config = json.loads(sys.argv[2])
+expected_worker = cf_config["worker"]
+
+output_root = web_dir / ".cloudflare" / "output" / "v1"
+top_config_path = output_root / "config.json"
+worker_dir = output_root / "workers" / "default"
+worker_config_path = worker_dir / "worker.config.json"
+bundle_dir = worker_dir / "bundle"
+assets_dir = worker_dir / "assets"
+
+if not top_config_path.is_file():
+    raise SystemExit(f"ERROR: missing Build Output v1 config: {top_config_path}")
+if not worker_config_path.is_file():
+    raise SystemExit(f"ERROR: missing worker config: {worker_config_path}")
+
+top_config = json.loads(top_config_path.read_text(encoding="utf-8"))
+producer = (top_config.get("producer") or {}).get("name")
+if producer != "@cloudflare/vite-plugin":
+    raise SystemExit(f"ERROR: unexpected Build Output v1 producer: {producer!r}")
+
+worker_config = json.loads(worker_config_path.read_text(encoding="utf-8"))
+for key in ("name", "compatibilityDate", "compatibilityFlags"):
+    if worker_config.get(key) != expected_worker.get(key):
+        raise SystemExit(
+            f"ERROR: built worker.config.json {key}={worker_config.get(key)!r} "
+            f"!= cloudflare.config.ts {expected_worker.get(key)!r}"
+        )
+if (worker_config.get("observability") or {}).get("enabled") != expected_worker["observability"]["enabled"]:
+    raise SystemExit("ERROR: built worker.config.json observability.enabled mismatch")
+
+main_module = (worker_config.get("manifest") or {}).get("mainModule")
+if not isinstance(main_module, str) or not main_module:
+    raise SystemExit("ERROR: worker.config.json manifest.mainModule is missing")
+server_entry = bundle_dir / main_module
+if not server_entry.is_file() or server_entry.stat().st_size == 0:
+    raise SystemExit(f"ERROR: missing or empty server bundle entrypoint: {server_entry}")
+
+client_assets_dir = assets_dir / "assets"
+if not client_assets_dir.is_dir():
+    raise SystemExit(f"ERROR: missing client assets directory: {client_assets_dir}")
+js_assets = [p for p in client_assets_dir.glob("*.js") if p.is_file() and p.stat().st_size > 0]
+css_assets = [p for p in client_assets_dir.glob("*.css") if p.is_file() and p.stat().st_size > 0]
+if not js_assets or not css_assets:
+    raise SystemExit(f"ERROR: expected non-empty client .js and .css bundles in {client_assets_dir}")
+
+required_fonts = (
+    "sans.woff2",
+    "paper.woff2",
+    "OFL-instrument-sans.txt",
+    "OFL-paper-mono.txt",
+)
+public_fonts_dir = web_dir / "public" / "fonts"
+built_fonts_dir = assets_dir / "fonts"
+for font_name in required_fonts:
+    src_font = public_fonts_dir / font_name
+    built_font = built_fonts_dir / font_name
+    if not src_font.is_file() or src_font.stat().st_size == 0:
+        raise SystemExit(f"ERROR: missing or empty source font file: {src_font}")
+    if not built_font.is_file() or built_font.stat().st_size == 0:
+        raise SystemExit(f"ERROR: missing or empty built font file: {built_font}")
+    if hashlib.sha256(src_font.read_bytes()).hexdigest() != hashlib.sha256(built_font.read_bytes()).hexdigest():
+        raise SystemExit(f"ERROR: built font digest differs from source for {font_name}")
+
+print(
+    f"Build Output v1 OK: server={server_entry.name} ({server_entry.stat().st_size} bytes), "
+    f"client_js={len(js_assets)}, client_css={len(css_assets)}, fonts={len(required_fonts)}"
+)
+PY
+
+echo "4. Running credential-free Cloudflare dry-run deployment bundle check..."
+TMP_HOME="$(mktemp -d "${TMPDIR:-/tmp}/proofrig-cf-dryrun.XXXXXX")"
+DRY_RUN_LOG="${TMP_HOME}/cf-dryrun.log"
+cleanup() {
+  rm -rf "$TMP_HOME"
+}
+trap cleanup EXIT
+
+if ! env \
+  -u CLOUDFLARE_API_TOKEN \
+  -u CLOUDFLARE_ACCOUNT_ID \
+  -u CLOUDFLARE_API_KEY \
+  -u CLOUDFLARE_EMAIL \
+  HOME="$TMP_HOME" \
+  XDG_CONFIG_HOME="${TMP_HOME}/.config" \
+  pnpm --dir "$WEB_DIR" exec cf deploy --dry-run --prebuilt >"$DRY_RUN_LOG" 2>&1; then
+  cat "$DRY_RUN_LOG" >&2
+  echo "ERROR: cf deploy --dry-run --prebuilt failed." >&2
+  exit 1
+fi
+
+cat "$DRY_RUN_LOG"
+if ! grep -Fq -- "--dry-run: exiting now." "$DRY_RUN_LOG"; then
+  echo "ERROR: cf deploy --dry-run output did not confirm dry-run exit." >&2
+  exit 1
+fi
+
+echo "Cloudflare Workers deployment checks passed (dry-run only; zero live deployment)."

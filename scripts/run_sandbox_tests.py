@@ -43,6 +43,7 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_pr01_hardening",
     "tests.test_oap_scorer",
     "tests.test_release1_preflight",
+    "tests.test_distribution",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
@@ -51,6 +52,7 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_pr01_hardening",
     "tests.test_oap_scorer.OapScorerContractTests",
     "tests.test_release1_preflight.Release1PreflightFastTests",
+    "tests.test_distribution.DistributionContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",

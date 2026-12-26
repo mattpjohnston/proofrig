@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-STATE_FILE, DEFAULT_API_PORT = "state.json", 8787
+STATE_FILE = "state.json"
 WEB_BUILD = REPO_ROOT / "apps/web/.cloudflare/output/v1"
 WEB_BUNDLE, WEB_CFG, WEB_ASSETS = WEB_BUILD / "workers/default/bundle/index.js", WEB_BUILD / "workers/default/worker.config.json", WEB_BUILD / "workers/default/assets/assets"
 
@@ -320,7 +320,7 @@ def tail_file(path: Path, lines: int = 25) -> str:
 def _wait_for_ready(state: dict[str, Any], procs: dict[str, subprocess.Popen[bytes]], logs: dict[str, Path], timeout_s: float) -> tuple[bool, bool, bool, str | None]:
     deadline = time.monotonic() + timeout_s
     api_port, web_port = int(state["api_port"]), int(state["web_port"])
-    api_ok, web_ok, bridge_ok = False, False, (api_port != DEFAULT_API_PORT)
+    api_ok, web_ok, bridge_ok = False, False, False
     while time.monotonic() < deadline:
         for name in ("api", "web"):
             if procs[name].poll() is not None:
@@ -416,10 +416,10 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
         "api_health_ok": api_code == 200 and api_health.get("ok") is True and api_health.get("scenarios") == ["pr01", "pr02", "pr03"],
         "web_alive": web_st is not None and web_st[2] == int(web_rec["start_ticks"]), "web_port_owned": bool(web_owners),
         "web_root_ok": web_status == 200 and b"ProofRig" in web_body and b"Would you ship" in web_body,
-        **({"web_starter_proxy_ok": proxy_ok} if api_port == DEFAULT_API_PORT else {}),
+        "web_starter_proxy_ok": proxy_ok,
     }
     ok = all(checks.values())
-    emit({"ok": ok, "run_dir": str(run_dir), "api_url": state["api_url"], "web_url": state["web_url"], "checks": checks, "api_health": api_health, "api_port_owners": api_owners, "web_port_owners": web_owners, "build": fresh, "diagnostics": {"web_root_status": web_status, "web_starter_proxy_status": proxy_status, "web_starter_proxy_ok": proxy_ok, "api_port_is_default_8787": api_port == DEFAULT_API_PORT}, **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
+    emit({"ok": ok, "run_dir": str(run_dir), "api_url": state["api_url"], "web_url": state["web_url"], "checks": checks, "api_health": api_health, "api_port_owners": api_owners, "web_port_owners": web_owners, "build": fresh, "diagnostics": {"web_root_status": web_status, "web_starter_proxy_status": proxy_status}, **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
 
 
 def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
@@ -524,7 +524,9 @@ def cmd_pw(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
     env = {**os.environ, "PROOFRIG_WEB_EXTERNAL_SERVER": "1", "PROOFRIG_WEB_PORT": str(state["web_port"]), "PROOFRIG_PW_WORKERS": str(args.workers)}
-    cmd = [str(REPO_ROOT / "apps/web/node_modules/.bin/playwright"), "test", "--reporter=json", "--output", str(run_dir / "scratch/pw-output"), *(["-g", args.grep] if args.grep else [])]
+    cmd = [str(REPO_ROOT / "apps/web/node_modules/.bin/playwright"), "test", "--reporter=json", "--output", str(run_dir / "scratch/pw-output"),
+           # This one starts its own grader, so it skips itself against an external server. `launch` and `doctor` check the same path.
+           "--grep-invert", "grader named by PROOFRIG_GRADER_URL", *(["-g", args.grep] if args.grep else [])]
     rc, raw_out, raw_err = run_managed_cmd(cmd, cwd=REPO_ROOT / "apps/web", env=env)
     failures = [f"playwright exited {rc}"] if rc != 0 else []
     stats: dict[str, Any] = {}
@@ -570,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="verify-proofrig", description="Launch, check, drive, capture evidence from, and tear down ProofRig locally.")
     sub = p.add_subparsers(dest="command", required=True)
     specs: list[tuple[str, str, Any, list[tuple[str, dict[str, Any]]]]] = [
-        ("launch", "Start isolated Grader API and Vite web preview", cmd_launch, [("--run-dir", {"required": True}), ("--api-port", {"type": int, "default": DEFAULT_API_PORT}), ("--web-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 45})]),
+        ("launch", "Start isolated Grader API and Vite web preview", cmd_launch, [("--run-dir", {"required": True}), ("--api-port", {"type": int, "default": 0}), ("--web-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 45})]),
         ("doctor", "Read-only health, build, port-ownership, and proxy check", cmd_doctor, [("--run-dir", {"required": True})]),
         ("cleanup", "Stop started processes and labeled containers, keeping evidence", cmd_cleanup, [("--run-dir", {"required": True})]),
         ("prep", "Write synthetic scratch files or copy directories inside scratch", cmd_prep, [("--run-dir", {"required": True}), ("--write", {}), ("--line", {"dest": "lines", "action": "append"}), ("--copy-dir", {"nargs": 2})]),

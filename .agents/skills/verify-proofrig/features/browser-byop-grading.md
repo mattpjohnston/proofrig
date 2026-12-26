@@ -5,7 +5,7 @@ The browser BYOP view (`/?scenario=PR-01&view=byop`) connects through the web Wo
 ## Sub-features
 
 - `byop-starter-proxy` serves deterministic, leak-free starter `.tar.gz` archives at `GET /api/starter/<slug>` and returns HTTP `404` for unknown slugs.
-- `byop-live-status` displays `ONLINE` with the detected OCI runtime and `python:3.14-slim` image when the local Grader API is running on `127.0.0.1:8787`.
+- `byop-live-status` displays `ONLINE` with the detected OCI runtime and `python:3.14-slim` image when this run's Grader API is up.
 - `byop-browser-download` triggers a browser download of `proofrig-pr01-starter.tar.gz` containing runnable starter files.
 - `byop-live-container-grade` executes both the failing starter `spec.py` (`FAIL`, missing `M5_ram_recon_lost_on_crash`) and the loaded passing `spec.py` (`PASS`, `8/8` defects caught, `2/2` valid accepted) in real offline containers without mocks.
 - `byop-stale-and-validation` flags edited drafts with `STALE DRAFT` after grading and rejects submissions under 20 non-whitespace characters with an inline validation message.
@@ -20,7 +20,7 @@ The browser BYOP view (`/?scenario=PR-01&view=byop`) connects through the web Wo
 
 Preconditions:
 
-- `VERIFY=.agents/skills/verify-proofrig/scripts/verify-proofrig` and `RUN_DIR` point to a launched verification run with the Grader API on `127.0.0.1:8787`.
+- `VERIFY=.agents/skills/verify-proofrig/scripts/verify-proofrig` and `RUN_DIR` point to a launched verification run.
 - `"$VERIFY" doctor --run-dir "$RUN_DIR"` reports `"ok": true`.
 
 - **Verify progressive web starter proxy and zero mutant leakage.** Run `"$VERIFY" api --run-dir "$RUN_DIR" --target web GET /api/starter/pr01 --expect-status 200 --assert-gzip-member "proofrig-pr01-starter/checkout.py" --assert-gzip-member "proofrig-pr01-starter/tests/test_checkout.py" --assert-tar-no-token "M5_ram_recon_lost_on_crash" --assert-tar-no-token "V1_outbox" --save-body "web-pr01-starter.tar.gz" --evidence browser-byop/web-starter-pr01.json`, then confirm unknown slugs fail closed with `"$VERIFY" api --run-dir "$RUN_DIR" --target web GET /api/starter/unknown --expect-status 404 --assert-text "Unknown scenario" --evidence browser-byop/web-starter-404.json`. The archive is valid gzip with starter source and tests and zero leaked mutant names, and unknown slugs return HTTP `404`.
@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- **Product defect in `PROOFRIG_GRADER_URL` forwarding:** `README.md` and `apps/web/README.md` document overriding the local grader origin via `PROOFRIG_GRADER_URL` in the server environment, but `apps/web/cloudflare.config.ts` declares no `PROOFRIG_GRADER_URL` Worker binding. Under `@cloudflare/vite-plugin` `vite preview`, Miniflare forwards only bindings declared in the Worker config, so `resolveGraderUrl()` in `apps/web/src/server/grade-submission.ts` always falls back to `http://127.0.0.1:8787`. Launching with a non-default `--api-port` leaves `/api/starter/pr01` returning `503` and BYOP status `OFFLINE`.
+- **Grader address:** the web server calls `PROOFRIG_GRADER_URL`, or `http://127.0.0.1:8787` when it is unset. `launch` sets it to this run's grader.
 - External coding agent CLIs shown in the "Work with a coding agent" panel (`claude`, `codex`, `cursor`) require external credentials and accounts and are not covered.

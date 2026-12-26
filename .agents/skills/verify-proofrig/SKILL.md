@@ -32,12 +32,12 @@ What `launch` enforces:
 
 - Refuses any non-empty `--run-dir` or non-directory path.
 - Refuses a missing or stale web production build under `apps/web/.cloudflare/output/v1/`.
-- Checks that the requested API port (default `8787`) and allocated web port (ephemeral by default) are free and distinct.
+- Checks that the API and web ports (both ephemeral by default) are free and distinct, and points the web preview at this run's grader with `PROOFRIG_GRADER_URL`.
 - Writes `$RUN_DIR/state.json` atomically before spawning and updates it with PIDs, PGIDs, session IDs, `/proc/<pid>/stat` start ticks, build SHA-256, and a unique `PROOFRIG_SANDBOX_RUN_ID` before waiting for readiness.
-- Waits until `GET /api/health` on the Grader API returns HTTP `200` with `"ok": true`, `GET /` on the web preview returns HTTP `200` containing `ProofRig` and `Would you ship`, both listening sockets are owned by this run's process groups via `/proc/net/tcp{,6}` and `/proc/<pid>/fd`, and (when the Grader API is on port `8787`) `GET /api/starter/pr01` through the web preview returns a valid gzip archive.
+- Waits until `GET /api/health` on the Grader API returns HTTP `200` with `"ok": true`, `GET /` on the web preview returns HTTP `200` containing `ProofRig` and `Would you ship`, both listening sockets are owned by this run's process groups via `/proc/net/tcp{,6}` and `/proc/<pid>/fd`, and `GET /api/starter/pr01` through the web preview returns a valid gzip archive.
 - Stops only the processes and labeled containers it started if startup fails or receives `SIGINT` or `SIGTERM`.
 
-Isolation note: because `apps/web/cloudflare.config.ts` does not declare a `PROOFRIG_GRADER_URL` Worker binding, `vite preview` ignores `PROOFRIG_GRADER_URL` in the shell environment and always connects to `http://127.0.0.1:8787`. Only one full web-plus-grader verification run can bind port `8787` at a time. Pass `--api-port 0` only when running isolated API and CLI checks without the browser-to-grader bridge. Never drive a server that was not started by the current `--run-dir`. On shared hosts, run heavy builds and full runs through `bg-compute`.
+Each run has its own ports, so runs can overlap. Never drive a server that was not started by the current `--run-dir`. On shared hosts, run heavy builds and full runs through `bg-compute`.
 
 ## Doctor
 
@@ -52,7 +52,7 @@ Run this read-only check before driving features and whenever anything looks wro
 - `build_fresh` and `build_sha_matches` confirm `apps/web/.cloudflare/output/v1/workers/default/bundle/index.js` is newer than web source files and matches the launched SHA-256.
 - `api_alive`, `api_port_owned`, and `api_health_ok` confirm the Grader API process started by this run owns its port and reports `"ok": true` across `["pr01", "pr02", "pr03"]`.
 - `web_alive`, `web_port_owned`, and `web_root_ok` confirm the web preview process started by this run owns its port and serves HTTP `200` HTML for ProofRig.
-- `web_starter_proxy_ok` (required when `api_port == 8787`, also reported in `diagnostics`) confirms `GET /api/starter/pr01` on the web preview returns HTTP `200` `application/gzip` bytes with gzip header `1f 8b`.
+- `web_starter_proxy_ok` confirms `GET /api/starter/pr01` on the web preview returns HTTP `200` `application/gzip` bytes with gzip header `1f 8b`.
 
 ## Drive
 

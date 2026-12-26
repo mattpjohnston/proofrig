@@ -1,4 +1,4 @@
-"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `serve`)."""
+"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `harbor`, `serve`)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from engine.eval_runner import (
     run_eval,
     summarize_eval_records,
 )
+from engine.harbor_adapter import add_harbor_subparser, run_harbor_cli
 from engine.oap_scorer import add_oap_score_subparser, run_oap_score_cli
 from engine.pack import (
     _export_and_verify_starter,
@@ -364,6 +365,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _add_eval_subparser(sub)
     add_oap_score_subparser(sub)
+    add_harbor_subparser(sub)
 
     p_serve = sub.add_parser("serve", help="Run the local ProofRig Grader HTTP API.")
     p_serve.add_argument("--host", default=DEFAULT_HOST)
@@ -408,15 +410,15 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         scenario = normalize_scenario_id(args.scenario)
         dest = args.dir or Path(f"proofrig-{scenario}")
         return _cmd_init(scenario, dest, force=bool(args.force))
-    if args.command == "grade":
-        return _cmd_grade(args)
-    if args.command == "pack":
-        return _cmd_pack(args)
-    if args.command == "eval":
-        return _cmd_eval(args)
-    if args.command == "oap-score":
-        return run_oap_score_cli(args)
-    return _cmd_serve(args)
+    dispatch = {
+        "grade": _cmd_grade,
+        "pack": _cmd_pack,
+        "eval": _cmd_eval,
+        "oap-score": run_oap_score_cli,
+        "harbor": run_harbor_cli,
+    }
+    handler = dispatch.get(args.command, _cmd_serve)
+    return handler(args)
 
 
 def main(argv: list[str] | None = None) -> int:

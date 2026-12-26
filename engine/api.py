@@ -9,6 +9,7 @@ import gzip
 import importlib
 import io
 import json
+import math
 import re
 import socket
 import sys
@@ -35,6 +36,7 @@ from litestar.types import ASGIApp, Message, Receive, Scope, Send
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    MAX_SUBMISSION_BYTES,
     SandboxConfig,
     SandboxError,
     SandboxGradeResult,
@@ -340,7 +342,7 @@ class _ApiState:
             self._shutdown_started = False
             self.shutdown_event.clear()
 
-    def submit_grade(self, fn: Callable[[], SandboxGradeResult]) -> Future[SandboxGradeResult]:
+    def submit_task[T](self, fn: Callable[[], T]) -> Future[T]:
         with self._executor_lock:
             if self._shutdown_started or self.shutdown_event.is_set():
                 raise SandboxError("Grader server is shutting down.")
@@ -350,6 +352,9 @@ class _ApiState:
                     thread_name_prefix="proofrig-grader",
                 )
             return self._executor.submit(fn)
+
+    def submit_grade(self, fn: Callable[[], SandboxGradeResult]) -> Future[SandboxGradeResult]:
+        return self.submit_task(fn)
 
     def request_shutdown(self) -> None:
         """Signal active sandboxes to abort cleanly and reject new grading submissions."""
@@ -527,6 +532,121 @@ async def _post_grade(request: Request[Any, Any, Any]) -> Response[bytes]:
     return _json_response(request, 200, payload)
 
 
+def _parse_harbor_score_payload(raw_bytes: bytes) -> tuple[ScenarioId, SubmissionKind, str, str | None, float | None]:
+    try:
+        body = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SandboxValidationError(f"Invalid UTF-8 JSON body: {exc}") from exc
+    if not isinstance(body, dict):
+        raise SandboxValidationError("Request body must be a JSON object.")
+
+    raw_scenario = body.get("scenario")
+    if not isinstance(raw_scenario, str) or not raw_scenario.strip():
+        raise SandboxValidationError("Field 'scenario' must be a non-empty string.")
+    scenario = normalize_scenario_id(raw_scenario)
+
+    raw_track = body.get("track")
+    if not isinstance(raw_track, str) or raw_track.strip().lower() not in {"fix", "spec"}:
+        raise SandboxValidationError("Field 'track' must be 'fix' or 'spec'.")
+    track = cast(SubmissionKind, raw_track.strip().lower())
+
+    raw_source = body.get("source")
+    if not isinstance(raw_source, str) or not raw_source.strip():
+        raise SandboxValidationError("Field 'source' must be a non-empty string.")
+    source_bytes = raw_source.encode("utf-8")
+    if len(source_bytes) > MAX_SUBMISSION_BYTES:
+        raise SandboxValidationError(f"Field 'source' exceeds {MAX_SUBMISSION_BYTES} byte limit.")
+    if "\x00" in raw_source:
+        raise SandboxValidationError("Field 'source' must not contain NUL bytes.")
+
+    raw_sha = body.get("expected_starter_sha256")
+    expected_sha: str | None = None
+    if raw_sha is not None:
+        if not isinstance(raw_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_sha):
+            raise SandboxValidationError("Field 'expected_starter_sha256' must be a 64-char hex SHA-256 or null.")
+        expected_sha = raw_sha
+
+    raw_timeout = body.get("timeout_sec")
+    timeout_sec: float | None = None
+    if raw_timeout is not None:
+        if (
+            not isinstance(raw_timeout, (int, float))
+            or isinstance(raw_timeout, bool)
+            or not math.isfinite(float(raw_timeout))
+            or float(raw_timeout) <= 0.0
+        ):
+            raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.")
+        timeout_sec = min(180.0, float(raw_timeout))
+
+    return scenario, track, raw_source, expected_sha, timeout_sec
+
+
+@post("/api/harbor-score")
+async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]:
+    api_state = _get_api_state(request)
+    try:
+        raw_body = await _read_bounded_body(request)
+    except _HttpBodyError as exc:
+        return _json_response(request, exc.status_code, {"ok": False, "error": exc.message})
+
+    try:
+        scenario, track, source, expected_sha, timeout_sec = _parse_harbor_score_payload(raw_body)
+    except SandboxValidationError as exc:
+        return _json_response(request, 400, {"ok": False, "error": str(exc)})
+
+    harbor_mod = importlib.import_module("engine.harbor_adapter")
+    score_fn = harbor_mod.score_harbor_source_in_sandbox
+
+    loop = asyncio.get_running_loop()
+    sem = api_state.get_semaphore(loop)
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=api_state.slot_acquire_timeout_sec)
+    except TimeoutError:
+        return _json_response(
+            request,
+            503,
+            {"ok": False, "error": "Grader container slots are busy. Retry in a few seconds."},
+        )
+
+    released = False
+    release_lock = threading.Lock()
+
+    def _release_slot_once() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(sem.release)
+
+    def _run_harbor_score() -> dict[str, Any]:
+        with sandbox_cancellation_scope(api_state.shutdown_event):
+            return score_fn(
+                scenario=scenario,
+                track=track,
+                source=source,
+                sandbox_config=api_state.sandbox_config,
+                expected_starter_sha256=expected_sha,
+                timeout_sec=timeout_sec,
+            )
+
+    try:
+        cf_future = api_state.submit_task(_run_harbor_score)
+    except BaseException:
+        _release_slot_once()
+        raise
+
+    cf_future.add_done_callback(lambda _fut: _release_slot_once())
+    try:
+        result = await asyncio.wrap_future(cf_future, loop=loop)
+    except (SandboxValidationError, SandboxError) as exc:
+        code = 400 if isinstance(exc, SandboxValidationError) else 503
+        return _json_response(request, code, {"ok": False, "error": str(exc)})
+
+    return _json_response(request, 200, result)
+
+
 def _handle_http_exception(request: Request[Any, Any, Any], exc: HTTPException) -> Response[bytes] | Response[None]:
     if request.method == "OPTIONS" and isinstance(exc, (NotFoundException, MethodNotAllowedException)):
         return Response(
@@ -577,6 +697,7 @@ def create_app(
             _get_starter_archive,
             _get_scenario_fixture,
             _post_grade,
+            _post_harbor_score,
         ],
         middleware=[_LocalhostCorsMiddleware()],
         state=State({_API_STATE_KEY: api_state}),

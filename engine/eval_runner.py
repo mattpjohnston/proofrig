@@ -833,6 +833,7 @@ def _run_starter_tests_local(
         _chmod_tree_readonly(stage_dir)
         try:
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            env.pop("PYTHONSAFEPATH", None)
             timed_out, exit_code, out_bytes, err_bytes, _ = _run_local_subprocess(
                 [sys.executable, "-B", *STARTER_TEST_COMMAND[1:]],
                 cwd=stage_dir,

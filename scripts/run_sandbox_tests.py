@@ -45,6 +45,7 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_release1_preflight",
     "tests.test_distribution",
     "tests.test_isolated_verifier",
+    "tests.test_harbor_adapter",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
@@ -55,6 +56,7 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_release1_preflight.Release1PreflightFastTests",
     "tests.test_distribution.DistributionContractTests",
     "tests.test_isolated_verifier.IsolatedVerifierContractTests",
+    "tests.test_harbor_adapter.HarborAdapterContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",
@@ -63,6 +65,7 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_oap_scorer.OapScorerContainerE2ETests",
     "tests.test_release1_preflight.CodingSandboxContainerE2ETests",
     "tests.test_isolated_verifier.IsolatedVerifierContainerE2ETests",
+    "tests.test_harbor_adapter.HarborAdapterContainerE2ETests",
 )
 # OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)
 # because CI runners lack the optional `oap` CLI. Run explicitly when `oap` is installed:
@@ -79,6 +82,9 @@ _LPT_PRIORITY: dict[str, int] = {
     "test_pr01_track_b_out_of_container_valid_and_adversarial": 1,
     "test_pr01_track_a_v1_outbox_v2_saga_pass_and_m5_fails_crash_restart_across_real_kill": 1,
     "test_pr01_track_a_stalling_checkout_hits_four_second_deadline_and_cleans_up": 2,
+    "test_pr01_harbor_export_validate_and_score_ram_only_vs_durable_outbox_in_podman": 2,
+    "test_generated_test_sh_scores_durable_outbox_inside_offline_podman": 2,
+    "test_generated_test_sh_remote_grader_url_without_proofrig_or_pythonpath": 2,
     "test_grade_starter_buggy_fixes_fail_in_real_offline_container": 2,
     "test_pr01_valid_fix_and_imported_class_isolation_under_strict_umask": 2,
     "test_pr01_custom_outbox_schema_does_not_collide_with_reference_tables": 2,

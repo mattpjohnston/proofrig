@@ -20,6 +20,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -124,7 +125,7 @@ def proc_stat(pid: int) -> tuple[int, int, int] | None:
         return None
     rparen = raw.rfind(")")
     fields = raw[rparen + 2 :].split() if rparen != -1 else []
-    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 else None
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 and fields[0] not in ("Z", "X") else None
 
 
 def pgid_member_pids(pgid: int, min_ticks: int) -> list[int]:
@@ -217,20 +218,35 @@ def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
     return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
 
 
-def cleanup_sandbox_containers(run_id: str) -> dict[str, Any]:
-    label, removed, remaining = f"label=proofrig.run={run_id}", [], []
-    for name in ("podman", "docker") if run_id else ():
+def list_run_containers(bin_path: str, run_id: str) -> tuple[list[str], str]:
+    try:
+        res = subprocess.run([bin_path, "ps", "-a", "-q", "--filter", f"label=proofrig.run={run_id}"], capture_output=True, text=True, timeout=8, check=False)
+    except subprocess.TimeoutExpired:
+        return [], "timed out"
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()], "" if res.returncode == 0 else res.stderr.strip()[:300] or f"exit {res.returncode}"
+
+
+def working_runtimes(run_id: str) -> list[str]:
+    """The container tools that answer at launch. Only these could have started this run's containers."""
+    return [name for name in ("podman", "docker") if (bin_path := shutil.which(name)) and not list_run_containers(bin_path, run_id)[1]]
+
+
+def cleanup_sandbox_containers(run_id: str, runtimes: Sequence[str] = ("podman", "docker")) -> dict[str, Any]:
+    removed, remaining, errors = [], [], []
+    for name in runtimes if run_id else ():
         bin_path = shutil.which(name)
-        if not bin_path:
+        ids, err = list_run_containers(bin_path, run_id) if bin_path else ([], "not on PATH")
+        if err:
+            errors.append(f"{name} could not list containers: {err}")
             continue
-        listed = subprocess.run([bin_path, "ps", "-a", "-q", "--filter", label], capture_output=True, text=True, timeout=8, check=False)
-        ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()] if listed.returncode == 0 else []
         if ids:
-            subprocess.run([bin_path, "rm", "-f", *ids], capture_output=True, text=True, timeout=10, check=False)
-            removed.extend(ids)
-            relisted = subprocess.run([bin_path, "ps", "-a", "-q", "--filter", label], capture_output=True, text=True, timeout=8, check=False)
-            remaining.extend(line.strip() for line in relisted.stdout.splitlines() if line.strip())
-    return {"run_id": run_id, "removed": removed, "remaining": remaining}
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run([str(bin_path), "rm", "-f", *ids], capture_output=True, text=True, timeout=10, check=False)
+            left, err = list_run_containers(str(bin_path), run_id)
+            left = ids if err else left
+            remaining.extend(left)
+            removed.extend(i for i in ids if i not in left)
+    return {"run_id": run_id, "removed": removed, "remaining": remaining, "errors": errors}
 
 
 def http_request(method: str, url: str, body: bytes | None = None, timeout: float = 20.0) -> tuple[int, str, bytes]:
@@ -352,7 +368,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     scratch, evidence, sandbox_run_id = run_dir / "scratch", run_dir / "evidence", f"pfrig-v-{secrets.token_hex(5)}"
     for sub in (scratch / "logs", scratch / "work", evidence):
         sub.mkdir(parents=True, exist_ok=True)
-    state: dict[str, Any] = {"schema": "proofrig.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir), "evidence_dir": str(evidence), "sandbox_run_id": sandbox_run_id, "api_url": f"http://127.0.0.1:{api_port}", "web_url": f"http://127.0.0.1:{web_port}", "api_port": api_port, "web_port": web_port, "build": fresh, "processes": {}}
+    state: dict[str, Any] = {"schema": "proofrig.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir), "evidence_dir": str(evidence), "sandbox_run_id": sandbox_run_id, "container_runtimes": working_runtimes(sandbox_run_id), "api_url": f"http://127.0.0.1:{api_port}", "web_url": f"http://127.0.0.1:{web_port}", "api_port": api_port, "web_port": web_port, "build": fresh, "processes": {}}
     write_state(run_dir, state)
 
     def stop_all(status: str) -> None:
@@ -426,13 +442,16 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
     web_stop, api_stop = stop_managed_proc(state["processes"].get("web")), stop_managed_proc(state["processes"].get("api"))
-    containers, scratch, ev_dir = cleanup_sandbox_containers(str(state.get("sandbox_run_id", ""))), run_dir / "scratch", run_dir / "evidence"
+    containers, scratch, ev_dir = cleanup_sandbox_containers(str(state["sandbox_run_id"]), state["container_runtimes"]), run_dir / "scratch", run_dir / "evidence"
+    stopped = {"api": api_stop, "web": web_stop}
+    if web_stop["remaining_pids"] or api_stop["remaining_pids"] or containers["remaining"] or containers["errors"]:
+        fail("cleanup could not confirm that every process and container stopped; state and scratch files are kept so it can run again", stopped=stopped, containers=containers)
     if scratch.exists():
         shutil.rmtree(scratch)
     (run_dir / STATE_FILE).unlink(missing_ok=True)
     ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
-    ok = not (web_stop["remaining_pids"] or api_stop["remaining_pids"] or containers["remaining"]) and ev_dir.is_dir()
-    emit({"ok": ok, "run_dir": str(run_dir), "stopped": {"api": api_stop, "web": web_stop}, "containers": containers, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "cleanup left running processes, containers, or missing evidence dir"})}, exit_code=0 if ok else 1)
+    ok = ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": stopped, "containers": containers, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "the evidence directory is missing"})}, exit_code=0 if ok else 1)
 
 
 def cmd_prep(args: argparse.Namespace) -> NoReturn:

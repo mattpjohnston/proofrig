@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Verification helper for ProofRig (Playwright web UI, Grader API, and engine.cli)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, NoReturn
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+STATE_FILE, DEFAULT_API_PORT = "state.json", 8787
+WEB_BUILD = REPO_ROOT / "apps/web/.cloudflare/output/v1"
+WEB_BUNDLE, WEB_CFG, WEB_ASSETS = WEB_BUILD / "workers/default/bundle/index.js", WEB_BUILD / "workers/default/worker.config.json", WEB_BUILD / "workers/default/assets/assets"
+
+PW_RUNNER_JS = r"""
+const fs = require("node:fs"), path = require("node:path"), { chromium } = require(process.argv[1]);
+const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+const safePath = (r, rel) => { const d = path.resolve(r, rel); if (!d.startsWith(r + path.sep)) throw new Error(`path escapes root: ${rel}`); fs.mkdirSync(path.dirname(d), { recursive: true }); return d; };
+const pageErrors = [], artifacts = [], downloads = [];
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext({ acceptDownloads: true, javaScriptEnabled: !cfg.noJs, ...(cfg.viewport ? { viewport: cfg.viewport } : {}) })).newPage();
+    page.setDefaultTimeout(cfg.timeoutMs);
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+    await page.goto(cfg.url, { waitUntil: "networkidle" });
+    for (const raw of cfg.steps) {
+      const i = raw.indexOf(":"), op = i < 0 ? raw : raw.slice(0, i), arg = i < 0 ? "" : raw.slice(i + 1);
+      if (op === "wait-text" || op === "assert-text") await page.getByText(arg, { exact: false }).first().waitFor({ state: "visible" });
+      else if (op === "assert-exact-text") await page.getByText(arg, { exact: true }).first().waitFor({ state: "visible" });
+      else if (op === "assert-not-text") { if (await page.getByText(arg, { exact: false }).count() !== 0) throw new Error(`unexpected text: ${arg}`); }
+      else if (op === "click-link") await page.getByRole("link", { name: arg }).first().click();
+      else if (op === "click-button") await page.getByRole("button", { name: arg }).first().click();
+      else if (op === "click-text") await page.getByText(arg, { exact: false }).first().click();
+      else if (op === "check-radio") await page.getByRole("radio", { name: arg }).first().check();
+      else if (op === "check-box") await page.getByRole("checkbox", { name: arg }).first().check();
+      else if (op === "fill-label") { const eq = arg.indexOf("="); await page.getByLabel(arg.slice(0, eq)).fill(arg.slice(eq + 1)); }
+      else if (op === "select-case") await page.getByRole("combobox", { name: "Switch case" }).selectOption(arg);
+      else if (op === "reload") await page.reload({ waitUntil: "networkidle" });
+      else if (op === "assert-url") { if (!page.url().includes(arg)) throw new Error(`URL ${page.url()} missing ${arg}`); }
+      else if (op === "assert-status") { const b = page.getByRole("status", { name: "Local grader result" }); await b.waitFor({ state: "visible" }); await b.getByText(arg, { exact: true }).first().waitFor({ state: "visible" }); }
+      else if (op === "download-link") { const [dl] = await Promise.all([page.waitForEvent("download"), page.getByRole("link", { name: arg }).first().click()]); const d = safePath(cfg.scratchDir, `download-${dl.suggestedFilename()}`); await dl.saveAs(d); downloads.push({ filename: dl.suggestedFilename(), path: d, bytes: fs.statSync(d).size }); }
+      else if (op === "aria") { const d = safePath(cfg.evidenceDir, arg), s = await page.locator("body").ariaSnapshot(); fs.writeFileSync(d, s + "\n", "utf8"); artifacts.push({ kind: "aria", path: d, lines: s.split("\n").length }); }
+      else if (op === "shot") { const d = safePath(cfg.evidenceDir, arg); await page.screenshot({ path: d, fullPage: true }); artifacts.push({ kind: "screenshot", path: d, bytes: fs.statSync(d).size }); }
+      else throw new Error(`unknown browser step: ${raw}`);
+    }
+    console.log(JSON.stringify({ ok: pageErrors.length === 0, url: page.url(), title: await page.title(), pageErrors, artifacts, downloads }));
+    if (pageErrors.length > 0) process.exitCode = 1;
+  } finally { await browser.close(); }
+})().catch((e) => { console.log(JSON.stringify({ ok: false, error: e?.message || String(e), pageErrors, artifacts, downloads })); process.exitCode = 1; });
+"""
+
+
+def emit(payload: dict[str, Any], *, exit_code: int = 0) -> NoReturn:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    if exit_code != 0 and "error" in payload:
+        print(f"error: {payload['error']}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+
+def fail(message: str, **extra: Any) -> NoReturn:
+    emit({"ok": False, "error": message, **extra}, exit_code=1)
+
+
+def bounded_dest(root: Path, relpath: str, kind: str) -> Path:
+    base, dest = root.resolve(), (root.resolve() / relpath).resolve()
+    if not dest.is_relative_to(base) or dest == base:
+        fail(f"{kind} path escapes {kind} directory: {relpath}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def finish(run_dir: Path, rec: dict[str, Any], failures: list[str], ev_rel: str | None, extra: dict[str, Any] | None = None) -> NoReturn:
+    rec["ok"], rec["failures"] = not failures, failures
+    if ev_rel:
+        dest = bounded_dest(run_dir / "evidence", ev_rel, "evidence")
+        dest.write_text(json.dumps({**rec, **(extra or {})}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rec["evidence_path"] = str(dest)
+    if failures:
+        rec["error"] = "; ".join(failures)
+    emit(rec, exit_code=0 if not failures else 1)
+
+
+def check_build_freshness() -> dict[str, Any]:
+    req = [REPO_ROOT / ".venv/bin/python", REPO_ROOT / "apps/web/node_modules/.bin/vite", REPO_ROOT / "apps/web/node_modules/.bin/playwright", REPO_ROOT / "apps/web/node_modules/@playwright/test/package.json", WEB_BUILD / "config.json", WEB_CFG, WEB_BUNDLE]
+    missing = [str(p.relative_to(REPO_ROOT)) for p in req if not p.is_file()]
+    if not WEB_ASSETS.is_dir() or not any(WEB_ASSETS.iterdir()):
+        missing.append("apps/web/.cloudflare/output/v1/workers/default/assets/assets/*")
+    if shutil.which("node") is None:
+        missing.append("node (PATH)")
+    if missing:
+        return {"fresh": False, "missing": missing, "stale_web": []}
+    build_mtime = min(WEB_BUNDLE.stat().st_mtime, WEB_CFG.stat().st_mtime)
+    web_inputs = [
+        *(REPO_ROOT / "apps/web" / f for f in ("package.json", "vite.config.ts", "cloudflare.config.ts", "wrangler.jsonc", "tsconfig.json")),
+        *(p for p in (REPO_ROOT / "apps/web/src").rglob("*") if p.is_file() and ".test." not in p.name),
+        *(p for p in (REPO_ROOT / "apps/web/public").rglob("*") if p.is_file()),
+    ]
+    stale = sorted(str(p.relative_to(REPO_ROOT)) for p in web_inputs if p.is_file() and p.stat().st_mtime > build_mtime)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    return {"fresh": not stale, "missing": [], "stale_web": stale, "bundle_sha256": hashlib.sha256(WEB_BUNDLE.read_bytes()).hexdigest(), "git_head": head.stdout.strip() if head.returncode == 0 else "unknown"}
+
+
+def proc_stat(pid: int) -> tuple[int, int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    fields = raw[rparen + 2 :].split() if rparen != -1 else []
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 else None
+
+
+def pgid_member_pids(pgid: int, min_ticks: int) -> list[int]:
+    out = [int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and (st := proc_stat(int(e.name))) is not None and st[0] == pgid and st[1] == pgid and st[2] >= min_ticks]
+    return sorted(out)
+
+
+def live_managed_pids(rec: dict[str, Any]) -> list[int]:
+    pid, pgid, ticks = int(rec["pid"]), int(rec["pgid"]), int(rec["start_ticks"])
+    st, pids = proc_stat(pid), set(pgid_member_pids(pgid, ticks))
+    if st is not None and st[2] == ticks:
+        pids.add(pid)
+    return sorted(pids)
+
+
+def listening_inodes(port: int) -> set[str]:
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        path = Path(f"/proc/net/{name}")
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 10 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                    inodes.add(parts[9])
+    return inodes
+
+
+def port_owner_pids(port: int, rec: dict[str, Any]) -> list[int]:
+    inodes = listening_inodes(port)
+    if not inodes or "pgid" not in rec or "start_ticks" not in rec:
+        return []
+    owners: list[int] = []
+    for pid in pgid_member_pids(int(rec["pgid"]), int(rec["start_ticks"])):
+        with contextlib.suppress(OSError):
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                with contextlib.suppress(OSError):
+                    t = str(fd.readlink())
+                    if t.startswith("socket:[") and t[8:-1] in inodes:
+                        owners.append(pid)
+                        break
+    return sorted(owners)
+
+
+def is_port_free(port: int) -> bool:
+    if listening_inodes(port):
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock, contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        return True
+    return False
+
+
+def allocate_port(requested: int, exclude: set[int]) -> int:
+    if requested != 0:
+        if requested in exclude or not is_port_free(requested):
+            fail(f"port {requested} is already in use or duplicated", port=requested)
+        return requested
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in exclude and is_port_free(port):
+            return port
+    fail("failed to allocate a free localhost TCP port")
+
+
+def write_state(run_dir: Path, state: dict[str, Any]) -> None:
+    tmp = run_dir / f".{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(run_dir / STATE_FILE)
+
+
+def load_state(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / STATE_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else fail(f"missing verification state file: {path}; run launch first")
+
+
+def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
+    signaled = live_managed_pids(rec)
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.5)):
+        for pid in live_managed_pids(rec):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, sig)
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and live_managed_pids(rec):
+            time.sleep(0.1)
+    return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
+
+
+def cleanup_sandbox_containers(run_id: str) -> dict[str, Any]:
+    label, removed, remaining = f"label=proofrig.run={run_id}", [], []
+    for name in ("podman", "docker") if run_id else ():
+        bin_path = shutil.which(name)
+        if not bin_path:
+            continue
+        listed = subprocess.run([bin_path, "ps", "-a", "-q", "--filter", label], capture_output=True, text=True, timeout=8, check=False)
+        ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()] if listed.returncode == 0 else []
+        if ids:
+            subprocess.run([bin_path, "rm", "-f", *ids], capture_output=True, text=True, timeout=10, check=False)
+            removed.extend(ids)
+            relisted = subprocess.run([bin_path, "ps", "-a", "-q", "--filter", label], capture_output=True, text=True, timeout=8, check=False)
+            remaining.extend(line.strip() for line in relisted.stdout.splitlines() if line.strip())
+    return {"run_id": run_id, "removed": removed, "remaining": remaining}
+
+
+def http_request(method: str, url: str, body: bytes | None = None, timeout: float = 20.0) -> tuple[int, str, bytes]:
+    req = urllib.request.Request(url, data=body, headers={"content-type": "application/json"} if body is not None else {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("content-type", ""), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.headers.get("content-type", ""), err.read()
+    except OSError:
+        return 0, "", b""
+
+
+def json_path_get(obj: Any, path: str) -> Any:
+    cur: Any = obj
+    for part in path.split("."):
+        if part == "#" and isinstance(cur, (list, dict, str)):
+            cur = len(cur)
+        elif isinstance(cur, list):
+            cur = cur[int(part)]
+        elif isinstance(cur, dict):
+            cur = cur[part]
+        else:
+            raise TypeError(f"cannot navigate {part!r} on {type(cur).__name__}")
+    return cur
+
+
+def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
+    failures: list[str] = []
+    for expr in exprs:
+        op = next((o for o in ("!=", "~=", "=") if o in expr), None)
+        if op is None:
+            failures.append(f"invalid assertion syntax: {expr!r}")
+            continue
+        path, raw = expr.split(op, 1)
+        try:
+            actual = json_path_get(data, path)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            failures.append(f"{expr}: path error ({exc})")
+            continue
+        expected: Any = raw
+        with contextlib.suppress(json.JSONDecodeError):
+            expected = json.loads(raw)
+        if (op == "=" and actual != expected) or (op == "!=" and actual == expected):
+            failures.append(f"{expr}: got {actual!r}")
+        elif op == "~=" and str(expected) not in str(actual):
+            failures.append(f"{expr}: {str(expected)!r} not in {str(actual)!r}")
+    return failures
+
+
+def inspect_gzip_tar(raw: bytes) -> tuple[list[str], bytes]:
+    if len(raw) < 2 or raw[:2] != b"\x1f\x8b":
+        raise ValueError("not a gzip archive (missing 1f8b header)")
+    members, chunks = [], []
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz, tarfile.open(fileobj=gz, mode="r:") as tf:
+        for m in tf.getmembers():
+            members.append(m.name)
+            if m.isfile() and (fh := tf.extractfile(m)) is not None:
+                chunks.append(fh.read())
+    return sorted(members), b"\n".join(chunks)
+
+
+def run_managed_cmd(cmd: list[str], *, cwd: Path, env: dict[str, str], stdin_text: str | None = None, sandbox_run_id: str | None = None) -> tuple[int, str, str]:
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    st = proc_stat(proc.pid)
+    rec = {"pid": proc.pid, "pgid": st[0], "sid": st[1], "start_ticks": st[2]} if st else None
+
+    def on_sig(signum: int, _frame: Any) -> None:
+        stop_managed_proc(rec)
+        if sandbox_run_id:
+            cleanup_sandbox_containers(sandbox_run_id)
+        emit({"ok": False, "error": f"interrupted by signal {signum}"}, exit_code=128 + signum)
+
+    prev_int, prev_term = signal.signal(signal.SIGINT, on_sig), signal.signal(signal.SIGTERM, on_sig)
+    try:
+        out, err = proc.communicate(input=stdin_text)
+        return proc.returncode, out, err
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+def tail_file(path: Path, lines: int = 25) -> str:
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]) if path.is_file() else ""
+
+
+def _wait_for_ready(state: dict[str, Any], procs: dict[str, subprocess.Popen[bytes]], logs: dict[str, Path], timeout_s: float) -> tuple[bool, bool, bool, str | None]:
+    deadline = time.monotonic() + timeout_s
+    api_port, web_port = int(state["api_port"]), int(state["web_port"])
+    api_ok, web_ok, bridge_ok = False, False, (api_port != DEFAULT_API_PORT)
+    while time.monotonic() < deadline:
+        for name in ("api", "web"):
+            if procs[name].poll() is not None:
+                return api_ok, web_ok, bridge_ok, f"{name} exited during startup (code {procs[name].returncode}): {tail_file(logs[name])}"
+        if not api_ok:
+            code, _, body = http_request("GET", f"{state['api_url']}/api/health", timeout=2.5)
+            api_ok = code == 200 and b'"ok":true' in body.replace(b" ", b"") and bool(port_owner_pids(api_port, state["processes"]["api"]))
+        if not web_ok:
+            code, _, body = http_request("GET", f"{state['web_url']}/", timeout=2.5)
+            web_ok = code == 200 and b"ProofRig" in body and b"Would you ship" in body and bool(port_owner_pids(web_port, state["processes"]["web"]))
+        if api_ok and web_ok and not bridge_ok:
+            code, _, body = http_request("GET", f"{state['web_url']}/api/starter/pr01", timeout=5.0)
+            bridge_ok = code == 200 and body[:2] == b"\x1f\x8b"
+        if api_ok and web_ok and bridge_ok:
+            return True, True, True, None
+        time.sleep(0.25)
+    return api_ok, web_ok, bridge_ok, f"timed out after {timeout_s}s (api={api_ok}, web={web_ok}, bridge={bridge_ok})"
+
+
+def cmd_launch(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        fail(f"run directory must be empty or nonexistent: {run_dir}")
+    fresh = check_build_freshness()
+    if not fresh["fresh"]:
+        fail("web build is missing or stale; rebuild with 'pnpm --dir apps/web run build' before launch", build=fresh)
+    api_port = allocate_port(args.api_port, set())
+    web_port = allocate_port(args.web_port, {api_port})
+    scratch, evidence, sandbox_run_id = run_dir / "scratch", run_dir / "evidence", f"pfrig-v-{secrets.token_hex(5)}"
+    for sub in (scratch / "logs", scratch / "work", evidence):
+        sub.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = {"schema": "proofrig.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir), "evidence_dir": str(evidence), "sandbox_run_id": sandbox_run_id, "api_url": f"http://127.0.0.1:{api_port}", "web_url": f"http://127.0.0.1:{web_port}", "api_port": api_port, "web_port": web_port, "build": fresh, "processes": {}}
+    write_state(run_dir, state)
+
+    def stop_all(status: str) -> None:
+        stop_managed_proc(state["processes"].get("web"))
+        stop_managed_proc(state["processes"].get("api"))
+        cleanup_sandbox_containers(sandbox_run_id)
+        state["status"] = status
+        write_state(run_dir, state)
+
+    def on_signal(signum: int, _frame: Any) -> None:
+        stop_all("interrupted")
+        emit({"ok": False, "error": f"interrupted by signal {signum}", "state": state}, exit_code=128 + signum)
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    logs = {"api": scratch / "logs/api.log", "web": scratch / "logs/web.log"}
+    specs = [
+        ("api", [str(REPO_ROOT / ".venv/bin/python"), "-m", "engine.cli", "serve", "--host", "127.0.0.1", "--port", str(api_port)], REPO_ROOT, {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PROOFRIG_SANDBOX_RUN_ID": sandbox_run_id}),
+        ("web", [str(REPO_ROOT / "apps/web/node_modules/.bin/vite"), "preview", "--host", "127.0.0.1", "--port", str(web_port), "--strictPort", "--bypass-lock"], REPO_ROOT / "apps/web", {**os.environ, "X_LOCAL_EXPLORER": "false", "X_LOCAL_OBSERVABILITY": "false", "PROOFRIG_GRADER_URL": state["api_url"]}),
+    ]
+    procs: dict[str, subprocess.Popen[bytes]] = {}
+    for name, cmd, cwd, env in specs:
+        with logs[name].open("wb") as fh:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fh, stderr=fh, start_new_session=True)
+        st = proc_stat(proc.pid)
+        if not st:
+            stop_all("failed")
+            fail(f"{name} exited immediately after spawn", log=tail_file(logs[name]))
+        procs[name], state["processes"][name] = proc, {"pid": proc.pid, "pgid": st[0], "sid": st[1], "start_ticks": st[2], "log": str(logs[name])}
+        write_state(run_dir, state)
+
+    _, _, _, err = _wait_for_ready(state, procs, logs, float(args.timeout_s))
+    if err:
+        stop_all("failed")
+        fail(err, api_log=tail_file(logs["api"]), web_log=tail_file(logs["web"]))
+    state["status"] = "ready"
+    write_state(run_dir, state)
+    emit({"ok": True, **state})
+
+
+def cmd_doctor(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state, fresh = load_state(run_dir), check_build_freshness()
+    api_rec, web_rec = state["processes"].get("api", {}), state["processes"].get("web", {})
+    api_port, web_port = int(state["api_port"]), int(state["web_port"])
+    api_owners, web_owners = port_owner_pids(api_port, api_rec), port_owner_pids(web_port, web_rec)
+    api_code, _, api_body = http_request("GET", f"{state['api_url']}/api/health", timeout=3.0)
+    api_health: dict[str, Any] = {"http_status": api_code}
+    if api_code == 200:
+        try:
+            api_health = json.loads(api_body)
+        except json.JSONDecodeError:
+            api_health["error"] = "non-JSON"
+    web_status, _, web_body = http_request("GET", f"{state['web_url']}/", timeout=3.0)
+    proxy_status, proxy_ctype, proxy_body = http_request("GET", f"{state['web_url']}/api/starter/pr01", timeout=5.0)
+    proxy_ok = proxy_status == 200 and "gzip" in proxy_ctype and proxy_body[:2] == b"\x1f\x8b"
+    api_st, web_st = proc_stat(int(api_rec["pid"])), proc_stat(int(web_rec["pid"]))
+    checks = {
+        "build_fresh": bool(fresh["fresh"]), "build_sha_matches": fresh.get("bundle_sha256") == state["build"].get("bundle_sha256"),
+        "api_alive": api_st is not None and api_st[2] == int(api_rec["start_ticks"]), "api_port_owned": bool(api_owners),
+        "api_health_ok": api_code == 200 and api_health.get("ok") is True and api_health.get("scenarios") == ["pr01", "pr02", "pr03"],
+        "web_alive": web_st is not None and web_st[2] == int(web_rec["start_ticks"]), "web_port_owned": bool(web_owners),
+        "web_root_ok": web_status == 200 and b"ProofRig" in web_body and b"Would you ship" in web_body,
+        **({"web_starter_proxy_ok": proxy_ok} if api_port == DEFAULT_API_PORT else {}),
+    }
+    ok = all(checks.values())
+    emit({"ok": ok, "run_dir": str(run_dir), "api_url": state["api_url"], "web_url": state["web_url"], "checks": checks, "api_health": api_health, "api_port_owners": api_owners, "web_port_owners": web_owners, "build": fresh, "diagnostics": {"web_root_status": web_status, "web_starter_proxy_status": proxy_status, "web_starter_proxy_ok": proxy_ok, "api_port_is_default_8787": api_port == DEFAULT_API_PORT}, **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
+
+
+def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    web_stop, api_stop = stop_managed_proc(state["processes"].get("web")), stop_managed_proc(state["processes"].get("api"))
+    containers, scratch, ev_dir = cleanup_sandbox_containers(str(state.get("sandbox_run_id", ""))), run_dir / "scratch", run_dir / "evidence"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    (run_dir / STATE_FILE).unlink(missing_ok=True)
+    ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    ok = not (web_stop["remaining_pids"] or api_stop["remaining_pids"] or containers["remaining"]) and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": {"api": api_stop, "web": web_stop}, "containers": containers, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "cleanup left running processes, containers, or missing evidence dir"})}, exit_code=0 if ok else 1)
+
+
+def cmd_prep(args: argparse.Namespace) -> NoReturn:
+    run_dir, scratch = Path(args.run_dir).resolve(), Path(args.run_dir).resolve() / "scratch"
+    load_state(run_dir)
+    if args.copy_dir:
+        src, dst = bounded_dest(scratch, args.copy_dir[0], "scratch"), bounded_dest(scratch, args.copy_dir[1], "scratch")
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+        emit({"ok": True, "action": "copy-dir", "src": str(src), "dst": str(dst)})
+    if not args.write:
+        fail("prep requires --write <scratch-relpath> or --copy-dir <src> <dst>")
+    dest = bounded_dest(scratch, args.write, "scratch")
+    dest.write_text("\n".join(args.lines or []) + "\n", encoding="utf-8")
+    raw = dest.read_bytes()
+    emit({"ok": True, "action": "write", "path": str(dest), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+
+
+def cmd_cli(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PROOFRIG_SANDBOX_RUN_ID": str(state["sandbox_run_id"])}
+    if args.starter_tests:
+        cwd = bounded_dest(run_dir / "scratch", args.starter_tests, "scratch")
+        cmd = display_cmd = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+    else:
+        cli_args = args.cli_args[1:] if args.cli_args and args.cli_args[0] == "--" else list(args.cli_args)
+        if not cli_args:
+            fail("cli requires arguments after -- or --starter-tests <scratch-relpath>")
+        if args.use_server:
+            cli_args = [*cli_args, "--server", str(state["api_url"])]
+        cwd, cmd, display_cmd = REPO_ROOT, [str(REPO_ROOT / ".venv/bin/python"), "-m", "engine.cli", *cli_args], ["python", "-m", "engine.cli", *cli_args]
+    rc, raw_out, raw_err = run_managed_cmd(cmd, cwd=cwd, env=env, sandbox_run_id=str(state["sandbox_run_id"]))
+    stdout_s, stderr_s = raw_out.strip(), raw_err.strip()
+    failures = [f"expected exit {args.expect_exit}, got {rc}"] if rc != args.expect_exit else []
+    parsed: Any = None
+    if stdout_s:
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed = json.loads(stdout_s)
+    if args.asserts:
+        failures.extend(check_json_assertions(parsed, args.asserts) if parsed is not None else ["stdout is not valid JSON"])
+    failures.extend(f"stdout missing {s!r}" for s in (args.assert_stdout or []) if s not in stdout_s)
+    failures.extend(f"stderr missing {s!r}" for s in (args.assert_stderr or []) if s not in stderr_s)
+    for spec in args.assert_jsonl or []:
+        rel, expr = spec.split(":", 1)
+        jpath = bounded_dest(run_dir / "scratch", rel, "scratch")
+        if not jpath.is_file():
+            failures.append(f"missing JSONL file: {jpath}")
+        else:
+            failures.extend(check_json_assertions([json.loads(line) for line in jpath.read_text(encoding="utf-8").splitlines() if line.strip()], [expr]))
+    rec: dict[str, Any] = {"command": display_cmd, "exit_code": rc, "stdout_sha256": hashlib.sha256(stdout_s.encode("utf-8")).hexdigest(), "stdout_bytes": len(stdout_s.encode("utf-8")), "stderr": stderr_s}
+    if failures:
+        rec["stdout_preview"] = stdout_s[:400]
+    finish(run_dir, rec, failures, args.evidence, {"stdout": stdout_s})
+
+
+def cmd_api(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    url = f"{state['api_url'] if args.target == 'api' else state['web_url']}{args.path}"
+    status, ctype, raw = http_request(args.method.upper(), url, body=args.body_json.encode("utf-8") if args.body_json is not None else None, timeout=30.0)
+    failures = [f"expected HTTP {args.expect_status}, got {status}"] if args.expect_status is not None and status != args.expect_status else []
+    if args.asserts:
+        try:
+            failures.extend(check_json_assertions(json.loads(raw.decode("utf-8")), args.asserts))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            failures.append("response body is not valid JSON")
+    failures.extend(f"body missing text {s!r}" for s in (args.assert_text or []) if s not in raw.decode("utf-8", errors="replace"))
+    tar_members: list[str] = []
+    if args.assert_gzip_members or args.assert_tar_no_tokens:
+        try:
+            tar_members, combined = inspect_gzip_tar(raw)
+            failures.extend(f"tar missing {m!r}" for m in (args.assert_gzip_members or []) if m not in tar_members)
+            failures.extend(f"tar leaked {t!r}" for t in (args.assert_tar_no_tokens or []) if t.encode("utf-8") in combined)
+        except (OSError, tarfile.TarError, ValueError) as exc:
+            failures.append(f"gzip/tar validation failed: {exc}")
+    if args.assert_bytes_match:
+        expected = bounded_dest(run_dir / "scratch", args.assert_bytes_match, "scratch").read_bytes()
+        if raw != expected:
+            failures.append(f"bytes mismatch: got {hashlib.sha256(raw).hexdigest()[:12]} != {hashlib.sha256(expected).hexdigest()[:12]}")
+    if args.save_body and not failures:
+        bounded_dest(run_dir / "scratch", args.save_body, "scratch").write_bytes(raw)
+    ev_body = raw.decode("utf-8", errors="replace") if "gzip" not in ctype else f"<gzip {len(raw)} bytes>"
+    finish(run_dir, {"method": args.method.upper(), "url": url, "status": status, "content_type": ctype, "body_bytes": len(raw), "body_sha256": hashlib.sha256(raw).hexdigest(), "tar_members": tar_members}, failures, args.evidence, {"body": ev_body})
+
+
+def cmd_pw(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    env = {**os.environ, "PROOFRIG_WEB_EXTERNAL_SERVER": "1", "PROOFRIG_WEB_PORT": str(state["web_port"]), "PROOFRIG_PW_WORKERS": str(args.workers)}
+    cmd = [str(REPO_ROOT / "apps/web/node_modules/.bin/playwright"), "test", "--reporter=json", "--output", str(run_dir / "scratch/pw-output"), *(["-g", args.grep] if args.grep else [])]
+    rc, raw_out, raw_err = run_managed_cmd(cmd, cwd=REPO_ROOT / "apps/web", env=env)
+    failures = [f"playwright exited {rc}"] if rc != 0 else []
+    stats: dict[str, Any] = {}
+    try:
+        stats = dict(json.loads(raw_out).get("stats", {}))
+    except json.JSONDecodeError:
+        failures.append("playwright did not emit valid JSON report")
+    expected, unexpected, flaky, skipped = (int(stats.get(k, 0)) for k in ("expected", "unexpected", "flaky", "skipped"))
+    if unexpected or flaky or skipped:
+        failures.append(f"unexpected={unexpected}, flaky={flaky}, skipped={skipped}")
+    if expected < args.expect_passed:
+        failures.append(f"expected at least {args.expect_passed} passed tests, got {expected}")
+    finish(run_dir, {"web_url": state["web_url"], "grep": args.grep, "exit_code": rc, "stats": {"expected": expected, "unexpected": unexpected, "flaky": flaky, "skipped": skipped, "duration_ms": stats.get("duration")}, "stderr": raw_err.strip()}, failures, args.evidence)
+
+
+def cmd_browser(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    viewport = dict(zip(("width", "height"), (int(x) for x in args.viewport.lower().split("x", 1)), strict=True)) if args.viewport else None
+    cfg = {"url": f"{state['web_url']}{args.path}", "steps": args.steps or [], "viewport": viewport, "noJs": bool(args.no_js), "timeoutMs": int(args.timeout_ms), "evidenceDir": str((run_dir / "evidence").resolve()), "scratchDir": str((run_dir / "scratch").resolve())}
+    rc, raw_out, raw_err = run_managed_cmd(["node", "-e", PW_RUNNER_JS, str(REPO_ROOT / "apps/web/node_modules/@playwright/test")], cwd=REPO_ROOT, env=dict(os.environ), stdin_text=json.dumps(cfg))
+    res: dict[str, Any]
+    try:
+        res = json.loads(raw_out.strip().splitlines()[-1]) if raw_out.strip() else {"ok": False, "error": raw_err.strip() or "no output"}
+    except json.JSONDecodeError:
+        res = {"ok": False, "error": f"non-JSON browser runner output: {raw_out[:300]} {raw_err[:300]}"}
+    failures: list[str] = [] if res.get("ok") and rc == 0 else [str(res.get("error") or f"exit={rc}, pageErrors={res.get('pageErrors')}")]
+    if args.assert_download_member:
+        dls = res.get("downloads")
+        if not isinstance(dls, list) or not dls:
+            failures.append("expected a browser download, got none")
+        else:
+            try:
+                members, _ = inspect_gzip_tar(Path(str(dls[-1]["path"])).read_bytes())
+                res["download_members"] = members
+                failures.extend(f"downloaded archive missing {m!r}" for m in args.assert_download_member if m not in members)
+            except (OSError, tarfile.TarError, ValueError) as exc:
+                failures.append(f"downloaded archive invalid: {exc}")
+    finish(run_dir, {**res, "path": args.path}, failures, args.evidence)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="verify-proofrig", description="Launch, check, drive, capture evidence from, and tear down ProofRig locally.")
+    sub = p.add_subparsers(dest="command", required=True)
+    specs: list[tuple[str, str, Any, list[tuple[str, dict[str, Any]]]]] = [
+        ("launch", "Start isolated Grader API and Vite web preview", cmd_launch, [("--run-dir", {"required": True}), ("--api-port", {"type": int, "default": DEFAULT_API_PORT}), ("--web-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 45})]),
+        ("doctor", "Read-only health, build, port-ownership, and proxy check", cmd_doctor, [("--run-dir", {"required": True})]),
+        ("cleanup", "Stop started processes and labeled containers, keeping evidence", cmd_cleanup, [("--run-dir", {"required": True})]),
+        ("prep", "Write synthetic scratch files or copy directories inside scratch", cmd_prep, [("--run-dir", {"required": True}), ("--write", {}), ("--line", {"dest": "lines", "action": "append"}), ("--copy-dir", {"nargs": 2})]),
+        ("cli", "Run python -m engine.cli or starter unit tests with assertions", cmd_cli, [("--run-dir", {"required": True}), ("--starter-tests", {}), ("--use-server", {"action": "store_true"}), ("--expect-exit", {"type": int, "default": 0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-stdout", {"action": "append"}), ("--assert-stderr", {"action": "append"}), ("--assert-jsonl", {"action": "append"}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
+        ("api", "Send HTTP request to the run's Grader API or web server", cmd_api, [("--run-dir", {"required": True}), ("--target", {"choices": ("api", "web"), "default": "api"}), ("method", {}), ("path", {}), ("--body-json", {}), ("--expect-status", {"type": int}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-text", {"action": "append"}), ("--assert-gzip-member", {"dest": "assert_gzip_members", "action": "append"}), ("--assert-tar-no-token", {"dest": "assert_tar_no_tokens", "action": "append"}), ("--assert-bytes-match", {}), ("--save-body", {}), ("--evidence", {})]),
+        ("pw", "Run the existing Playwright E2E suite against the launched web preview", cmd_pw, [("--run-dir", {"required": True}), ("--grep", {}), ("--workers", {"type": int, "default": 1}), ("--expect-passed", {"type": int, "default": 1}), ("--evidence", {})]),
+        ("browser", "Drive headless Playwright Chromium with accessible steps and evidence", cmd_browser, [("--run-dir", {"required": True}), ("--path", {"default": "/"}), ("--step", {"dest": "steps", "action": "append"}), ("--viewport", {}), ("--no-js", {"action": "store_true"}), ("--timeout-ms", {"type": int, "default": 60000}), ("--assert-download-member", {"action": "append"}), ("--evidence", {})]),
+    ]
+    for name, hlp, fn, opts in specs:
+        sp = sub.add_parser(name, help=hlp)
+        for flag, kw in opts:
+            sp.add_argument(flag, **kw)
+        sp.set_defaults(func=fn)
+    return p
+
+
+if __name__ == "__main__":
+    parsed = build_parser().parse_args()
+    parsed.func(parsed)

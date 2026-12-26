@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version for dry-run verification (PEP 440 with leading v, e.g. v0.1.0rc1)"
+        required: false
+        type: string
+        default: "v0.1.0.dev0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python 3.14 and locked dependencies
+        run: |
+          uv python install 3.14
+          uv sync --locked
+
+      - name: Verify Python 3.14 interpreter
+        run: .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.30.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir apps/web install --frozen-lockfile
+
+      - name: Cache Playwright headless shell
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
+
+      - name: Install Chromium headless shell
+        id: playwright-install
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 2
+        continue-on-error: true
+        run: pnpm --dir apps/web exec playwright install --only-shell chromium
+
+      - name: Retry Chromium headless shell install
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && steps.playwright-install.outcome == 'failure'
+        timeout-minutes: 2
+        run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
+
+      - name: Preload offline base OCI image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mirror="mirror.gcr.io/library/python:3.14-slim"
+          target="docker.io/library/python:3.14-slim"
+          if docker pull "$mirror"; then
+            docker tag "$mirror" "$target"
+          else
+            docker pull "$target"
+          fi
+
+      - name: Run repository checks
+        shell: bash
+        run: ./scripts/check
+
+      - name: Verify reproducible Python release build
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${INPUT_VERSION:-v0.1.0.dev0}"
+          else
+            version="${REF_NAME}"
+          fi
+          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ || "${version}" == *".."* ]]; then
+            echo "ERROR: invalid PEP 440 release tag/version: ${version}" >&2
+            exit 1
+          fi
+          ./scripts/build-release --version "${version}" --verify-reproducible
+
+      - name: Build and verify offline OCI grader image
+        shell: bash
+        env:
+          PROOFRIG_CONTAINER_RUNTIME: docker
+        run: |
+          set -euo pipefail
+          ./scripts/build-grader-image \
+            --tag "verify-${GITHUB_RUN_ID}" \
+            --digest-out "${RUNNER_TEMP}/grader-verify.digest"
+          cat "${RUNNER_TEMP}/grader-verify.digest"
+
+      - name: Run repeatable Cloudflare Workers deployment checks
+        shell: bash
+        run: ./scripts/check-web-deploy
+
+  publish:
+    name: publish
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Install Python 3.14 and locked dependencies
+        run: |
+          uv python install 3.14
+          uv sync --locked
+
+      - name: Build and verify reproducible release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+          PROOFRIG_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ || "${VERSION}" == *".."* ]]; then
+            echo "ERROR: invalid PEP 440 release tag: ${VERSION}" >&2
+            exit 1
+          fi
+          dist_dir="${RUNNER_TEMP}/proofrig-release-dist"
+          rm -rf "${dist_dir}"
+          ./scripts/build-release --version "${VERSION}" --out-dir "${dist_dir}" --verify-reproducible
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          dist_dir="${RUNNER_TEMP}/proofrig-release-dist"
+          prerelease_flag=()
+          if [[ "${VERSION}" =~ (a|b|rc)[0-9]+$ || "${VERSION}" == *.dev* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          gh release create "${VERSION}" \
+            --verify-tag \
+            --title "ProofRig ${VERSION}" \
+            --generate-notes \
+            "${prerelease_flag[@]}" \
+            "${dist_dir}"/*.whl \
+            "${dist_dir}"/*.tar.gz \
+            "${dist_dir}/SHA256SUMS.txt" \
+            "${dist_dir}/release-manifest.json"
+
+  publish-grader-image:
+    name: publish-grader-image
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Preload offline base OCI image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mirror="mirror.gcr.io/library/python:3.14-slim"
+          target="docker.io/library/python:3.14-slim"
+          if docker pull "$mirror"; then
+            docker tag "$mirror" "$target"
+          else
+            docker pull "$target"
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, verify, and push GHCR grader image
+        id: push
+        shell: bash
+        env:
+          PROOFRIG_CONTAINER_RUNTIME: docker
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ || "${VERSION}" == *".."* ]]; then
+            echo "ERROR: invalid release tag: ${VERSION}" >&2
+            exit 1
+          fi
+          image_repo="ghcr.io/mattpjohnston/proofrig-grader"
+          ./scripts/build-grader-image \
+            --image "${image_repo}" \
+            --tag "${VERSION}" \
+            --digest-out "${RUNNER_TEMP}/grader-local.digest"
+          docker push "${image_repo}:${VERSION}"
+          repo_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "${image_repo}:${VERSION}")"
+          if [[ ! "${repo_digest}" =~ ^ghcr\.io/mattpjohnston/proofrig-grader@sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: unexpected pushed repo digest: ${repo_digest}" >&2
+            exit 1
+          fi
+          echo "digest=${repo_digest}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### Published offline grader image"
+            echo ""
+            echo "- Tag: \`${image_repo}:${VERSION}\`"
+            echo "- Pinned digest: \`${repo_digest}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

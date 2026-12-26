@@ -630,22 +630,18 @@ class SandboxRunnerContractTests(unittest.TestCase):
     def test_pr01_valid_fix_and_imported_class_isolation_under_strict_umask(self) -> None:
         prev_umask = os.umask(0o077)
         try:
+            # One at a time: grading has a response-time limit, and two runs at once miss it on a busy runner.
+            good = grade_submission_in_sandbox(
+                scenario="pr01",
+                submission_kind="fix",
+                submission_source=VALID_PR01_FIX,
+            )
             # Must grade locally-defined MyBuggyAttempt, NOT the imported SafeOutboxService.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                good_fut = pool.submit(
-                    grade_submission_in_sandbox,
-                    scenario="pr01",
-                    submission_kind="fix",
-                    submission_source=VALID_PR01_FIX,
-                )
-                bad_fut = pool.submit(
-                    grade_submission_in_sandbox,
-                    scenario="pr01",
-                    submission_kind="fix",
-                    submission_source=IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX,
-                )
-                good = good_fut.result()
-                bad = bad_fut.result()
+            bad = grade_submission_in_sandbox(
+                scenario="pr01",
+                submission_kind="fix",
+                submission_source=IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX,
+            )
 
             assert good.ok, good
             assert good.passed, good

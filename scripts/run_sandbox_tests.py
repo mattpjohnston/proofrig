@@ -56,8 +56,9 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_eval_and_packs.EvalSandboxContractTests",
     "tests.test_oap_scorer.OapScorerContainerE2ETests",
 )
-# OapBenchLiveE2ETests requires the optional `oap` CLI (absent on CI runners) and
-# stays in tests.test_oap_scorer for explicit local runs on hosts with `oap`.
+# OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)
+# because CI runners lack the optional `oap` CLI. Run explicitly when `oap` is installed:
+#   python3 -m unittest tests.test_oap_live_cli.OapBenchLiveE2ETests
 
 # Schedule longest tests first (LPT) so slow timeout/PR-01 runs overlap with fast tests.
 _LPT_PRIORITY: dict[str, int] = {

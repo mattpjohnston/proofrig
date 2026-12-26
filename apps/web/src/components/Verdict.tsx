@@ -102,9 +102,10 @@ export function Verdict({ scenario, selection, grade }: VerdictProps) {
         </dl>
         {grade.passed && (
           <>
-            <h2>Nothing slipped through</h2>
+            <h2>Nothing slipped through this check suite</h2>
             <p>
-              Your checks caught every faulty version.{" "}
+              Your checks caught all {grade.defectsCaught} of {grade.defectsTotal} listed faulty versions across this
+              scenario’s recorded schedules.{" "}
               {safeTimes.length > 0 && (
                 <>
                   Both safe fixes met your deadline. Their slowest recorded time was{" "}

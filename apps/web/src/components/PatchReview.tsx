@@ -5,6 +5,7 @@ import type { Review } from "../routes/index";
 import { CausalBreakdown } from "./CausalBreakdown";
 import { DiffInspector } from "./DiffInspector";
 import { Exhibit } from "./Exhibit";
+import { IncidentSequence } from "./IncidentSequence";
 import { ProbeConsole } from "./ProbeConsole";
 import { ReplayChart } from "./ReplayChart";
 import { ReplayMatrix } from "./ReplayMatrix";
@@ -333,7 +334,7 @@ export function PatchReview({ scenario, review, flaggedIndices, onFlags }: Revie
             </details>
             <details className="disclosure">
               <summary>All recorded results</summary>
-              <ReplayMatrix scenario={scenario} grade={grade} />
+              <ReplayMatrix scenario={scenario} selection={selection} grade={grade} />
             </details>
           </>
         )}
@@ -351,6 +352,10 @@ export function PatchReview({ scenario, review, flaggedIndices, onFlags }: Revie
             onToggleFlag={toggleFlag}
             onClearFlags={() => onFlags([])}
           />
+        </details>
+        <details className="disclosure" open={scenario.id === "PR-01"}>
+          <summary>Recorded fault sequence</summary>
+          <IncidentSequence scenario={scenario} />
         </details>
         <details className="disclosure">
           <summary>Recorded probes and traces</summary>

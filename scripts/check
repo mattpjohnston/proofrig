@@ -210,7 +210,8 @@ PY
     tests.test_sandbox_runner.SandboxValidationAndCliTests \
     tests.test_api_and_starters.StarterArchiveContractTests \
     tests.test_eval_and_packs.PackAndEvalFastContractTests \
-    tests.test_pr01_hardening
+    tests.test_pr01_hardening \
+    tests.test_oap_scorer.OapScorerContractTests
 }
 
 run_web_lane() {

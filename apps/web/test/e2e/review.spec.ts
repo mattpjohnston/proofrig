@@ -1,4 +1,7 @@
+import { createServer } from "node:http";
+import process from "node:process";
 import { expect, test } from "@playwright/test";
+import { graderPort } from "../../playwright.config";
 import type { ContainerGradeResponse } from "../../src/lib/submission";
 
 const cases = [
@@ -407,4 +410,27 @@ test("safe fix cards label reference outcomes when the plan rejects both fixes",
   const comparison = page.getByRole("region", { name: "Comparison of valid architectures" });
   await expect(comparison.getByText("Reference pass", { exact: true })).toHaveCount(2);
   await expect(comparison.getByText("PASS", { exact: true })).toHaveCount(0);
+});
+
+test("the preview sends starter downloads to the grader named by PROOFRIG_GRADER_URL", async ({ request }) => {
+  test.skip(process.env["PROOFRIG_WEB_EXTERNAL_SERVER"] === "1", "the external server chooses its own grader");
+  const archive = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
+  const paths: (string | undefined)[] = [];
+  const grader = createServer((req, res) => {
+    paths.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/gzip" }).end(archive);
+  });
+  await new Promise<void>((resolve, reject) => {
+    grader.once("error", reject).listen(graderPort, "127.0.0.1", resolve);
+  });
+  try {
+    const response = await request.get("/api/starter/pr01");
+    expect(response.status()).toBe(200);
+    expect(await response.body()).toEqual(archive);
+    expect(paths).toEqual(["/api/starters/pr01.tar.gz"]);
+  } finally {
+    await new Promise((resolve) => {
+      grader.close(resolve);
+    });
+  }
 });

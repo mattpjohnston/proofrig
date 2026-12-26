@@ -111,6 +111,7 @@ _VALID_STATUSES = frozenset({"completed", "incomplete"})
 _VALID_GRADER_MODES = frozenset({"sandbox", "local"})
 _VALID_USAGE_MODES = frozenset({"metered", "unmetered-stub"})
 _VALID_OCI_RUNTIMES = frozenset({"podman", "docker"})
+_ENFORCED_CODING_NETWORK_POLICIES = frozenset({"api-allowlist-oci", "api-allowlist-proxy"})
 
 
 def classify_taxonomy(observed_codes: Iterable[str]) -> tuple[str, list[str]]:
@@ -504,6 +505,48 @@ def _validate_budget_and_timing_fields(record: Mapping[str, Any]) -> None:
     ):
         raise ValueError(f"max_total_cost_usd must be None or a positive finite number, got {max_total_cost!r}.")
 
+    _validate_optional_preflight_fields(record)
+
+
+def _validate_optional_preflight_fields(record: Mapping[str, Any]) -> None:
+    if "cost_gbp" in record and record["cost_gbp"] is not None:
+        _require_non_negative_float(record, "cost_gbp")
+
+    if "max_total_cost_gbp" in record and record["max_total_cost_gbp"] is not None:
+        val = record["max_total_cost_gbp"]
+        if (
+            not isinstance(val, (int, float))
+            or isinstance(val, bool)
+            or not math.isfinite(float(val))
+            or float(val) <= 0.0
+        ):
+            raise ValueError(f"max_total_cost_gbp must be None or a positive finite number, got {val!r}.")
+
+    if "cumulative_cost_gbp" in record and record["cumulative_cost_gbp"] is not None:
+        _require_non_negative_float(record, "cumulative_cost_gbp")
+
+    if "cumulative_cost_gbp_complete" in record and not isinstance(record["cumulative_cost_gbp_complete"], bool):
+        raise ValueError("cumulative_cost_gbp_complete must be bool when present.")
+
+    t_path = record.get("transcript_path")
+    t_sha = record.get("transcript_sha256")
+    if t_path is not None and (not isinstance(t_path, str) or not t_path.strip()):
+        raise ValueError(f"transcript_path must be a non-empty string or None, got {t_path!r}.")
+    if t_sha is not None and (not isinstance(t_sha, str) or not _SHA256_RE.fullmatch(t_sha)):
+        raise ValueError(f"transcript_sha256 must be a 64-char hex SHA-256 or None, got {t_sha!r}.")
+    if (t_path is None) != (t_sha is None):
+        raise ValueError("transcript_path and transcript_sha256 must both be set or both be None.")
+
+    if "egress_blocked_count" in record:
+        _require_non_negative_int(record, "egress_blocked_count")
+
+    if "coding_egress_endpoints" in record:
+        endpoints = record["coding_egress_endpoints"]
+        if not isinstance(endpoints, list) or not all(isinstance(ep, str) and ep.strip() for ep in endpoints):
+            raise ValueError("coding_egress_endpoints must be a list of non-empty strings.")
+        if record.get("coding_network_policy") in _ENFORCED_CODING_NETWORK_POLICIES and not endpoints:
+            raise ValueError("Enforced coding_network_policy requires non-empty coding_egress_endpoints.")
+
 
 def _validate_artifact_fields(record: Mapping[str, Any]) -> None:
     for list_str_key in ("agent_command", "changed_files", "tamper_findings"):
@@ -541,6 +584,13 @@ def _validate_passing_invariants(record: Mapping[str, Any]) -> None:
     max_total = record.get("max_total_cost_usd")
     if max_total is not None and float(record["cumulative_cost_usd"]) > float(max_total) + 1e-9:
         raise ValueError("P0 records must stay within max_total_cost_usd.")
+    max_total_gbp = record.get("max_total_cost_gbp")
+    if max_total_gbp is not None:
+        cum_gbp = record.get("cumulative_cost_gbp")
+        if record.get("cost_gbp") is None or cum_gbp is None:
+            raise ValueError("P0 records with max_total_cost_gbp require non-null cost_gbp and cumulative_cost_gbp.")
+        if float(cum_gbp) > float(max_total_gbp) + 1e-9:
+            raise ValueError("P0 records must stay within max_total_cost_gbp.")
 
     track = cast(SubmissionKind, record["track"])
     scenario = cast(ScenarioId, record["scenario"])
@@ -631,6 +681,26 @@ def _validate_taxonomy_track_and_verifier_consistency(record: Mapping[str, Any],
         )
 
 
+def _check_gbp_cross_invariants(record: Mapping[str, Any], all_codes: set[str]) -> bool:
+    gbp_cap = record.get("max_total_cost_gbp")
+    cost_gbp = record.get("cost_gbp")
+    cum_gbp = record.get("cumulative_cost_gbp")
+    if cost_gbp is not None and cum_gbp is not None and float(cum_gbp) + 1e-9 < float(cost_gbp):
+        raise ValueError("cumulative_cost_gbp cannot be less than trial cost_gbp.")
+    if (
+        gbp_cap is not None
+        and record.get("cumulative_cost_gbp_complete") is False
+        and (record["status"] != "incomplete" or "H2" not in all_codes)
+    ):
+        raise ValueError("Incomplete cumulative_cost_gbp under max_total_cost_gbp requires incomplete status and H2.")
+    return (
+        gbp_cap is not None
+        and cum_gbp is not None
+        and float(cum_gbp) > float(gbp_cap) + 1e-9
+        and record["primary_code"] not in INFRA_CODES
+    )
+
+
 def _validate_cross_field_invariants(record: Mapping[str, Any]) -> None:
     all_codes = {record["primary_code"], *record["secondary_codes"]}
     _validate_taxonomy_track_and_verifier_consistency(record, all_codes)
@@ -644,7 +714,10 @@ def _validate_cross_field_invariants(record: Mapping[str, Any]) -> None:
         raise ValueError("cumulative_cost_usd cannot be less than trial cost_usd.")
 
     cost_overflow = cost_usd is not None and float(cost_usd) > float(record["max_cost_usd"]) + 1e-9
-    if (record["agent_timed_out"] or record["turns"] > record["max_turns"] or cost_overflow) and "A7" not in all_codes:
+    gbp_overflow = _check_gbp_cross_invariants(record, all_codes)
+    if (
+        record["agent_timed_out"] or record["turns"] > record["max_turns"] or cost_overflow or gbp_overflow
+    ) and "A7" not in all_codes:
         raise ValueError("Agent timeout or cap overflow must record taxonomy code 'A7'.")
 
     st = record.get("starter_tests")

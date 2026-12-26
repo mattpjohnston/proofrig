@@ -1,4 +1,4 @@
-"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `serve`)."""
+"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `serve`)."""
 
 from __future__ import annotations
 
@@ -23,13 +23,23 @@ from engine.api import (
     GraderApiServer,
     normalize_scenario_id,
 )
-from engine.eval_runner import EvalConfig, GraderMode, UsageMode, run_eval, summarize_eval_records
+from engine.eval_runner import (
+    EvalConfig,
+    GraderMode,
+    UsageMode,
+    add_preflight_eval_args,
+    extract_preflight_eval_kwargs,
+    run_eval,
+    summarize_eval_records,
+)
+from engine.oap_scorer import add_oap_score_subparser, run_oap_score_cli
 from engine.pack import (
     _export_and_verify_starter,
     _replace_directory_from_stage,
     export_split_pack,
     validate_open_pack,
 )
+from engine.public_release import export_public_release_repo
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
@@ -185,6 +195,24 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 sys.stdout.write(f"Exported separate withheld manifest to {result['withheld_dir']}\n")
         return 0
 
+    if args.pack_action == "export-public-repo":
+        scenarios = tuple(s.strip() for s in args.scenarios.split(",") if s.strip())
+        result = export_public_release_repo(
+            args.dir,
+            scenarios=scenarios,
+            init_git=not bool(args.no_git),
+            force=bool(args.force),
+        )
+        if args.json:
+            sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        else:
+            commit_note = f" | commit={result['commit_sha'][:12]}" if result.get("commit_sha") else ""
+            sys.stdout.write(
+                f"Exported public open release repo to {result['dest']} "
+                f"(scenarios={','.join(scenarios)}{commit_note})\n"
+            )
+        return 0
+
     manifest = validate_open_pack(args.path)
     if args.json:
         sys.stdout.write(json.dumps({"ok": True, "manifest": manifest}, indent=2) + "\n")
@@ -220,6 +248,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         model_id=args.model_id,
         reasoning_effort=args.reasoning_effort,
         coding_network_policy=args.coding_network_policy,
+        **extract_preflight_eval_kwargs(args),
     )
     records = run_eval(config)
     summary = summarize_eval_records(records)
@@ -275,6 +304,7 @@ def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     p_eval.add_argument("--model-id", default="unknown")
     p_eval.add_argument("--reasoning-effort", default="unspecified")
     p_eval.add_argument("--coding-network-policy", default="unspecified")
+    add_preflight_eval_args(p_eval)
     p_eval.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
 
 
@@ -310,11 +340,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pack_export.add_argument("--force", action="store_true", help="Overwrite an existing non-empty directory.")
     p_pack_export.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    p_pack_export_pub = pack_sub.add_parser(
+        "export-public-repo",
+        help="Export a clean zero-leakage public open release repository.",
+    )
+    p_pack_export_pub.add_argument("--dir", type=Path, required=True, help="Target directory.")
+    p_pack_export_pub.add_argument(
+        "--scenarios",
+        default="pr01,pr02,pr03",
+        help="Comma-separated scenario IDs to export (default: pr01,pr02,pr03).",
+    )
+    p_pack_export_pub.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Skip initializing a single-commit git repository in the output directory.",
+    )
+    p_pack_export_pub.add_argument("--force", action="store_true", help="Overwrite an existing non-empty directory.")
+    p_pack_export_pub.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     p_pack_validate = pack_sub.add_parser("validate", help="Validate an open proofrig-pack/v1 directory.")
     p_pack_validate.add_argument("path", type=Path, help="Path to open pack directory.")
     p_pack_validate.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     _add_eval_subparser(sub)
+    add_oap_score_subparser(sub)
 
     p_serve = sub.add_parser("serve", help="Run the local ProofRig Grader HTTP API.")
     p_serve.add_argument("--host", default=DEFAULT_HOST)
@@ -365,6 +414,8 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         return _cmd_pack(args)
     if args.command == "eval":
         return _cmd_eval(args)
+    if args.command == "oap-score":
+        return run_oap_score_cli(args)
     return _cmd_serve(args)
 
 

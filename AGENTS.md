@@ -33,3 +33,5 @@ Copy the matching configs from `tooling/<language>/` in mattpjohnston/repo-seed.
 - Rust: rustfmt, clippy `-D warnings` with pedantic, cargo deny.
 - Go: gofmt/gofumpt, golangci-lint (strict set), go vet.
 - C/C++: clang-format, clang-tidy with warnings as errors, `-Wall -Wextra -Werror`, and sanitizers in tests.
+
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, interface rules, and the threat model.

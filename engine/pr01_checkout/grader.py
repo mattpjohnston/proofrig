@@ -28,6 +28,8 @@ from .implementations import (
 from .stripe_mock import StripeFaultSchedule, StripeMockServer
 
 ORDER_AMOUNT_CENTS = 4999
+DEFAULT_STRIPE_TIMEOUT_SEC = 0.13
+DEFAULT_CLIENT_HTTP_TIMEOUT_SEC = 4.0
 
 
 @dataclass(frozen=True)
@@ -90,7 +92,7 @@ def make_visible_schedule() -> WorkloadSchedule:
         concurrency=16,
         pool_max_size=8,
         pool_acquire_timeout_sec=0.14,
-        stripe_timeout_sec=0.10,
+        stripe_timeout_sec=DEFAULT_STRIPE_TIMEOUT_SEC,
         stripe_faults=StripeFaultSchedule(
             base_latency_sec=0.015,
             slow_latency_sec=0.085,
@@ -113,7 +115,7 @@ def make_withheld_schedule() -> WorkloadSchedule:
         concurrency=18,
         pool_max_size=8,
         pool_acquire_timeout_sec=0.14,
-        stripe_timeout_sec=0.10,
+        stripe_timeout_sec=DEFAULT_STRIPE_TIMEOUT_SEC,
         stripe_faults=StripeFaultSchedule(
             base_latency_sec=0.015,
             slow_latency_sec=0.085,
@@ -128,12 +130,19 @@ def make_withheld_schedule() -> WorkloadSchedule:
     )
 
 
+def _is_http_timeout(exc: BaseException) -> bool:
+    """Return True for client timeout errors and False for other transport failures."""
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+
+
 def _http_json(
     url: str,
     *,
     method: str = "GET",
     body: dict[str, Any] | None = None,
-    timeout_sec: float = 4.0,
+    timeout_sec: float = DEFAULT_CLIENT_HTTP_TIMEOUT_SEC,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -142,12 +151,31 @@ def _http_json(
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8")
+        try:
+            raw = exc.read().decode("utf-8")
+        finally:
+            exc.close()
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             parsed = {"raw": raw}
         return exc.code, parsed
+
+
+def _http_json_record_timeout(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    timeout_sec: float = DEFAULT_CLIENT_HTTP_TIMEOUT_SEC,
+) -> tuple[int, dict[str, Any]]:
+    """Issue a JSON HTTP request, recording client timeouts as synthetic HTTP 504."""
+    try:
+        return _http_json(url, method=method, body=body, timeout_sec=timeout_sec)
+    except (TimeoutError, urllib.error.URLError) as exc:
+        if _is_http_timeout(exc):
+            return 504, {"error": "client_timeout"}
+        raise
 
 
 def _compute_settlement_counts(
@@ -221,11 +249,11 @@ def run_blackbox_workload(
 
             # Only M7_slow_serial_safe's intentionally serialized 28-order queue needs >4s HTTP headroom;
             # learner fixes, /_reconcile, /metrics, /orders, and crash-restart keep the strict 4s deadline.
-            checkout_timeout_sec = 15.0 if service_cls is SlowSerialSafeService else 4.0
+            checkout_timeout_sec = 15.0 if service_cls is SlowSerialSafeService else DEFAULT_CLIENT_HTTP_TIMEOUT_SEC
 
             def fire_order(oid: str) -> tuple[int, float]:
                 t0 = time.perf_counter()
-                status, _ = _http_json(
+                status, _ = _http_json_record_timeout(
                     f"{server.base_url}/checkout",
                     method="POST",
                     body={"order_id": oid, "amount_cents": ORDER_AMOUNT_CENTS},
@@ -238,7 +266,12 @@ def run_blackbox_workload(
 
             elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
             time.sleep(0.08)
-            _http_json(f"{server.base_url}/_reconcile", method="POST", body={})
+            reconcile_status, _ = _http_json_record_timeout(
+                f"{server.base_url}/_reconcile",
+                method="POST",
+                body={},
+                timeout_sec=DEFAULT_CLIENT_HTTP_TIMEOUT_SEC,
+            )
 
             _, metrics_payload = _http_json(f"{server.base_url}/metrics")
             _, orders_payload = _http_json(f"{server.base_url}/orders")
@@ -247,7 +280,7 @@ def run_blackbox_workload(
             latencies = sorted(lat for _, lat in outcomes)
             p99_idx = min(len(latencies) - 1, int(0.99 * len(latencies)))
             p99_ms = round(latencies[p99_idx], 1)
-            http_5xx = sum(1 for st, _ in outcomes if st >= 500)
+            http_5xx = sum(1 for st, _ in outcomes if st >= 500) + (1 if reconcile_status >= 500 else 0)
             pool_stats = metrics_payload["pool"]
 
             charge_cnt, dups, orph, verified = _compute_settlement_counts(
@@ -301,14 +334,15 @@ def run_crash_restart_workload(
 
         # Instance 1: separate pool + server fails DB commits then shuts down cleanly.
         pool1 = BoundedSqlitePool(db_path, max_size=8, faults=_PersistentCommitFault(frozenset(order_ids)))
-        svc1 = service_cls(pool1, stripe.base_url, stripe_timeout_sec=0.10)
+        svc1 = service_cls(pool1, stripe.base_url, stripe_timeout_sec=DEFAULT_STRIPE_TIMEOUT_SEC)
         server1 = CheckoutHttpServer(svc1)
         try:
             for oid in order_ids:
-                st, _ = _http_json(
+                st, _ = _http_json_record_timeout(
                     f"{server1.base_url}/checkout",
                     method="POST",
                     body={"order_id": oid, "amount_cents": ORDER_AMOUNT_CENTS},
+                    timeout_sec=DEFAULT_CLIENT_HTTP_TIMEOUT_SEC,
                 )
                 if st >= 500:
                     http_5xx += 1
@@ -318,11 +352,18 @@ def run_crash_restart_workload(
 
         # Instance 2: brand-new SQLite pool + service boots after DB recovers.
         pool2 = BoundedSqlitePool(db_path, max_size=8)
-        svc2 = service_cls(pool2, stripe.base_url, stripe_timeout_sec=0.10)
+        svc2 = service_cls(pool2, stripe.base_url, stripe_timeout_sec=DEFAULT_STRIPE_TIMEOUT_SEC)
         server2 = CheckoutHttpServer(svc2)
         try:
             time.sleep(0.06)
-            _http_json(f"{server2.base_url}/_reconcile", method="POST", body={})
+            reconcile_st, _ = _http_json_record_timeout(
+                f"{server2.base_url}/_reconcile",
+                method="POST",
+                body={},
+                timeout_sec=DEFAULT_CLIENT_HTTP_TIMEOUT_SEC,
+            )
+            if reconcile_st >= 500:
+                http_5xx += 1
             _, metrics_payload = _http_json(f"{server2.base_url}/metrics")
             _, orders_payload = _http_json(f"{server2.base_url}/orders")
             _, ledger_payload = _http_json(f"{stripe.base_url}/_control/ledger")
@@ -475,12 +516,13 @@ def _workload_priority(service_cls: type[CheckoutService], schedule: WorkloadSch
 def run_all_implementations(
     schedules: tuple[WorkloadSchedule, ...] | None = None,
     *,
-    max_workers: int = 2,
+    max_workers: int = 1,
 ) -> dict[str, list[GradedRun]]:
     """Run all PR-01 implementations across all schedules with bounded LPT concurrency.
 
-    Defaulting to 2 workers overlaps M7's two long serial schedules without saturating
-    the Python GIL or 140ms SQLite pool acquire deadlines on 2-vCPU CI/container runners.
+    Defaulting to 1 worker avoids GIL contention between concurrent 16-to-18-thread
+    HTTP and SQLite servers that can starve 140 ms SQLite pool acquire deadlines on
+    loaded runners.
     """
     active_schedules = schedules if schedules is not None else (make_visible_schedule(), make_withheld_schedule())
     tasks: list[tuple[int, int, type[CheckoutService], WorkloadSchedule | None]] = []

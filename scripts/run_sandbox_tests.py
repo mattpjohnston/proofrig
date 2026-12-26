@@ -40,17 +40,30 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_sandbox_runner",
     "tests.test_api_and_starters",
     "tests.test_eval_and_packs",
+    "tests.test_pr01_hardening",
+    "tests.test_oap_scorer",
+    "tests.test_release1_preflight",
+    "tests.test_distribution",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
     "tests.test_api_and_starters.StarterArchiveContractTests",
     "tests.test_eval_and_packs.PackAndEvalFastContractTests",
+    "tests.test_pr01_hardening",
+    "tests.test_oap_scorer.OapScorerContractTests",
+    "tests.test_release1_preflight.Release1PreflightFastTests",
+    "tests.test_distribution.DistributionContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",
     "tests.test_api_and_starters.GraderApiAndStartersTests",
     "tests.test_eval_and_packs.EvalSandboxContractTests",
+    "tests.test_oap_scorer.OapScorerContainerE2ETests",
+    "tests.test_release1_preflight.CodingSandboxContainerE2ETests",
 )
+# OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)
+# because CI runners lack the optional `oap` CLI. Run explicitly when `oap` is installed:
+#   python3 -m unittest tests.test_oap_live_cli.OapBenchLiveE2ETests
 
 # Schedule longest tests first (LPT) so slow timeout/PR-01 runs overlap with fast tests.
 _LPT_PRIORITY: dict[str, int] = {

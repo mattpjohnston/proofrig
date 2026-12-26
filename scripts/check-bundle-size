@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+# Baseline measured 2026-12-25 on apps/web/.cloudflare/output/v1/workers/default/assets:
+# JS 182,177 B gzip, CSS 8,779 B gzip, total 190,956 B gzip.
+# Ceilings allow ~20% headroom before failing CI.
+JS_LIMIT="${JS_GZIP_LIMIT:-220000}"
+CSS_LIMIT="${CSS_GZIP_LIMIT:-11000}"
+TOTAL_LIMIT="${TOTAL_GZIP_LIMIT:-231000}"
+
+python3 - "$JS_LIMIT" "$CSS_LIMIT" "$TOTAL_LIMIT" <<'PY'
+import gzip
+import pathlib
+import sys
+
+js_limit, css_limit, total_limit = map(int, sys.argv[1:4])
+root = pathlib.Path("apps/web/.cloudflare/output/v1/workers/default/assets")
+if not root.is_dir():
+    raise SystemExit(f"missing build output directory: {root}")
+
+js_files = sorted(root.rglob("*.js"))
+css_files = sorted(root.rglob("*.css"))
+if not js_files:
+    raise SystemExit(f"no JS assets found under: {root}")
+
+js = sum(len(gzip.compress(p.read_bytes(), compresslevel=9)) for p in js_files)
+css = sum(len(gzip.compress(p.read_bytes(), compresslevel=9)) for p in css_files)
+total = js + css
+
+print(f"{root} .js gzip: {js} B (limit {js_limit} B)")
+print(f"{root} .css gzip: {css} B (limit {css_limit} B)")
+print(f"{root} total JS+CSS gzip: {total} B (limit {total_limit} B)")
+
+failed = False
+if js > js_limit:
+    print(f"FAIL: JS gzip {js} exceeds limit {js_limit}", file=sys.stderr)
+    failed = True
+if css > css_limit:
+    print(f"FAIL: CSS gzip {css} exceeds limit {css_limit}", file=sys.stderr)
+    failed = True
+if total > total_limit:
+    print(f"FAIL: total JS+CSS gzip {total} exceeds limit {total_limit}", file=sys.stderr)
+    failed = True
+if failed:
+    raise SystemExit(1)
+PY

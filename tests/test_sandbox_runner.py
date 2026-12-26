@@ -712,12 +712,15 @@ class SandboxRunnerContractTests(unittest.TestCase):
         assert len(fix_res.report["schedules"]) == 3
 
     def test_pr01_slow_reconciliation_hits_strict_four_second_deadline(self) -> None:
+        stop_event = threading.Event()
+
         class SlowReconcileLearnerService(SafeOutboxService):
             name = "slow_reconcile_learner"
 
             def flush_background(self) -> None:
-                time.sleep(4.5)
-                super().flush_background()
+                stop_event.wait(4.5)
+                if not stop_event.is_set():
+                    super().flush_background()
 
         sched = pr01_grader.WorkloadSchedule(
             name="reconcile_deadline_probe",
@@ -725,15 +728,16 @@ class SandboxRunnerContractTests(unittest.TestCase):
             concurrency=1,
             pool_max_size=4,
             pool_acquire_timeout_sec=0.14,
-            stripe_timeout_sec=0.10,
+            stripe_timeout_sec=0.13,
             stripe_faults=pr01_grader.StripeFaultSchedule(),
             db_faults=pr01_grader.DbFaultConfig(),
         )
         try:
-            pr01_grader.run_blackbox_workload(SlowReconcileLearnerService, sched)
-            raise AssertionError("Expected TimeoutError when learner flush_background exceeds 4s deadline.")
-        except TimeoutError:
-            pass
+            run = pr01_grader.run_blackbox_workload(SlowReconcileLearnerService, sched)
+        finally:
+            stop_event.set()
+        assert run.telemetry.http_5xx >= 1, run.telemetry
+        assert not pr01_grader.spec_complete_durable(run.telemetry), run.telemetry
 
     def test_interrupted_runner_cleans_up_container_and_process_tree(self) -> None:
         _, runtime_bin = detect_runtime()

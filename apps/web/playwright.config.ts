@@ -14,6 +14,7 @@ if (!Number.isInteger(workers) || workers < 1 || workers > 16) {
 }
 
 const url = `http://127.0.0.1:${port}`;
+export const graderPort = port === 65535 ? port - 1 : port + 1;
 const useExternalServer = process.env["PROOFRIG_WEB_EXTERNAL_SERVER"] === "1";
 
 export default defineConfig({
@@ -30,6 +31,7 @@ export default defineConfig({
           // Disable Cloudflare local explorer & OTLP trace collector during E2E preview runs;
           // otherwise concurrent reloads saturate workerd's SQLite OTLP export and stall under I/O load.
           env: {
+            PROOFRIG_GRADER_URL: `http://127.0.0.1:${graderPort}`,
             X_LOCAL_EXPLORER: "false",
             X_LOCAL_OBSERVABILITY: "false",
           },

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -766,6 +766,7 @@ def _execute_container(
     cleanup_timeout_sec: float,
     max_output_bytes: int,
     cancel_event: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[bool, bool, int, str, str, bool, bool]:
     """Run the container command with bounded stream readers and bounded teardown."""
     if cancel_event is not None and cancel_event.is_set():
@@ -783,6 +784,7 @@ def _execute_container(
     try:
         proc = subprocess.Popen(
             cmd,
+            env=dict(env) if env is not None else None,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

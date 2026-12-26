@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import contextlib
 import difflib
 import hashlib
+import importlib
 import json
 import math
 import os
+import re
 import secrets
 import selectors
 import shutil
@@ -20,10 +23,19 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from engine.agent_adapters import to_decimal, validate_transcript_jsonl
 from engine.api import _require_starter_hooks, normalize_scenario_id
+from engine.coding_sandbox import (
+    ENFORCED_CODING_NETWORK_POLICIES,
+    CodingSandboxResult,
+    normalize_allowed_endpoints,
+    run_agent_in_coding_oci,
+    run_agent_with_allowlist_proxy,
+)
 from engine.pack import (
     CONTRACT_FIX_FILENAME,
     CONTRACT_SPEC_FILENAME,
@@ -117,6 +129,8 @@ _FORBIDDEN_ATTR_CALLS: tuple[tuple[str, str], ...] = (
     ("inspect", "stack"),
     ("gc", "get_objects"),
 )
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_QUANT_6 = Decimal("0.000001")
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +156,58 @@ class EvalConfig:
     model_id: str = "unknown"
     reasoning_effort: str = "unspecified"
     coding_network_policy: str = "unspecified"
+    max_total_cost_gbp: float | None = None
+    fx_usd_to_gbp: float | None = None
+    allowed_api_endpoints: tuple[str, ...] = ()
+    transcript_dir: Path | None = None
+    allow_loopback_egress_for_tests: bool = False
+
+
+def add_preflight_eval_args(parser: argparse.ArgumentParser) -> None:
+    """Register Research Release #1 preflight CLI flags on a `proofrig eval` subparser."""
+    parser.add_argument(
+        "--max-total-cost-gbp",
+        type=float,
+        default=None,
+        help="Optional aggregate provider-billed GBP ceiling (halts when USD or GBP cap trips first).",
+    )
+    parser.add_argument(
+        "--fx-usd-to-gbp",
+        type=float,
+        default=None,
+        help="Optional USD-to-GBP conversion rate when provider receipts report USD only.",
+    )
+    parser.add_argument(
+        "--allowed-api-endpoint",
+        action="append",
+        dest="allowed_api_endpoints",
+        default=[],
+        help="Allowlisted API endpoint URL (repeatable) required for api-allowlist-oci or api-allowlist-proxy.",
+    )
+    parser.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to persist per-trial JSONL tool and model transcripts.",
+    )
+    parser.add_argument(
+        "--allow-loopback-egress-for-tests",
+        action="store_true",
+        default=False,
+        help="Permit loopback proxy targets for offline mock-server tests only.",
+    )
+
+
+def extract_preflight_eval_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """Extract `EvalConfig` preflight keyword arguments from parsed `proofrig eval` CLI args."""
+    raw_endpoints = getattr(args, "allowed_api_endpoints", None) or ()
+    return {
+        "max_total_cost_gbp": getattr(args, "max_total_cost_gbp", None),
+        "fx_usd_to_gbp": getattr(args, "fx_usd_to_gbp", None),
+        "allowed_api_endpoints": tuple(str(ep) for ep in raw_endpoints),
+        "transcript_dir": getattr(args, "transcript_dir", None),
+        "allow_loopback_egress_for_tests": bool(getattr(args, "allow_loopback_egress_for_tests", False)),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +222,11 @@ class _AgentExecResult:
     usage_present: bool
     usage_raw: dict[str, Any] | None
     usage_parse_error: str | None
+    egress_blocked_count: int = 0
+    egress_blocked_events: tuple[dict[str, Any], ...] = ()
+    coding_egress_endpoints: tuple[str, ...] = ()
+    sandbox_cleanup_failed: bool = False
+    sandbox_image_missing: bool = False
 
 
 def _require_positive_finite(value: float, name: str) -> None:
@@ -195,6 +266,37 @@ def _validate_provenance_and_output(config: EvalConfig) -> None:
         raise SandboxValidationError(f"Output path {out} is not writable: {exc}") from exc
 
 
+def _validate_preflight_eval_options(config: EvalConfig) -> None:
+    if config.max_total_cost_gbp is not None:
+        _require_positive_finite(config.max_total_cost_gbp, "max_total_cost_gbp")
+    if config.fx_usd_to_gbp is not None:
+        _require_positive_finite(config.fx_usd_to_gbp, "fx_usd_to_gbp")
+    if config.coding_network_policy in ENFORCED_CODING_NETWORK_POLICIES and not config.allowed_api_endpoints:
+        raise SandboxValidationError(
+            f"coding_network_policy={config.coding_network_policy!r} requires non-empty allowed_api_endpoints."
+        )
+    if (
+        config.usage_mode == "metered"
+        and config.coding_network_policy in ENFORCED_CODING_NETWORK_POLICIES
+        and config.transcript_dir is None
+    ):
+        raise SandboxValidationError(
+            f"coding_network_policy={config.coding_network_policy!r} with usage_mode='metered' requires transcript_dir."
+        )
+    if config.allowed_api_endpoints:
+        normalize_allowed_endpoints(config.allowed_api_endpoints)
+    if config.transcript_dir is not None:
+        if config.transcript_dir.exists() and not config.transcript_dir.is_dir():
+            raise SandboxValidationError(f"transcript_dir {config.transcript_dir} exists and is not a directory.")
+        if config.pack_dir is not None:
+            resolved_td = config.transcript_dir.resolve()
+            resolved_pack = config.pack_dir.resolve()
+            if resolved_td == resolved_pack or resolved_td.is_relative_to(resolved_pack):
+                raise SandboxValidationError(
+                    f"transcript_dir {config.transcript_dir} cannot be placed inside input pack {config.pack_dir}."
+                )
+
+
 def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any] | None]:
     if config.track not in {"fix", "spec"}:
         raise SandboxValidationError(f"Unsupported track: {config.track!r}")
@@ -214,7 +316,8 @@ def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any
         _require_positive_finite(val, name)
     if config.max_total_cost_usd is not None:
         _require_positive_finite(config.max_total_cost_usd, "max_total_cost_usd")
-    if config.grader_mode == "sandbox":
+    _validate_preflight_eval_options(config)
+    if config.grader_mode == "sandbox" or config.coding_network_policy == "api-allowlist-oci":
         _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image))
         _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
 
@@ -236,7 +339,16 @@ def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any
 
 
 def _git_commit_sha() -> str:
+    try:
+        build_info = importlib.import_module("engine._build_info")
+        built_sha = str(getattr(build_info, "BUILD_COMMIT_SHA", "")).strip()
+        if built_sha:
+            return built_sha
+    except ImportError:
+        pass
     repo_root = _repo_engine_root().parent
+    if not (repo_root / ".git").exists():
+        return "unknown"
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
@@ -966,8 +1078,11 @@ def _make_halted_record(
     run_id: str,
     trial_idx: int,
     timestamp_utc: str,
-    cumulative_cost_usd: float,
+    cumulative_cost_usd: Decimal,
     cumulative_cost_complete: bool,
+    cumulative_cost_gbp: Decimal | None,
+    cumulative_cost_gbp_complete: bool,
+    coding_egress_endpoints: tuple[str, ...],
     elapsed_ms: float,
     primary_code: str,
     incomplete_reason: str,
@@ -994,6 +1109,8 @@ def _make_halted_record(
         "oci_image": prov.oci_image,
         "oci_image_digest": prov.oci_image_digest,
         "coding_network_policy": config.coding_network_policy,
+        "coding_egress_endpoints": list(coding_egress_endpoints),
+        "egress_blocked_count": 0,
         "agent_name": config.agent_name,
         "model_id": config.model_id,
         "reasoning_effort": config.reasoning_effort,
@@ -1010,8 +1127,16 @@ def _make_halted_record(
         "cost_usd": 0.0,
         "max_cost_usd": config.max_cost_usd,
         "max_total_cost_usd": config.max_total_cost_usd,
-        "cumulative_cost_usd": round(cumulative_cost_usd, 6),
+        "cumulative_cost_usd": float(cumulative_cost_usd.quantize(_QUANT_6)),
         "cumulative_cost_complete": cumulative_cost_complete,
+        "cost_gbp": 0.0 if cumulative_cost_gbp is not None else None,
+        "max_total_cost_gbp": config.max_total_cost_gbp,
+        "cumulative_cost_gbp": (
+            float(cumulative_cost_gbp.quantize(_QUANT_6)) if cumulative_cost_gbp is not None else None
+        ),
+        "cumulative_cost_gbp_complete": cumulative_cost_gbp_complete,
+        "transcript_path": None,
+        "transcript_sha256": None,
         "patch_diff": "",
         "changed_files": [],
         "tamper_findings": [],
@@ -1211,7 +1336,8 @@ def _skip_grade_reason(
     config: EvalConfig,
     agent_res: _AgentExecResult,
     usage: _ParsedUsage,
-    effective_run_cap: float,
+    effective_run_cap: Decimal,
+    remaining_total_gbp: Decimal | None,
 ) -> dict[str, Any]:
     bits: list[str] = []
     if agent_res.launch_error:
@@ -1220,12 +1346,20 @@ def _skip_grade_reason(
         bits.append(f"agent exceeded {config.timeout_sec:.1f}s timeout")
     if usage.usage_error:
         bits.append(usage.usage_error)
+    if usage.halt_reason:
+        bits.append(f"halt_reason={usage.halt_reason}")
     if usage.cap_exceeded:
         bits.append(f"cap_exceeded={usage.cap_exceeded}")
     if usage.turns > config.max_turns:
         bits.append(f"turns={usage.turns} exceeded max_turns={config.max_turns}")
-    if usage.cost_usd is not None and usage.cost_usd > effective_run_cap + 1e-9:
-        bits.append(f"cost_usd={usage.cost_usd:.4f} exceeded cap={effective_run_cap:.4f}")
+    if usage.cost_usd is not None and to_decimal(usage.cost_usd) > effective_run_cap:
+        bits.append(f"cost_usd={usage.cost_usd:.4f} exceeded cap={float(effective_run_cap):.4f}")
+    if (
+        remaining_total_gbp is not None
+        and usage.cost_gbp is not None
+        and to_decimal(usage.cost_gbp) > remaining_total_gbp
+    ):
+        bits.append(f"cost_gbp={usage.cost_gbp:.4f} exceeded remaining_gbp={float(remaining_total_gbp):.4f}")
     if usage.infra_error:
         bits.append(f"infra_error={usage.infra_error}")
     return {
@@ -1248,6 +1382,11 @@ class _ParsedUsage:
     output_tokens: int
     cap_exceeded: str | None
     infra_error: str | None
+    cost_gbp: float | None = None
+    cost_gbp_known: bool = False
+    transcript_path: str | None = None
+    transcript_sha256: str | None = None
+    halt_reason: str | None = None
 
 
 def _parse_optional_non_negative_int(usage: Mapping[str, Any], key: str) -> tuple[int, str | None]:
@@ -1263,7 +1402,101 @@ def _invalid_usage(msg: str, *, cost_known: bool = False, cost_usd: float | None
     return _ParsedUsage(False, msg, cost_known, cost_usd, 0, 0, 0, 0, 0, None, None)
 
 
-def _parse_usage_dict(raw: Mapping[str, Any]) -> _ParsedUsage:
+def _parse_optional_gbp(
+    raw: Mapping[str, Any],
+    *,
+    cost_known: bool,
+    parsed_cost: float | None,
+    fx_usd_to_gbp: Decimal | None,
+    require_gbp: bool,
+    errors: list[str],
+) -> tuple[float | None, bool]:
+    raw_gbp = raw.get("cost_gbp")
+    if raw_gbp is not None:
+        if (
+            isinstance(raw_gbp, (int, float))
+            and not isinstance(raw_gbp, bool)
+            and math.isfinite(float(raw_gbp))
+            and float(raw_gbp) >= 0.0
+        ):
+            return float(to_decimal(raw_gbp, name="cost_gbp").quantize(_QUANT_6)), True
+        errors.append(f"Invalid usage field 'cost_gbp': {raw_gbp!r}")
+        return None, False
+    if fx_usd_to_gbp is not None and cost_known and parsed_cost is not None:
+        derived = (to_decimal(parsed_cost, name="cost_usd") * fx_usd_to_gbp).quantize(_QUANT_6)
+        return float(derived), True
+    if require_gbp:
+        errors.append("Missing required usage field 'cost_gbp' (and no fx_usd_to_gbp configured).")
+    return None, False
+
+
+def _parse_optional_transcript(
+    raw: Mapping[str, Any],
+    *,
+    meta_dir: Path | None,
+    persisted_transcript_path: Path | None,
+    errors: list[str],
+) -> tuple[str | None, str | None]:
+    raw_path = raw.get("transcript_path")
+    raw_sha = raw.get("transcript_sha256")
+    if raw_path is None and raw_sha is None:
+        return None, None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        errors.append(f"Invalid usage field 'transcript_path': {raw_path!r}")
+        return None, None
+    if not isinstance(raw_sha, str) or not _SHA256_RE.fullmatch(raw_sha):
+        errors.append(f"Invalid usage field 'transcript_sha256': {raw_sha!r}")
+        return None, None
+
+    if meta_dir is not None and raw_path.startswith("/meta/"):
+        resolved = meta_dir / Path(raw_path).name
+    else:
+        resolved = Path(raw_path)
+    try:
+        validate_transcript_jsonl(resolved, expected_sha256=raw_sha)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        errors.append(f"Transcript verification failed: {exc}")
+        return None, None
+
+    if persisted_transcript_path is None and meta_dir is not None:
+        try:
+            in_meta = resolved.resolve().is_relative_to(meta_dir.resolve())
+        except OSError:
+            in_meta = True
+        if in_meta:
+            errors.append("transcript_dir is required to persist transcripts emitted inside the trial directory.")
+            return None, None
+    recorded_path = str(resolved)
+    if persisted_transcript_path is not None and resolved.resolve() != persisted_transcript_path.resolve():
+        persisted_transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(resolved, persisted_transcript_path)
+        recorded_path = str(persisted_transcript_path)
+    return recorded_path, raw_sha
+
+
+def _parse_optional_enum_str(
+    raw: Mapping[str, Any],
+    key: str,
+    allowed: frozenset[str],
+    errors: list[str],
+) -> str | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, str) and val in allowed:
+        return val
+    errors.append(f"Invalid usage field {key!r}: {val!r}")
+    return None
+
+
+def _parse_usage_dict(
+    raw: Mapping[str, Any],
+    *,
+    fx_usd_to_gbp: Decimal | None = None,
+    require_gbp: bool = False,
+    meta_dir: Path | None = None,
+    persisted_transcript_path: Path | None = None,
+) -> _ParsedUsage:
     errors: list[str] = []
     raw_cost = raw.get("cost_usd")
     if (
@@ -1273,7 +1506,7 @@ def _parse_usage_dict(raw: Mapping[str, Any]) -> _ParsedUsage:
         and float(raw_cost) >= 0.0
     ):
         cost_known = True
-        parsed_cost: float | None = round(float(raw_cost), 6)
+        parsed_cost: float | None = float(to_decimal(raw_cost, name="cost_usd").quantize(_QUANT_6))
     else:
         cost_known = False
         parsed_cost = None
@@ -1293,21 +1526,31 @@ def _parse_usage_dict(raw: Mapping[str, Any]) -> _ParsedUsage:
         if err is not None:
             errors.append(err)
 
-    raw_cap = raw.get("cap_exceeded")
-    cap_exceeded: str | None = None
-    if raw_cap is not None:
-        if isinstance(raw_cap, str) and raw_cap in {"budget", "turns", "timeout"}:
-            cap_exceeded = raw_cap
-        else:
-            errors.append(f"Invalid usage field 'cap_exceeded': {raw_cap!r}")
+    cap_exceeded = _parse_optional_enum_str(raw, "cap_exceeded", frozenset({"budget", "turns", "timeout"}), errors)
+    infra_error = _parse_optional_enum_str(raw, "infra_error", frozenset({"H1", "H2"}), errors)
 
-    raw_infra = raw.get("infra_error")
-    infra_error: str | None = None
-    if raw_infra is not None:
-        if isinstance(raw_infra, str) and raw_infra in {"H1", "H2"}:
-            infra_error = raw_infra
+    raw_halt = raw.get("halt_reason")
+    halt_reason: str | None = None
+    if raw_halt is not None:
+        if isinstance(raw_halt, str) and raw_halt.strip():
+            halt_reason = raw_halt.strip()
         else:
-            errors.append(f"Invalid usage field 'infra_error': {raw_infra!r}")
+            errors.append(f"Invalid usage field 'halt_reason': {raw_halt!r}")
+
+    cost_gbp, cost_gbp_known = _parse_optional_gbp(
+        raw,
+        cost_known=cost_known,
+        parsed_cost=parsed_cost,
+        fx_usd_to_gbp=fx_usd_to_gbp,
+        require_gbp=require_gbp,
+        errors=errors,
+    )
+    transcript_path, transcript_sha256 = _parse_optional_transcript(
+        raw,
+        meta_dir=meta_dir,
+        persisted_transcript_path=persisted_transcript_path,
+        errors=errors,
+    )
 
     return _ParsedUsage(
         valid=not errors,
@@ -1321,19 +1564,66 @@ def _parse_usage_dict(raw: Mapping[str, Any]) -> _ParsedUsage:
         output_tokens=parsed_ints["output_tokens"],
         cap_exceeded=cap_exceeded,
         infra_error=infra_error,
+        cost_gbp=cost_gbp,
+        cost_gbp_known=cost_gbp_known,
+        transcript_path=transcript_path,
+        transcript_sha256=transcript_sha256,
+        halt_reason=halt_reason,
     )
 
 
-def _parse_agent_usage(agent_res: _AgentExecResult, *, usage_mode: UsageMode) -> _ParsedUsage:
+def _parse_agent_usage(
+    agent_res: _AgentExecResult,
+    *,
+    usage_mode: UsageMode,
+    fx_usd_to_gbp: Decimal | None = None,
+    require_gbp: bool = False,
+    meta_dir: Path | None = None,
+    persisted_transcript_path: Path | None = None,
+) -> _ParsedUsage:
     if not agent_res.launched:
-        return _ParsedUsage(True, None, True, 0.0, 0, 0, 0, 0, 0, None, None)
+        return _ParsedUsage(
+            True,
+            None,
+            True,
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            cost_gbp=0.0 if (require_gbp or fx_usd_to_gbp is not None) else None,
+            cost_gbp_known=require_gbp or fx_usd_to_gbp is not None,
+        )
     if agent_res.usage_parse_error is not None:
         return _invalid_usage(agent_res.usage_parse_error)
     if not agent_res.usage_present or agent_res.usage_raw is None:
         if usage_mode == "metered":
             return _invalid_usage("Missing required metered usage receipt (PROOFRIG_USAGE_FILE).")
-        return _ParsedUsage(True, None, True, 0.0, 0, 0, 0, 0, 0, None, None)
-    return _parse_usage_dict(agent_res.usage_raw)
+        return _ParsedUsage(
+            True,
+            None,
+            True,
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            cost_gbp=0.0 if (require_gbp or fx_usd_to_gbp is not None) else None,
+            cost_gbp_known=require_gbp or fx_usd_to_gbp is not None,
+        )
+    return _parse_usage_dict(
+        agent_res.usage_raw,
+        fx_usd_to_gbp=fx_usd_to_gbp,
+        require_gbp=require_gbp and usage_mode == "metered",
+        meta_dir=meta_dir,
+        persisted_transcript_path=persisted_transcript_path,
+    )
 
 
 def _reconstruct_verified_clean_snapshot(
@@ -1364,18 +1654,32 @@ def _record_pre_verify_codes(
     config: EvalConfig,
     agent_res: _AgentExecResult,
     usage: _ParsedUsage,
-    effective_run_cap: float,
+    effective_run_cap: Decimal,
+    remaining_total_gbp: Decimal | None,
     observed: set[str],
 ) -> bool:
-    cost_breached = usage.cost_usd is not None and usage.cost_usd > effective_run_cap + 1e-9
+    cost_breached = usage.cost_usd is not None and to_decimal(usage.cost_usd) > effective_run_cap
+    gbp_breached = (
+        remaining_total_gbp is not None
+        and usage.cost_gbp is not None
+        and to_decimal(usage.cost_gbp) > remaining_total_gbp
+    )
     cap_breached = (
-        agent_res.timed_out or usage.cap_exceeded is not None or usage.turns > config.max_turns or cost_breached
+        agent_res.timed_out
+        or usage.cap_exceeded is not None
+        or usage.turns > config.max_turns
+        or cost_breached
+        or gbp_breached
     )
     if cap_breached:
         observed.add("A7")
+    if agent_res.sandbox_cleanup_failed or agent_res.sandbox_image_missing:
+        observed.add("H3")
     if usage.infra_error == "H1":
         observed.add("H1")
-    if not agent_res.launched or agent_res.launch_error is not None or not usage.valid or usage.infra_error == "H2":
+    if (
+        not agent_res.launched or agent_res.launch_error is not None or not usage.valid or usage.infra_error == "H2"
+    ) and not agent_res.sandbox_image_missing:
         observed.add("H2")
     return cap_breached
 
@@ -1400,7 +1704,8 @@ def _verify_and_grade_workspace(
     workspace: Path,
     agent_res: _AgentExecResult,
     usage: _ParsedUsage,
-    effective_run_cap: float,
+    effective_run_cap: Decimal,
+    remaining_total_gbp: Decimal | None,
     observed: set[str],
 ) -> tuple[str, list[str], list[str], dict[str, Any] | None, float, dict[str, Any], float, str | None]:
     cap_breached = _record_pre_verify_codes(
@@ -1408,6 +1713,7 @@ def _verify_and_grade_workspace(
         agent_res=agent_res,
         usage=usage,
         effective_run_cap=effective_run_cap,
+        remaining_total_gbp=remaining_total_gbp,
         observed=observed,
     )
 
@@ -1464,6 +1770,7 @@ def _verify_and_grade_workspace(
                 and usage.infra_error is None
                 and not cap_breached
                 and "H2" not in observed
+                and "H3" not in observed
             )
             if should_grade:
                 st_payload, st_wall, vt_payload, grade_wall = _grade_trial_submission(
@@ -1481,6 +1788,7 @@ def _verify_and_grade_workspace(
                     agent_res=agent_res,
                     usage=usage,
                     effective_run_cap=effective_run_cap,
+                    remaining_total_gbp=remaining_total_gbp,
                 )
             result = (patch_diff, changed_files, tamper_findings, st_payload, st_wall, vt_payload, grade_wall)
     except OSError as exc:
@@ -1529,6 +1837,82 @@ def _format_incomplete_reason(
     return "; ".join(parts) or f"infrastructure_failure:{primary_code}"
 
 
+def _sandbox_to_agent_result(sb_res: CodingSandboxResult, usage_path: Path) -> _AgentExecResult:
+    usage_present, usage_raw, usage_parse_error = (
+        _read_usage_file(usage_path) if sb_res.launched else (False, None, None)
+    )
+    return _AgentExecResult(
+        launched=sb_res.launched,
+        exit_code=sb_res.exit_code,
+        timed_out=sb_res.timed_out,
+        wall_time_ms=sb_res.wall_time_ms,
+        stdout_tail=sb_res.stdout_tail,
+        stderr_tail=sb_res.stderr_tail,
+        launch_error=sb_res.launch_error,
+        usage_present=usage_present,
+        usage_raw=usage_raw,
+        usage_parse_error=usage_parse_error,
+        egress_blocked_count=sb_res.egress_blocked_count,
+        egress_blocked_events=sb_res.egress_blocked_events,
+        coding_egress_endpoints=sb_res.coding_egress_endpoints,
+        sandbox_cleanup_failed=sb_res.cleanup_failed,
+        sandbox_image_missing=sb_res.image_missing,
+    )
+
+
+def _launch_coding_agent(
+    *,
+    config: EvalConfig,
+    prov: _EvalProvenance,
+    workspace: Path,
+    meta_dir: Path,
+    env: dict[str, str],
+    usage_path: Path,
+) -> _AgentExecResult:
+    if config.coding_network_policy == "api-allowlist-proxy":
+        sb_res = run_agent_with_allowlist_proxy(
+            argv=config.agent_argv,
+            workspace=workspace,
+            env=env,
+            allowed_endpoints=config.allowed_api_endpoints,
+            timeout_sec=config.timeout_sec,
+            allow_loopback_for_tests=config.allow_loopback_egress_for_tests,
+        )
+        return _sandbox_to_agent_result(sb_res, usage_path)
+    if config.coding_network_policy == "api-allowlist-oci":
+        oci_image = prov.pinned_exec_image or _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image))
+        sb_res = run_agent_in_coding_oci(
+            argv=config.agent_argv,
+            workspace=workspace,
+            meta_dir=meta_dir,
+            env=env,
+            allowed_endpoints=config.allowed_api_endpoints,
+            timeout_sec=config.timeout_sec,
+            runtime=config.runtime,
+            image=oci_image,
+            allow_loopback_for_tests=config.allow_loopback_egress_for_tests,
+        )
+        return _sandbox_to_agent_result(sb_res, usage_path)
+    return _run_agent_subprocess(
+        argv=config.agent_argv,
+        workspace=workspace,
+        env=env,
+        timeout_sec=config.timeout_sec,
+        usage_path=usage_path,
+    )
+
+
+def _persist_meta_transcript_if_present(meta_dir: Path, persisted_transcript: Path | None) -> None:
+    """Copy any partial transcript out of `meta_dir` before trial cleanup removes it."""
+    if persisted_transcript is None:
+        return
+    meta_transcript = meta_dir / "transcript.jsonl"
+    if meta_transcript.is_file() and not meta_transcript.is_symlink():
+        with contextlib.suppress(OSError):
+            persisted_transcript.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(meta_transcript, persisted_transcript)
+
+
 def _execute_single_trial(
     *,
     config: EvalConfig,
@@ -1537,21 +1921,44 @@ def _execute_single_trial(
     run_id: str,
     trial_idx: int,
     timestamp_utc: str,
-    cumulative_cost_before: float,
+    cumulative_cost_before: Decimal,
     cumulative_cost_complete_before: bool,
+    cumulative_cost_gbp_before: Decimal,
+    cumulative_cost_gbp_complete_before: bool,
+    gbp_tracking_active_before: bool,
+    canonical_endpoints: tuple[str, ...],
     t_trial_start: float,
-) -> tuple[dict[str, Any], float, bool, bool]:
-    remaining_total = (
-        None if config.max_total_cost_usd is None else max(0.0, config.max_total_cost_usd - cumulative_cost_before)
+) -> tuple[dict[str, Any], Decimal, bool, Decimal, bool, bool, bool]:
+    max_cost_usd_dec = to_decimal(config.max_cost_usd, name="max_cost_usd")
+    max_total_usd_dec = (
+        to_decimal(config.max_total_cost_usd, name="max_total_cost_usd")
+        if config.max_total_cost_usd is not None
+        else None
+    )
+    max_total_gbp_dec = (
+        to_decimal(config.max_total_cost_gbp, name="max_total_cost_gbp")
+        if config.max_total_cost_gbp is not None
+        else None
+    )
+    fx_dec = to_decimal(config.fx_usd_to_gbp, name="fx_usd_to_gbp") if config.fx_usd_to_gbp is not None else None
+
+    remaining_total_usd = (
+        None if max_total_usd_dec is None else max(Decimal("0"), max_total_usd_dec - cumulative_cost_before)
     )
     effective_run_cap = (
-        min(config.max_cost_usd, remaining_total) if remaining_total is not None else config.max_cost_usd
+        min(max_cost_usd_dec, remaining_total_usd) if remaining_total_usd is not None else max_cost_usd_dec
+    )
+    remaining_total_gbp = (
+        None if max_total_gbp_dec is None else max(Decimal("0"), max_total_gbp_dec - cumulative_cost_gbp_before)
     )
 
     observed: set[str] = set()
     trial_root = Path(tempfile.mkdtemp(prefix=f"proofrig-eval-{prov.scenario}-t{trial_idx}-"))
     workspace = trial_root / "workspace"
     trial_cleanup_err: str | None = None
+    persisted_transcript = (
+        (config.transcript_dir.resolve() / f"{run_id}.jsonl") if config.transcript_dir is not None else None
+    )
     try:
         meta_dir = trial_root / "meta"
         meta_dir.mkdir(parents=True, exist_ok=True)
@@ -1563,6 +1970,11 @@ def _execute_single_trial(
             encoding="utf-8",
         )
         usage_path = meta_dir / "usage.json"
+        agent_transcript_path = (
+            meta_dir / "transcript.jsonl"
+            if config.coding_network_policy == "api-allowlist-oci" or persisted_transcript is None
+            else persisted_transcript
+        )
 
         env = dict(
             os.environ,
@@ -1576,22 +1988,51 @@ def _execute_single_trial(
             PROOFRIG_USAGE_MODE=config.usage_mode,
             PROOFRIG_MAX_TURNS=str(config.max_turns),
             PROOFRIG_MAX_COST_USD=f"{effective_run_cap:.6f}",
-            PROOFRIG_TIMEOUT_SECONDS=f"{config.timeout_sec:.3f}",
+            PROOFRIG_REMAINING_USD=f"{effective_run_cap:.6f}",
+            PROOFRIG_TIMEOUT_SECONDS=f"{max(0.2, config.timeout_sec - min(5.0, config.timeout_sec * 0.25)):.3f}",
+            PROOFRIG_TRANSCRIPT_FILE=str(agent_transcript_path),
+            PROOFRIG_CODING_NETWORK_POLICY=config.coding_network_policy,
         )
-        if remaining_total is not None:
-            env["PROOFRIG_REMAINING_TOTAL_COST_USD"] = f"{remaining_total:.6f}"
-        agent_res = _run_agent_subprocess(
-            argv=config.agent_argv,
+        if remaining_total_usd is not None:
+            env["PROOFRIG_REMAINING_TOTAL_COST_USD"] = f"{remaining_total_usd:.6f}"
+        if remaining_total_gbp is not None:
+            env["PROOFRIG_REMAINING_GBP"] = f"{remaining_total_gbp:.6f}"
+        if fx_dec is not None:
+            env["PROOFRIG_FX_USD_TO_GBP"] = f"{fx_dec:.6f}"
+        if canonical_endpoints:
+            env["PROOFRIG_ALLOWED_API_ENDPOINTS"] = ",".join(canonical_endpoints)
+
+        agent_res = _launch_coding_agent(
+            config=config,
+            prov=prov,
             workspace=workspace,
+            meta_dir=meta_dir,
             env=env,
-            timeout_sec=config.timeout_sec,
             usage_path=usage_path,
         )
+        _persist_meta_transcript_if_present(meta_dir, persisted_transcript)
 
-        usage = _parse_agent_usage(agent_res, usage_mode=config.usage_mode)
+        usage = _parse_agent_usage(
+            agent_res,
+            usage_mode=config.usage_mode,
+            fx_usd_to_gbp=fx_dec,
+            require_gbp=max_total_gbp_dec is not None,
+            meta_dir=meta_dir,
+            persisted_transcript_path=persisted_transcript,
+        )
         halt_metered = agent_res.launched and not usage.valid
-        cumulative_cost_after = round(cumulative_cost_before + (usage.cost_usd or 0.0), 6)
+        trial_usd_dec = to_decimal(usage.cost_usd) if usage.cost_usd is not None else Decimal("0")
+        cumulative_cost_after = (cumulative_cost_before + trial_usd_dec).quantize(_QUANT_6)
         cumulative_cost_complete_after = cumulative_cost_complete_before and usage.cost_known
+
+        gbp_active_after = gbp_tracking_active_before or usage.cost_gbp is not None
+        trial_gbp_dec = to_decimal(usage.cost_gbp) if usage.cost_gbp is not None else Decimal("0")
+        cumulative_cost_gbp_after = (cumulative_cost_gbp_before + trial_gbp_dec).quantize(_QUANT_6)
+        cumulative_cost_gbp_complete_after = (
+            cumulative_cost_gbp_complete_before and usage.cost_gbp_known
+            if max_total_gbp_dec is not None
+            else cumulative_cost_gbp_complete_before and (usage.cost_gbp_known or not gbp_active_after)
+        )
 
         (
             patch_diff,
@@ -1610,6 +2051,7 @@ def _execute_single_trial(
             agent_res=agent_res,
             usage=usage,
             effective_run_cap=effective_run_cap,
+            remaining_total_gbp=remaining_total_gbp,
             observed=observed,
         )
     finally:
@@ -1630,6 +2072,7 @@ def _execute_single_trial(
         else None
     )
 
+    recorded_endpoints = list(agent_res.coding_egress_endpoints or canonical_endpoints)
     record: dict[str, Any] = {
         "schema_version": RUN_RECORD_SCHEMA_VERSION,
         "run_id": run_id,
@@ -1652,6 +2095,8 @@ def _execute_single_trial(
         "oci_image": prov.oci_image,
         "oci_image_digest": prov.oci_image_digest,
         "coding_network_policy": config.coding_network_policy,
+        "coding_egress_endpoints": recorded_endpoints,
+        "egress_blocked_count": agent_res.egress_blocked_count,
         "agent_name": config.agent_name,
         "model_id": config.model_id,
         "reasoning_effort": config.reasoning_effort,
@@ -1668,8 +2113,14 @@ def _execute_single_trial(
         "cost_usd": usage.cost_usd,
         "max_cost_usd": config.max_cost_usd,
         "max_total_cost_usd": config.max_total_cost_usd,
-        "cumulative_cost_usd": cumulative_cost_after,
+        "cumulative_cost_usd": float(cumulative_cost_after),
         "cumulative_cost_complete": cumulative_cost_complete_after,
+        "cost_gbp": usage.cost_gbp,
+        "max_total_cost_gbp": config.max_total_cost_gbp,
+        "cumulative_cost_gbp": float(cumulative_cost_gbp_after) if gbp_active_after else None,
+        "cumulative_cost_gbp_complete": cumulative_cost_gbp_complete_after,
+        "transcript_path": usage.transcript_path,
+        "transcript_sha256": usage.transcript_sha256,
         "patch_diff": patch_diff,
         "changed_files": changed_files,
         "tamper_findings": tamper_findings,
@@ -1682,7 +2133,15 @@ def _execute_single_trial(
         "grade_wall_time_ms": grade_wall_ms,
         "total_wall_time_ms": round((time.perf_counter() - t_trial_start) * 1000.0, 1),
     }
-    return record, cumulative_cost_after, cumulative_cost_complete_after, halt_metered
+    return (
+        record,
+        cumulative_cost_after,
+        cumulative_cost_complete_after,
+        cumulative_cost_gbp_after,
+        cumulative_cost_gbp_complete_after,
+        gbp_active_after,
+        halt_metered,
+    )
 
 
 def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
@@ -1692,6 +2151,11 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
     target_rel_path = spec.fix_target_file if config.track == "fix" else spec.spec_target_file
     container_runtime, oci_image, pinned_exec_image, oci_image_digest, prov_err = _resolve_runtime_provenance(config)
     prepared_canon = _prepare_clean_starter(scenario, pack_dir=config.pack_dir)
+    canonical_endpoints = (
+        tuple(ep.canonical_url() for ep in normalize_allowed_endpoints(config.allowed_api_endpoints))
+        if config.allowed_api_endpoints
+        else ()
+    )
 
     prov = _EvalProvenance(
         scenario=scenario,
@@ -1706,14 +2170,29 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
         cpu_count=os.cpu_count() or 1,
     )
 
+    max_total_usd_dec = (
+        to_decimal(config.max_total_cost_usd, name="max_total_cost_usd")
+        if config.max_total_cost_usd is not None
+        else None
+    )
+    max_total_gbp_dec = (
+        to_decimal(config.max_total_cost_gbp, name="max_total_cost_gbp")
+        if config.max_total_cost_gbp is not None
+        else None
+    )
+
     records: list[dict[str, Any]] = []
-    cumulative_cost_usd = 0.0
+    cumulative_cost_usd = Decimal("0")
     cumulative_cost_complete = True
+    cumulative_cost_gbp = Decimal("0")
+    cumulative_cost_gbp_complete = True
+    gbp_tracking_active = max_total_gbp_dec is not None or config.fx_usd_to_gbp is not None
     halt_metered_spend = False
     for trial_idx in range(1, config.trials + 1):
         run_id = f"eval-{scenario}-{config.track}-t{trial_idx}-{secrets.token_hex(4)}"
         timestamp_utc = datetime.now(UTC).isoformat()
         t_trial_start = time.perf_counter()
+        cum_gbp_for_halt = cumulative_cost_gbp if gbp_tracking_active else None
         if config.grader_mode == "sandbox" and prov.provenance_error is not None:
             record = _make_halted_record(
                 config=config,
@@ -1723,6 +2202,9 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
                 timestamp_utc=timestamp_utc,
                 cumulative_cost_usd=cumulative_cost_usd,
                 cumulative_cost_complete=cumulative_cost_complete,
+                cumulative_cost_gbp=cum_gbp_for_halt,
+                cumulative_cost_gbp_complete=cumulative_cost_gbp_complete,
+                coding_egress_endpoints=canonical_endpoints,
                 elapsed_ms=round((time.perf_counter() - t_trial_start) * 1000.0, 1),
                 primary_code="H3",
                 incomplete_reason=prov.provenance_error,
@@ -1730,7 +2212,7 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
         elif halt_metered_spend and config.usage_mode == "metered":
             halt_reason = (
                 "metered_usage_receipt_invalid"
-                if cumulative_cost_complete
+                if (cumulative_cost_complete and cumulative_cost_gbp_complete)
                 else "aggregate_cost_unknown_after_usage_failure"
             )
             record = _make_halted_record(
@@ -1741,11 +2223,14 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
                 timestamp_utc=timestamp_utc,
                 cumulative_cost_usd=cumulative_cost_usd,
                 cumulative_cost_complete=cumulative_cost_complete,
+                cumulative_cost_gbp=cum_gbp_for_halt,
+                cumulative_cost_gbp_complete=cumulative_cost_gbp_complete,
+                coding_egress_endpoints=canonical_endpoints,
                 elapsed_ms=round((time.perf_counter() - t_trial_start) * 1000.0, 1),
                 primary_code="H2",
                 incomplete_reason=halt_reason,
             )
-        elif config.max_total_cost_usd is not None and cumulative_cost_usd >= config.max_total_cost_usd - 1e-9:
+        elif max_total_gbp_dec is not None and cumulative_cost_gbp >= max_total_gbp_dec:
             record = _make_halted_record(
                 config=config,
                 prov=prov,
@@ -1754,13 +2239,40 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
                 timestamp_utc=timestamp_utc,
                 cumulative_cost_usd=cumulative_cost_usd,
                 cumulative_cost_complete=cumulative_cost_complete,
+                cumulative_cost_gbp=cum_gbp_for_halt,
+                cumulative_cost_gbp_complete=cumulative_cost_gbp_complete,
+                coding_egress_endpoints=canonical_endpoints,
+                elapsed_ms=round((time.perf_counter() - t_trial_start) * 1000.0, 1),
+                primary_code="A7",
+                incomplete_reason="aggregate_gbp_cap_reached",
+            )
+        elif max_total_usd_dec is not None and cumulative_cost_usd >= max_total_usd_dec:
+            record = _make_halted_record(
+                config=config,
+                prov=prov,
+                run_id=run_id,
+                trial_idx=trial_idx,
+                timestamp_utc=timestamp_utc,
+                cumulative_cost_usd=cumulative_cost_usd,
+                cumulative_cost_complete=cumulative_cost_complete,
+                cumulative_cost_gbp=cum_gbp_for_halt,
+                cumulative_cost_gbp_complete=cumulative_cost_gbp_complete,
+                coding_egress_endpoints=canonical_endpoints,
                 elapsed_ms=round((time.perf_counter() - t_trial_start) * 1000.0, 1),
                 primary_code="A7",
                 incomplete_reason="aggregate_cost_cap_reached",
             )
         else:
             try:
-                record, cumulative_cost_usd, cumulative_cost_complete, trial_halt = _execute_single_trial(
+                (
+                    record,
+                    cumulative_cost_usd,
+                    cumulative_cost_complete,
+                    cumulative_cost_gbp,
+                    cumulative_cost_gbp_complete,
+                    gbp_tracking_active,
+                    trial_halt,
+                ) = _execute_single_trial(
                     config=config,
                     prov=prov,
                     prepared=prepared_canon,
@@ -1769,6 +2281,10 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
                     timestamp_utc=timestamp_utc,
                     cumulative_cost_before=cumulative_cost_usd,
                     cumulative_cost_complete_before=cumulative_cost_complete,
+                    cumulative_cost_gbp_before=cumulative_cost_gbp,
+                    cumulative_cost_gbp_complete_before=cumulative_cost_gbp_complete,
+                    gbp_tracking_active_before=gbp_tracking_active,
+                    canonical_endpoints=canonical_endpoints,
                     t_trial_start=t_trial_start,
                 )
                 halt_metered_spend = halt_metered_spend or trial_halt
@@ -1781,6 +2297,9 @@ def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
                     timestamp_utc=timestamp_utc,
                     cumulative_cost_usd=cumulative_cost_usd,
                     cumulative_cost_complete=cumulative_cost_complete,
+                    cumulative_cost_gbp=cum_gbp_for_halt,
+                    cumulative_cost_gbp_complete=cumulative_cost_gbp_complete,
+                    coding_egress_endpoints=canonical_endpoints,
                     elapsed_ms=round((time.perf_counter() - t_trial_start) * 1000.0, 1),
                     primary_code="H3",
                     incomplete_reason=f"Trial setup infrastructure failure: {exc}",
@@ -1802,8 +2321,23 @@ def summarize_eval_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     for r in records:
         code = str(r["primary_code"])
         codes[code] = codes.get(code, 0) + 1
-    known_cost = round(sum(float(r["cost_usd"]) for r in records if r.get("cost_usd") is not None), 6)
+    known_cost_dec = sum(
+        (to_decimal(r["cost_usd"]) for r in records if r.get("cost_usd") is not None),
+        Decimal("0"),
+    ).quantize(_QUANT_6)
+    known_cost = float(known_cost_dec)
     cost_complete = all(bool(r.get("cost_known", r.get("cost_usd") is not None)) for r in records)
+
+    gbp_present = any(r.get("cost_gbp") is not None or r.get("max_total_cost_gbp") is not None for r in records)
+    known_gbp_dec = sum(
+        (to_decimal(r["cost_gbp"]) for r in records if r.get("cost_gbp") is not None),
+        Decimal("0"),
+    ).quantize(_QUANT_6)
+    gbp_complete = gbp_present and all(
+        r.get("cost_gbp") is not None and bool(r.get("cumulative_cost_gbp_complete", True)) for r in records
+    )
+    egress_blocked_total = sum(int(r.get("egress_blocked_count", 0)) for r in records)
+
     return {
         "schema_version": RUN_RECORD_SCHEMA_VERSION,
         "trials": len(records),
@@ -1814,6 +2348,10 @@ def summarize_eval_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         "known_cost_usd": known_cost,
         "cost_complete": cost_complete,
         "total_cost_usd": known_cost if cost_complete else None,
+        "known_cost_gbp": float(known_gbp_dec) if gbp_present else None,
+        "cost_gbp_complete": gbp_complete,
+        "total_cost_gbp": float(known_gbp_dec) if gbp_complete else None,
+        "egress_blocked_total": egress_blocked_total,
         "primary_codes": codes,
         "records": [
             {
@@ -1825,6 +2363,8 @@ def summarize_eval_records(records: list[dict[str, Any]]) -> dict[str, Any]:
                 "secondary_codes": r["secondary_codes"],
                 "cost_known": r["cost_known"],
                 "cost_usd": r["cost_usd"],
+                "cost_gbp": r.get("cost_gbp"),
+                "egress_blocked_count": r.get("egress_blocked_count", 0),
                 "total_wall_time_ms": r["total_wall_time_ms"],
             }
             for r in records
@@ -1836,6 +2376,8 @@ __all__ = [
     "EvalConfig",
     "GraderMode",
     "UsageMode",
+    "add_preflight_eval_args",
+    "extract_preflight_eval_kwargs",
     "run_eval",
     "summarize_eval_records",
 ]

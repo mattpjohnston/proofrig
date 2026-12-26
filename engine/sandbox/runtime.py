@@ -21,6 +21,7 @@ from typing import Any, Literal
 RuntimeKind = Literal["auto", "podman", "docker"]
 SubmissionKind = Literal["spec", "fix"]
 ScenarioId = Literal["pr01", "pr02", "pr03"]
+IsolationMode = Literal["in-container", "out-of-container"]
 
 DEFAULT_IMAGE = "docker.io/library/python:3.14-slim"
 MAX_SUBMISSION_BYTES = 256 * 1024
@@ -1004,8 +1005,20 @@ def grade_submission_in_sandbox(
     submission_kind: SubmissionKind,
     submission_source: str,
     config: SandboxConfig | None = None,
+    isolation_mode: IsolationMode = "in-container",
 ) -> SandboxGradeResult:
     """Execute an untrusted learner spec or fix inside an offline hardened OCI container."""
+    if isolation_mode not in {"in-container", "out-of-container"}:
+        raise SandboxValidationError(f"Unknown isolation_mode: {isolation_mode!r}")
+    if isolation_mode == "out-of-container":
+        from engine.sandbox.isolated_verifier import grade_submission_isolated  # noqa: PLC0415
+
+        return grade_submission_isolated(
+            scenario=scenario,
+            submission_kind=submission_kind,
+            submission_source=submission_source,
+            config=config,
+        )
     cfg = config or SandboxConfig()
     if scenario not in _SCENARIO_PACKAGES:
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")

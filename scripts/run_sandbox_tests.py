@@ -55,8 +55,9 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_api_and_starters.GraderApiAndStartersTests",
     "tests.test_eval_and_packs.EvalSandboxContractTests",
     "tests.test_oap_scorer.OapScorerContainerE2ETests",
-    "tests.test_oap_scorer.OapBenchLiveE2ETests",
 )
+# OapBenchLiveE2ETests requires the optional `oap` CLI (absent on CI runners) and
+# stays in tests.test_oap_scorer for explicit local runs on hosts with `oap`.
 
 # Schedule longest tests first (LPT) so slow timeout/PR-01 runs overlap with fast tests.
 _LPT_PRIORITY: dict[str, int] = {

@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic example placeholder in vendored skill reference doc"
+regexTarget = "secret"
+regexes = [
+    '^sk-live-abc123\.\.\.$',
+]

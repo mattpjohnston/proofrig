@@ -10,7 +10,7 @@ export const STARTER_TIMEOUT_MS = 10_000;
 export const GRADE_TIMEOUT_MS = 65_000;
 export const MAX_STARTER_ARCHIVE_BYTES = 2 * 1024 * 1024;
 
-export const SubmissionKindSchema = z.enum(["spec", "fix"]);
+const SubmissionKindSchema = z.enum(["spec", "fix"]);
 export type SubmissionKind = z.infer<typeof SubmissionKindSchema>;
 
 export const GraderScenarioSlugSchema = z.enum(["pr01", "pr02", "pr03"]);
@@ -32,11 +32,11 @@ export function utf8ByteLength(value: string): number {
   return utf8Encoder.encode(value).byteLength;
 }
 
-export function codePointLength(value: string): number {
+function codePointLength(value: string): number {
   return Array.from(value).length;
 }
 
-export function nonWhitespaceLength(value: string): number {
+function nonWhitespaceLength(value: string): number {
   return Array.from(value.replace(/\s+/g, "")).length;
 }
 
@@ -85,7 +85,7 @@ export type GraderHealthResult =
       readonly startCommand: typeof START_GRADER_COMMAND;
     };
 
-export const SpecGradeReportSchema = z.object({
+const SpecGradeReportSchema = z.object({
   kind: z.literal("spec"),
   scenario: GraderScenarioSlugSchema,
   defects_caught: z.number().int().nonnegative(),
@@ -99,10 +99,10 @@ export const SpecGradeReportSchema = z.object({
 
 export type SpecGradeReport = z.infer<typeof SpecGradeReportSchema>;
 
-export const FixTelemetryValueSchema = z.union([z.number(), z.boolean(), z.string(), z.null()]);
+const FixTelemetryValueSchema = z.union([z.number(), z.boolean(), z.string(), z.null()]);
 export type FixTelemetryValue = z.infer<typeof FixTelemetryValueSchema>;
 
-export const FixScheduleResultSchema = z.object({
+const FixScheduleResultSchema = z.object({
   schedule: z.string(),
   passed: z.boolean(),
   invariants: z.record(z.string(), z.boolean()).optional(),
@@ -111,7 +111,7 @@ export const FixScheduleResultSchema = z.object({
 
 export type FixScheduleResult = z.infer<typeof FixScheduleResultSchema>;
 
-export const FixGradeReportSchema = z.object({
+const FixGradeReportSchema = z.object({
   kind: z.literal("fix"),
   scenario: GraderScenarioSlugSchema,
   implementation: z.string().optional(),
@@ -120,7 +120,7 @@ export const FixGradeReportSchema = z.object({
 
 export type FixGradeReport = z.infer<typeof FixGradeReportSchema>;
 
-export const ContainerGradeReportSchema = z.discriminatedUnion("kind", [SpecGradeReportSchema, FixGradeReportSchema]);
+const ContainerGradeReportSchema = z.discriminatedUnion("kind", [SpecGradeReportSchema, FixGradeReportSchema]);
 export type ContainerGradeReport = z.infer<typeof ContainerGradeReportSchema>;
 
 const RawContainerGradePayloadSchema = z.object({

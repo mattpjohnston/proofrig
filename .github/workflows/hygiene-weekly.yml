@@ -1,0 +1,88 @@
+name: Hygiene Weekly
+
+on:
+  schedule:
+    - cron: "15 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.30.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install Python 3.14 and web dependencies
+        run: |
+          uv python install 3.14
+          uv sync --locked
+          pnpm --dir apps/web install --frozen-lockfile
+      - name: Weekly Python dead-code check
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          uvx --python 3.14 vulture engine tests docs/venture/model --min-confidence 80 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Weekly Python unused-dependency check
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          uvx --python 3.14 deptry . 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Weekly Python vulnerability audit
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          uv export --frozen --no-dev --no-emit-project --output-file /tmp/proofrig-reqs.txt
+          uvx --python 3.14 pip-audit -r /tmp/proofrig-reqs.txt --no-deps --disable-pip 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Weekly web production audit
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          pnpm --dir apps/web audit --prod --audit-level=high 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Repeat Python checks across hash seeds
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          for seed in 1 2 3; do
+            echo "=== python checks PYTHONHASHSEED=${seed} ===" | tee -a hygiene-report/summary.txt
+            PYTHONHASHSEED="$seed" ./scripts/check --python-only 2>&1 | tee -a hygiene-report/summary.txt
+          done
+      - name: Repeat shuffled web Vitest suite
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          for run in 1 2 3; do
+            echo "=== web vitest run ${run} ===" | tee -a hygiene-report/summary.txt
+            pnpm --dir apps/web exec vitest run --sequence.shuffle 2>&1 | tee -a hygiene-report/summary.txt
+          done
+      - name: Upload hygiene summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proofrig-hygiene-weekly
+          path: hygiene-report/
+          retention-days: 7

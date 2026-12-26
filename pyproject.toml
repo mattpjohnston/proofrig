@@ -50,3 +50,6 @@ python-version = "3.14"
 
 [tool.ty.terminal]
 error-on-warning = true
+
+[tool.deptry]
+known_first_party = ["economics", "engine", "tests"]

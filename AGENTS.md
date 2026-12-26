@@ -22,7 +22,7 @@ Use [Lauren Tan's engineering checklist](https://x.com/poteto/status/21300468732
 
 Run `scripts/project-check --plan` at the root to see the checks for this checkout. Read the commands before `scripts/project-check --run`. Add an executable `scripts/check` for project-specific setup and run the same check in CI. A plan does not prove that tests ran.
 
-Use `.agents/skills/verify-proofrig/SKILL.md` to run the built web app, local Grader API, and `engine.cli` end to end with saved evidence after changing UI flows, grading behavior, starter exports, packs, or CLI commands.
+Use `.agents/skills/verify-proofrig/SKILL.md` to run the built web app, local Grader API, and `engine.cli` end to end with saved evidence after changing UI flows, grading behavior, starter exports, packs, or CLI commands. Run it before you open the PR. If the change makes any of its steps wrong, update them in the same PR.
 
 ## Tooling
 

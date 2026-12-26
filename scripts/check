@@ -213,7 +213,8 @@ PY
     tests.test_pr01_hardening \
     tests.test_oap_scorer.OapScorerContractTests \
     tests.test_release1_preflight.Release1PreflightFastTests \
-    tests.test_distribution.DistributionContractTests
+    tests.test_distribution.DistributionContractTests \
+    tests.test_isolated_verifier.IsolatedVerifierContractTests
 }
 
 run_web_lane() {

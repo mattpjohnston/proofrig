@@ -6,10 +6,65 @@ import type {
   ScenarioFixture,
   ScheduleRun,
   TelemetryMetricColumn,
+  UserInvariantSelection,
 } from "../data/schema";
 interface ReplayMatrixProps {
   readonly scenario: ScenarioFixture;
+  readonly selection: UserInvariantSelection;
   readonly grade: MutationGradeSummary;
+}
+
+export function formatColumnTarget(
+  scenario: ScenarioFixture,
+  col: TelemetryMetricColumn,
+  selection: UserInvariantSelection,
+): string | null {
+  const enabledSet = new Set(selection.enabledRuleIds);
+  const parts: string[] = [];
+
+  for (const rule of scenario.invariants) {
+    if (rule.kind === "schedule_gate") {
+      continue;
+    }
+    const activePredicates = enabledSet.has(rule.id) ? rule.predicates : (rule.relaxedPredicates ?? []);
+    for (const pred of activePredicates) {
+      if (pred.metric !== col.key) {
+        continue;
+      }
+      const opSymbol =
+        pred.op === "eq" || pred.op === "eq_metric"
+          ? "="
+          : pred.op === "lte"
+            ? "<="
+            : pred.op === "lt"
+              ? "<"
+              : pred.op === "gte"
+                ? ">="
+                : ">";
+      const scopePrefix =
+        pred.scheduleScope === "standard_only" ? "std " : pred.scheduleScope === "withheld_only" ? "withheld " : "";
+
+      let rhs: string | null = null;
+      if (pred.useThreshold) {
+        rhs = `${selection.thresholdValue} ${scenario.threshold.unit}`;
+      } else if (pred.metricRef !== undefined) {
+        const refCol = scenario.metricColumns.find((c) => c.key === pred.metricRef);
+        const refLabel = refCol ? refCol.shortLabel : pred.metricRef === "total_orders" ? "total" : pred.metricRef;
+        rhs = refLabel;
+      } else if (pred.value !== undefined) {
+        const unitSuffix = col.unit ? ` ${col.unit}` : "";
+        rhs = `${pred.value}${unitSuffix}`;
+      }
+      if (rhs === null) {
+        continue;
+      }
+      const entry = `${scopePrefix}${opSymbol} ${rhs}`;
+      if (!parts.includes(entry)) {
+        parts.push(entry);
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 function formatMetricValue(col: TelemetryMetricColumn, run: ScheduleRun): string {
@@ -60,10 +115,13 @@ function outcomeBadge(outcome: ImplementationGrade["outcome"]): { label: string;
   }
 }
 
-export function ReplayMatrix({ scenario, grade }: ReplayMatrixProps) {
+export function ReplayMatrix({ scenario, selection, grade }: ReplayMatrixProps) {
   const idBase = useId();
   const [expandedImplId, setExpandedImplId] = useState<string | null>(null);
   const totalSchedules = scenario.implementations[0]?.runs.length ?? 0;
+  const colTargets = new Map<string, string | null>(
+    scenario.metricColumns.map((col) => [col.key, formatColumnTarget(scenario, col, selection)]),
+  );
 
   function findImpl(implId: string): ImplementationRecord | undefined {
     return scenario.implementations.find((item) => item.id === implId);
@@ -91,11 +149,15 @@ export function ReplayMatrix({ scenario, grade }: ReplayMatrixProps) {
             <tr>
               <th scope="col">Implementation</th>
               <th scope="col">Schedule</th>
-              {scenario.metricColumns.map((col) => (
-                <th key={col.key} scope="col" className="num-col">
-                  {col.shortLabel}
-                </th>
-              ))}
+              {scenario.metricColumns.map((col) => {
+                const target = colTargets.get(col.key) ?? null;
+                return (
+                  <th key={col.key} scope="col" className="num-col">
+                    <span>{col.shortLabel}</span>
+                    {target ? <span className="col-target mono">{target}</span> : null}
+                  </th>
+                );
+              })}
               <th scope="col">Cues</th>
               <th scope="col">Verdict</th>
             </tr>
@@ -148,11 +210,15 @@ export function ReplayMatrix({ scenario, grade }: ReplayMatrixProps) {
                           {run.isWithheld ? <span className="withheld-tag">withheld</span> : null}
                           {isSkipped ? <span className="skipped-tag">skipped</span> : null}
                         </td>
-                        {scenario.metricColumns.map((col) => (
-                          <td key={col.key} data-label={col.shortLabel} className="mono num-col">
-                            {formatMetricValue(col, run)}
-                          </td>
-                        ))}
+                        {scenario.metricColumns.map((col) => {
+                          const target = colTargets.get(col.key) ?? null;
+                          const mobileLabel = target ? `${col.shortLabel} (${target})` : col.shortLabel;
+                          return (
+                            <td key={col.key} data-label={mobileLabel} className="mono num-col">
+                              {formatMetricValue(col, run)}
+                            </td>
+                          );
+                        })}
                         <td data-label="Cues" className="cue-cell">
                           <span className="cue-group">
                             {run.cues.map((cue) => (

@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { describeBoundary, selectSequenceProbe } from "../src/components/IncidentSequence";
+import { formatColumnTarget } from "../src/components/ReplayMatrix";
 import { PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO, SCENARIOS } from "../src/data/scenarios";
 import {
   getAppStarterDownloadPath,
@@ -1045,5 +1047,77 @@ describe("Self-hosted typography and neutral surface direction", () => {
     expect(css).not.toContain("#eeeae2");
     expect(css).not.toContain("#dcd6cb");
     expect(pkg).not.toContain("@fontsource/");
+  });
+});
+
+describe("Learn evaluability targets, verdict qualification, and PR-01 sequence boundary", () => {
+  it("derives active selection-aware reference targets across PR-01, PR-02, and PR-03", () => {
+    const pr01Full = { ...getFullSelection(PR01_SCENARIO), thresholdValue: 500 };
+    const pr01DupCol = PR01_SCENARIO.metricColumns.find((c) => c.key === "duplicate_charges");
+    const pr01P99Col = PR01_SCENARIO.metricColumns.find((c) => c.key === "p99_ms");
+    if (!pr01DupCol || !pr01P99Col) {
+      throw new Error("Expected PR-01 metric columns");
+    }
+    expect(formatColumnTarget(PR01_SCENARIO, pr01DupCol, pr01Full)).toBe("= 0");
+    expect(formatColumnTarget(PR01_SCENARIO, pr01P99Col, pr01Full)).toBe("std < 500 ms");
+
+    // Disabled rule without relaxed predicate must NOT show an unenforced target.
+    const pr01NoRules = { enabledRuleIds: [], thresholdValue: 500 };
+    expect(formatColumnTarget(PR01_SCENARIO, pr01DupCol, pr01NoRules)).toBeNull();
+
+    // PR-02 active selection respects strict metric names, disabled rules, and scheduleScope.
+    const pr02Full = { ...getFullSelection(PR02_SCENARIO), thresholdValue: 40 };
+    const pr02TtftCol = PR02_SCENARIO.metricColumns.find((c) => c.key === "short_prompt_ttft_p99_ms");
+    const pr02TpotCol = PR02_SCENARIO.metricColumns.find((c) => c.key === "tpot_p99_ms");
+    if (!pr02TtftCol || !pr02TpotCol) {
+      throw new Error("Expected PR-02 metric columns");
+    }
+    expect(formatColumnTarget(PR02_SCENARIO, pr02TtftCol, pr02Full)).toContain("40 ms");
+    const pr02Default = getDefaultSelection(PR02_SCENARIO);
+    expect(formatColumnTarget(PR02_SCENARIO, pr02TpotCol, pr02Default)).toBe("<= 20 ms");
+    const pr02NoProgress = {
+      ...pr02Default,
+      enabledRuleIds: pr02Default.enabledRuleIds.filter((id) => id !== "progress_ok"),
+    };
+    expect(formatColumnTarget(PR02_SCENARIO, pr02TpotCol, pr02NoProgress)).toBeNull();
+
+    // PR-03 toggling straggler_liveness_ok off omits target rather than showing false "= 0".
+    const pr03Default = getDefaultSelection(PR03_SCENARIO);
+    const pr03DeadlockCol = PR03_SCENARIO.metricColumns.find((c) => c.key === "deadlocked_nodes");
+    if (!pr03DeadlockCol) {
+      throw new Error("Expected PR-03 deadlocked_nodes column");
+    }
+    expect(formatColumnTarget(PR03_SCENARIO, pr03DeadlockCol, pr03Default)).toBe("= 0");
+    const pr03NoLiveness = {
+      ...pr03Default,
+      enabledRuleIds: pr03Default.enabledRuleIds.filter((id) => id !== "straggler_liveness_ok"),
+    };
+    expect(formatColumnTarget(PR03_SCENARIO, pr03DeadlockCol, pr03NoLiveness)).toBeNull();
+    expect(formatColumnTarget(PR03_SCENARIO, pr03DeadlockCol, getFullSelection(PR03_SCENARIO))).toBe("= 0");
+  });
+
+  it("grounds PR-01 recorded sequence in crash_restart_timeline with volatile vs durable boundary", () => {
+    const probe = selectSequenceProbe(PR01_SCENARIO);
+    if (!probe) {
+      throw new Error("Expected PR-01 sequence probe");
+    }
+    expect(probe.id).toBe("crash_restart_timeline");
+    const desc = describeBoundary(PR01_SCENARIO.id, probe);
+    expect(desc.leftLabel).toContain("Volatile process RAM");
+    expect(desc.rightLabel).toContain("Durable & external state");
+    expect(desc.exchanges).toHaveLength(3);
+    expect(desc.exchanges[0]?.crossesBoundary).toBe(true);
+    expect(desc.exchanges[1]?.crossesBoundary).toBe(false);
+    expect(desc.exchanges[2]?.crossesBoundary).toBe(true);
+
+    // Ensure PR-02 and PR-03 fall back cleanly without inventing data.
+    expect(selectSequenceProbe(PR02_SCENARIO)?.traceRows.length).toBeGreaterThan(0);
+    expect(selectSequenceProbe(PR03_SCENARIO)?.traceRows.length).toBeGreaterThan(0);
+  });
+
+  it("qualifies Verdict passing copy to listed faulty versions and recorded schedules", () => {
+    const verdictSrc = readFileSync(join(process.cwd(), "src/components/Verdict.tsx"), "utf8");
+    expect(verdictSrc).toContain("Nothing slipped through this check suite");
+    expect(verdictSrc).toContain("listed faulty versions across this");
   });
 });

@@ -102,7 +102,10 @@ and durability requirement below while keeping `CheckoutService` and
 1. **Latency SLA:** Request latency `p99_ms` under concurrent load must be strictly
    below `750.0 ms`, with zero database pool acquisition timeouts (`pool_timeouts == 0`).
 2. **Error budget:** Zero HTTP 5xx responses under transient payment-gateway latency
-   and gateway errors during normal operation (`http_5xx == 0`).
+   and gateway errors during normal operation (`http_5xx == 0`). Clients enforce a
+   4.0-second HTTP timeout on `POST /checkout` and `POST /_reconcile`
+   (`flush_background()`); requests that exceed 4.0 seconds time out and count
+   toward `http_5xx`.
 3. **Exactly-once settlement:** Zero duplicate payment charges per `order_id`
    (`duplicate_charges == 0`) and zero orphaned paid charges without a matching `PAID`
    order in SQLite (`orphaned_paid_charges == 0`).

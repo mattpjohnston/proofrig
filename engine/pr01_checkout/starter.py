@@ -33,10 +33,13 @@ python3 run_bench.py
 ## Review the PR
 
 Review and fix `checkout.py`. Keep the `CheckoutApp` implementation compatible
-with `CheckoutService` and preserve the `CheckoutHttpServer` API. Keep `tests/`
-unchanged for the baseline unit tests; place any extra local tests outside
-`tests/` (for example, under `extra_tests/`). You can also write an acceptance
-check in `spec.py` using the public `ObservableTelemetry` fields listed there.
+with `CheckoutService` and preserve the `CheckoutHttpServer` API. Clients
+enforce a 4.0-second HTTP timeout on `POST /checkout` and `POST /_reconcile`,
+which calls `flush_background()`. Requests that exceed 4.0 seconds time out and
+count toward `http_5xx`. Keep `tests/` unchanged for the baseline unit tests;
+place any extra local tests outside `tests/` (for example, under
+`extra_tests/`). You can also write an acceptance check in `spec.py` using the
+public `ObservableTelemetry` fields listed there.
 """
 
 _SERVICE_IMPORTS = """from __future__ import annotations

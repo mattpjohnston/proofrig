@@ -7,6 +7,7 @@ verdict scoring, and SHA-256 provenance sealing strictly outside guest memory an
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Protocol, TypeGuard, cast, runtime_checkable
 
 from engine.coding_sandbox import _read_http_head, _split_runtime_env, _terminate_pgroup
 from engine.pr01_checkout import db as pr01_db
@@ -39,7 +40,10 @@ from engine.pr01_checkout import starter as pr01_starter
 from engine.pr01_checkout import stripe_mock as pr01_stripe
 from engine.pr02_llm_batcher import grader as pr02_grader
 from engine.pr02_llm_batcher import implementations as pr02_impl
+from engine.pr03_checkpoint_fanout import fabric as pr03_fabric
 from engine.pr03_checkpoint_fanout import grader as pr03_grader
+from engine.pr03_checkpoint_fanout import resources as pr03_resources
+from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.runtime import (
     SANDBOX_RUN_LABEL_KEY,
     STDERR_TAIL_CHARS,
@@ -69,15 +73,26 @@ from engine.sandbox.runtime import (
 ISOLATION_MODE_OUT_OF_CONTAINER = "out-of-container"
 SPEC_GUEST_PROTOCOL = "proofrig-isolated-spec/v1"
 SPEC_ERROR_PREFIX = "PROOFRIG_SPEC_ERROR:"
+PR03_GUEST_PROTOCOL = "isolated-fanout/v1"
+PR03_ERROR_PREFIX = "FANOUT_GUEST_ERROR:"
 PROVENANCE_VERSION = "proofrig-verdict-seal/v1"
 
 _CONTAINER_UDS_DIR = "/run/proofrig-uds"
 _STRIPE_SOCK_NAME = "stripe.sock"
 _CONTROL_SOCK_NAME = "control.sock"
 _FAULT_SOCK_NAME = "fault.sock"
+_FABRIC_SOCK_NAME = "fabric.sock"
 _PR01_CRASH_ORDER_IDS: tuple[str, ...] = ("crash-01", "crash-02", "crash-03")
 _PR01_STARTER_PRUNE_FILES: tuple[str, ...] = ("stripe_mock.py", "run_bench.py", "spec.py")
 _PR01_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
+_PR03_STARTER_PRUNE_FILES: tuple[str, ...] = ("run_trace.py",)
+_PR03_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
+_MAX_PR03_RPC_LINE_BYTES = 64 * 1024
+_MAX_PR03_RPC_CALLS = 100_000
+_MAX_PR03_GUEST_SPANS = 20_000
+_MAX_PR03_TRACKED_FDS = 4_096
+_MAX_PR03_BUFFER_ALLOC_BYTES = 1_000_000_000
+_PR03_VALID_FILE_MODES: frozenset[str] = frozenset({"rb", "wb", "ab", "r+b", "w+b"})
 _MAX_AUDIT_DB_FILE_BYTES = 16 * 1024 * 1024
 _AUDIT_SQLITE_DEADLINE_SEC = 2.0
 _AUDIT_ORDERS_LIMIT = 10_000
@@ -172,19 +187,19 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: Mapping[ScenarioId, FixProtocolSpec] = {
         protocol_version="proofrig-isolated-fix-pr02/v1",
         implemented=False,
         guest_entry_file="scheduler.py",
-        transport="stdin-stdout-ndjson",
-        guest_mounts=("/work:ro,Z (zero-leakage starter kv_cache.py, submitted scheduler.py, guest_pr02_runner.py)",),
+        transport="host-owned-clock-and-kv-pool-rpc (planned)",
+        guest_mounts=("/work:ro,Z (zero-leakage starter kv_cache.py, submitted scheduler.py)",),
         host_owned_components=(
-            "visible_dev, withheld_mixed_burst, and withheld_cancel_storm request schedules",
-            "expected_output() token oracle and CRC32 integrity verification",
-            "ObservableTelemetry computation and invariants() scoring",
+            "virtual clock and step-time charging (requires starter API redesign)",
+            "KV block pool allocation, OOM, and leak tracking (requires host RPC)",
+            "expected_output() token oracle and invariants() scoring",
         ),
         crash_restart_strategy="Not applicable (deterministic single-phase virtual-clock schedules).",
     ),
     "pr03": FixProtocolSpec(
         scenario="pr03",
         protocol_version="proofrig-isolated-fix-pr03/v1",
-        implemented=False,
+        implemented=True,
         guest_entry_file="fanout.py",
         transport="host-spc-t-uds-fabric-rpc",
         guest_mounts=(
@@ -195,7 +210,10 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: Mapping[ScenarioId, FixProtocolSpec] = {
         host_owned_components=(
             "origin checkpoint chunks and manifest",
             "NetworkFabric bandwidth/straggler virtual clock, bit-flip, and crash injection",
-            "ClusterResourceMonitor memory and FD accounting",
+            (
+                "cooperative NodeResourceTracker/ClusterResourceMonitor RPC accounting "
+                "(container --memory and --pids-limit enforce hard process limits)"
+            ),
             "on-disk SHA-256 and (st_dev, st_ino) provenance audit and spec_complete_fanout() scoring",
         ),
         crash_restart_strategy=(
@@ -3003,6 +3021,1982 @@ class Pr01OutOfContainerFixVerifier:
         return grade_pr01_fix_isolated(submission_source=submission_source, config=config)
 
 
+# ---------------------------------------------------------------------------
+# Track A (`fix.py`) PR-02 host-side staging, auditing, and scoring
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _extract_prefixed_error(stderr_tail: str, *, prefix: str, default_msg: str) -> str:
+    for line in reversed(stderr_tail.splitlines()):
+        if prefix in line:
+            detail = line.split(prefix, 1)[1].strip()
+            if detail:
+                return detail
+    return default_msg
+
+
+# ---------------------------------------------------------------------------
+# Track A (`fix.py`) PR-03 host-side fabric RPC, provenance audit, and scoring
+# ---------------------------------------------------------------------------
+
+
+def _merge_named_stderr_tails(items: Sequence[tuple[str, bool]]) -> tuple[str, bool]:
+    merged = "\n".join(text for text, _ in items if text)
+    truncated = any(flag for _, flag in items)
+    if len(merged) > STDERR_TAIL_CHARS:
+        return merged[-STDERR_TAIL_CHARS:], True
+    return merged, truncated
+
+
+def _validate_pr03_rel_filename(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not (1 <= len(raw) <= 255):
+        return None
+    if raw in {".", ".."} or "/" in raw or "\\" in raw or "\x00" in raw:
+        return None
+    return raw
+
+
+def _open_dir_nofollow(dir_path: Path) -> int | None:
+    """Open a directory without following symlinks so child lookups stay pinned to that directory."""
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _open_and_fstat_regular_bounded(path: Path, *, max_bytes: int) -> tuple[int, os.stat_result] | None:
+    """Open a regular non-symlink, non-hardlinked file without blocking on FIFOs or symlinked parents."""
+    dir_fd = _open_dir_nofollow(path.parent)
+    if dir_fd is None:
+        return None
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        return fd, st
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _read_regular_file_bounded_with_hash(
+    path: Path,
+    *,
+    max_bytes: int,
+    origin_inode: pr03_fabric.InodeKey | None = None,
+    allowed_inodes: frozenset[pr03_fabric.InodeKey] | None = None,
+    expected_size: int | None = None,
+) -> tuple[bytes, pr03_fabric.InodeKey, str] | None:
+    """Safely read and SHA-256 hash a regular file enforcing O_NOFOLLOW, O_NONBLOCK, nlink==1, and bounds."""
+    opened = _open_and_fstat_regular_bounded(path, max_bytes=max_bytes)
+    if opened is None:
+        return None
+    fd, st = opened
+    inode_key = (st.st_dev, st.st_ino)
+    metadata_ok = (
+        (origin_inode is None or inode_key != origin_inode)
+        and (allowed_inodes is None or inode_key in allowed_inodes)
+        and (expected_size is None or st.st_size == expected_size)
+    )
+    if not metadata_ok:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+    buf = bytearray()
+    hasher = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(16_384)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > max_bytes:
+                    return None
+                buf.extend(chunk)
+                hasher.update(chunk)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if expected_size is not None and len(buf) != expected_size:
+        return None
+    return bytes(buf), inode_key, hasher.hexdigest()
+
+
+def _stat_pr03_regular_inode(path: Path, origin_inode: pr03_fabric.InodeKey | None) -> pr03_fabric.InodeKey | None:
+    dir_fd = _open_dir_nofollow(path.parent)
+    if dir_fd is None:
+        return None
+    try:
+        st = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None
+    inode_key = (st.st_dev, st.st_ino)
+    if origin_inode is not None and inode_key == origin_inode:
+        return None
+    return inode_key
+
+
+def _audit_pr03_node_checkpoint(
+    node_id: str,
+    node_dir: Path,
+    manifest: pr03_fabric.CheckpointManifest,
+    *,
+    origin_dir: Path,
+    authenticated_inodes: Mapping[int, frozenset[pr03_fabric.InodeKey]],
+) -> pr03_fabric.NodeDiskAudit:
+    """Hardened host-side on-disk SHA-256 and inode provenance audit using O_NOFOLLOW | O_NONBLOCK."""
+    whole_hasher = hashlib.sha256()
+    valid_chunks = 0
+    corrupted_chunks: list[int] = []
+    missing_chunks: list[int] = []
+
+    node_dir_fd = _open_dir_nofollow(node_dir)
+    if node_dir_fd is None:
+        return pr03_fabric.NodeDiskAudit(
+            node_id=node_id,
+            complete=False,
+            verified_sha256=False,
+            corrupted=True,
+            valid_chunks=0,
+            corrupted_chunks=tuple(meta.chunk_id for meta in manifest.chunks),
+            missing_chunks=(),
+            stale_part_files=0,
+        )
+    stale_parts = 0
+    try:
+        for meta in manifest.chunks:
+            chunk_path = node_dir / meta.filename
+            try:
+                os.stat(meta.filename, dir_fd=node_dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                missing_chunks.append(meta.chunk_id)
+                continue
+            except OSError:
+                corrupted_chunks.append(meta.chunk_id)
+                continue
+
+            origin_st = (origin_dir / meta.filename).lstat()
+            origin_inode = (origin_st.st_dev, origin_st.st_ino)
+            allowed = authenticated_inodes.get(meta.chunk_id, frozenset())
+            verified_read = _read_regular_file_bounded_with_hash(
+                chunk_path,
+                max_bytes=meta.size_bytes,
+                origin_inode=origin_inode,
+                allowed_inodes=allowed,
+                expected_size=meta.size_bytes,
+            )
+            if verified_read is None:
+                corrupted_chunks.append(meta.chunk_id)
+                continue
+            data, _, digest = verified_read
+            if digest != meta.sha256:
+                corrupted_chunks.append(meta.chunk_id)
+                continue
+            whole_hasher.update(data)
+            valid_chunks += 1
+
+        with contextlib.suppress(OSError), os.scandir(node_dir_fd) as it:
+            for entry in it:
+                if entry.name.endswith(".part") or ".tmp." in entry.name:
+                    stale_parts += 1
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(node_dir_fd)
+
+    complete = (len(missing_chunks) == 0) and (len(corrupted_chunks) == 0)
+    verified = complete and (whole_hasher.hexdigest() == manifest.whole_sha256)
+    return pr03_fabric.NodeDiskAudit(
+        node_id=node_id,
+        complete=complete,
+        verified_sha256=verified,
+        corrupted=len(corrupted_chunks) > 0,
+        valid_chunks=valid_chunks,
+        corrupted_chunks=tuple(corrupted_chunks),
+        missing_chunks=tuple(missing_chunks),
+        stale_part_files=stale_parts,
+    )
+
+
+class _HostPr03NodeResources:
+    """Host-owned per-node RAM buffer and virtual FD accounting mirroring `NodeResourceTracker`."""
+
+    def __init__(self, node_id: str, *, max_mem_bytes: int, max_open_fds: int) -> None:
+        self.node_id = node_id
+        self.max_mem_bytes = max_mem_bytes
+        self.max_open_fds = max_open_fds
+        self.active_mem_bytes = 0
+        self.peak_mem_bytes = 0
+        self.mem_breaches = 0
+        self.open_fds: dict[int, tuple[str, str]] = {}
+        self.internal_open_fds = 0
+        self.peak_open_fds = 0
+        self.fd_breaches = 0
+
+    def _active_fd_count(self) -> int:
+        return len(self.open_fds) + self.internal_open_fds
+
+    def alloc_buffer(self, nbytes: int) -> None:
+        self.active_mem_bytes += nbytes
+        if self.active_mem_bytes > self.max_mem_bytes:
+            self.mem_breaches += 1
+        self.peak_mem_bytes = max(self.peak_mem_bytes, self.active_mem_bytes)
+
+    def release_buffer(self, nbytes: int) -> None:
+        self.active_mem_bytes = max(0, self.active_mem_bytes - nbytes)
+
+    def open_fd(self, fd_id: int, rel_path: str, mode: str) -> None:
+        projected = self._active_fd_count() + 1
+        if projected > self.max_open_fds:
+            self.fd_breaches += 1
+        self.open_fds[fd_id] = (rel_path, mode)
+        self.peak_open_fds = max(self.peak_open_fds, self._active_fd_count())
+
+    def close_fd(self, fd_id: int) -> None:
+        self.open_fds.pop(fd_id, None)
+
+    def begin_internal_transfer_read(self, frame_bytes: int) -> None:
+        self.internal_open_fds += 1
+        if self._active_fd_count() > self.max_open_fds:
+            self.fd_breaches += 1
+        self.peak_open_fds = max(self.peak_open_fds, self._active_fd_count())
+        self.alloc_buffer(frame_bytes)
+
+    def end_internal_transfer_read(self, frame_bytes: int) -> None:
+        self.internal_open_fds = max(0, self.internal_open_fds - 1)
+        self.release_buffer(frame_bytes)
+
+    def simulate_process_crash(self) -> None:
+        self.open_fds.clear()
+        self.active_mem_bytes = 0
+
+    def snapshot(self) -> pr03_resources.NodeResourceSnapshot:
+        active_fds = self._active_fd_count()
+        return pr03_resources.NodeResourceSnapshot(
+            node_id=self.node_id,
+            active_mem_bytes=self.active_mem_bytes,
+            peak_mem_bytes=self.peak_mem_bytes,
+            max_mem_bytes=self.max_mem_bytes,
+            mem_breaches=self.mem_breaches,
+            active_open_fds=active_fds,
+            peak_open_fds=self.peak_open_fds,
+            max_open_fds=self.max_open_fds,
+            fd_breaches=self.fd_breaches,
+            leaked_fds=active_fds,
+        )
+
+
+class _HostPr03FabricServer:
+    """Single-connection host RPC server owning PR-03 origin chunks, fabric clocks, faults, and resource accounting."""
+
+    def __init__(
+        self,
+        *,
+        manifest: pr03_fabric.CheckpointManifest,
+        worker_ids: tuple[str, ...],
+        host_dirs: Mapping[str, Path],
+        host_links: Mapping[str, pr03_fabric.HostLinkConfig],
+        max_mem_bytes: int,
+        max_open_fds: int,
+        bit_flips: tuple[pr03_fabric.BitFlipFault, ...] = (),
+        crash_rules: tuple[pr03_fabric.CrashInjectRule, ...] = (),
+        prior_delivered_inodes: Mapping[tuple[str, int], frozenset[pr03_fabric.InodeKey]] | None = None,
+        frame_bytes: int = 16_384,
+    ) -> None:
+        self.manifest = manifest
+        self.worker_ids = worker_ids
+        self._worker_set = frozenset(worker_ids)
+        self._host_dirs: dict[str, Path] = dict(host_dirs)
+        self._host_links: dict[str, pr03_fabric.HostLinkConfig] = dict(host_links)
+        self.max_mem_bytes = max_mem_bytes
+        self.max_open_fds = max_open_fds
+        self._bit_flips = bit_flips
+        self._crash_rules = crash_rules
+        self.frame_bytes = frame_bytes
+
+        self._origin_inodes: dict[int, pr03_fabric.InodeKey] = {
+            meta.chunk_id: ((st := (self._host_dirs["origin"] / meta.filename).lstat()).st_dev, st.st_ino)
+            for meta in manifest.chunks
+        }
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._done_event = threading.Event()
+        self._resources: dict[str, _HostPr03NodeResources] = {
+            nid: _HostPr03NodeResources(nid, max_mem_bytes=max_mem_bytes, max_open_fds=max_open_fds)
+            for nid in worker_ids
+        }
+        self._next_fd_id = 1
+        self._total_tracked_fds = 0
+        self._rpc_calls = 0
+        self._guest_spans = 0
+        self._init_fabric_state(prior_delivered_inodes or {})
+
+        self.implementation: str = "CheckpointFanout"
+        self.completed_nodes: frozenset[str] = frozenset()
+        self.deadlocked_nodes: frozenset[str] = frozenset()
+        self.crashed_nodes_reported: frozenset[str] = frozenset()
+        self.finished_cleanly = False
+        self.run_error: str | None = None
+        self.protocol_error = False
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self._srv.settimeout(0.1)
+        self.port = int(self._srv.getsockname()[1])
+        self._client: socket.socket | None = None
+        self._thread = threading.Thread(target=self._serve_single_client, daemon=True)
+        self._thread.start()
+
+    def _init_fabric_state(
+        self,
+        prior_delivered_inodes: Mapping[tuple[str, int], frozenset[pr03_fabric.InodeKey]],
+    ) -> None:
+        self._egress_free_ms: dict[str, float] = dict.fromkeys(self._host_links, 0.0)
+        self._ingress_free_ms: dict[str, float] = dict.fromkeys(self._host_links, 0.0)
+        self._verified_ready_ms: dict[tuple[str, int], float] = {
+            ("origin", meta.chunk_id): 0.0 for meta in self.manifest.chunks
+        }
+        self._verified_inodes: dict[tuple[str, int], pr03_fabric.InodeKey] = {}
+        self._verified_sources: dict[tuple[str, int], tuple[Path, pr03_fabric.InodeKey]] = {}
+        self._raw_delivered_end_ms: dict[tuple[str, int], float] = {}
+        self._delivered_inodes: dict[tuple[str, int], set[pr03_fabric.InodeKey]] = {}
+        self._seed_prior_provenance(prior_delivered_inodes)
+        self._node_last_transfer_end_ms: dict[str, float] = dict.fromkeys(self._host_links, 0.0)
+        self._last_fabric_event_ms = 0.0
+        self._origin_bytes_sent = 0
+        self._host_bytes_sent: dict[str, int] = dict.fromkeys(self._host_links, 0)
+        self._fault_attempts: dict[int, int] = {}
+        self._crash_fired: set[tuple[str, int]] = set()
+        self._crashed_nodes: set[str] = set()
+        self._crash_targets: dict[tuple[str, int], tuple[Path, int, str, bool]] = {}
+        self._spans: list[pr03_fabric.TraceSpan] = []
+
+    def _seed_prior_provenance(
+        self,
+        prior: Mapping[tuple[str, int], frozenset[pr03_fabric.InodeKey]],
+    ) -> None:
+        for (host_id, chunk_id), inodes in prior.items():
+            if host_id == "origin" or host_id not in self._host_dirs or not inodes:
+                continue
+            if not (0 <= chunk_id < len(self.manifest.chunks)):
+                continue
+            self._delivered_inodes[(host_id, chunk_id)] = set(inodes)
+            meta = self.manifest.chunks[chunk_id]
+            chunk_path = self._host_dirs[host_id] / meta.filename
+            verified = _read_regular_file_bounded_with_hash(
+                chunk_path,
+                max_bytes=meta.size_bytes,
+                origin_inode=self._origin_inodes[chunk_id],
+                allowed_inodes=inodes,
+                expected_size=meta.size_bytes,
+            )
+            if verified is None:
+                continue
+            _, inode_key, digest = verified
+            if digest == meta.sha256:
+                self._verified_ready_ms[(host_id, chunk_id)] = 0.0
+                self._verified_inodes[(host_id, chunk_id)] = inode_key
+                self._verified_sources[(host_id, chunk_id)] = (chunk_path, inode_key)
+
+    def _revoke_verified_locked(self, key: tuple[str, int]) -> None:
+        self._verified_ready_ms.pop(key, None)
+        verified_inode = self._verified_inodes.pop(key, None)
+        self._verified_sources.pop(key, None)
+        inodes_for_chunk = self._delivered_inodes.get(key)
+        if inodes_for_chunk is not None and verified_inode is not None:
+            inodes_for_chunk.discard(verified_inode)
+
+    def _verified_ready_if_intact_locked(self, host_id: str, chunk_id: int) -> float | None:
+        key = (host_id, chunk_id)
+        ready = self._verified_ready_ms.get(key)
+        if ready is None or host_id == "origin":
+            return ready
+        source = self._verified_sources.get(key)
+        if source is None:
+            self._revoke_verified_locked(key)
+            return None
+        staged_path, expected_inode = source
+        origin_inode = self._origin_inodes[chunk_id]
+        final_path = self._host_dirs[host_id] / self.manifest.chunks[chunk_id].filename
+        if _stat_pr03_regular_inode(final_path, origin_inode) == expected_inode:
+            return ready
+        if staged_path != final_path and _stat_pr03_regular_inode(staged_path, origin_inode) == expected_inode:
+            return ready
+        self._revoke_verified_locked(key)
+        return None
+
+    def _invalidate_if_overwritten_locked(
+        self,
+        dst_host: str,
+        chunk_id: int,
+        dst_path: Path,
+        inode_key: pr03_fabric.InodeKey,
+    ) -> None:
+        key = (dst_host, chunk_id)
+        final_path = self._host_dirs[dst_host] / self.manifest.chunks[chunk_id].filename
+        is_final = dst_path == final_path
+        verified_inode = self._verified_inodes.get(key)
+        inodes_for_chunk = self._delivered_inodes.get(key)
+        if inodes_for_chunk is not None:
+            inodes_for_chunk.discard(inode_key)
+        if is_final or verified_inode == inode_key:
+            self._revoke_verified_locked(key)
+
+    def _select_bit_flip_locked(self, chunk_id: int, dst_host: str) -> pr03_fabric.BitFlipFault | None:
+        for idx, fault in enumerate(self._bit_flips):
+            if fault.chunk_id != chunk_id:
+                continue
+            if fault.target_node is not None and fault.target_node != dst_host:
+                continue
+            attempt_num = self._fault_attempts.get(idx, 0) + 1
+            self._fault_attempts[idx] = attempt_num
+            if attempt_num == fault.attempt:
+                return fault
+        return None
+
+    def _select_crash_rule_locked(self, dst_host: str, chunk_id: int) -> pr03_fabric.CrashInjectRule | None:
+        key = (dst_host, chunk_id)
+        if key in self._crash_fired:
+            return None
+        for rule in self._crash_rules:
+            if rule.node_id == dst_host and rule.chunk_id == chunk_id:
+                self._crash_fired.add(key)
+                return rule
+        return None
+
+    def _handle_open_file_locked(
+        self,
+        node_id: str,
+        tracker: _HostPr03NodeResources,
+        req: dict[str, Any],
+    ) -> dict[str, Any]:
+        if node_id in self._crashed_nodes:
+            return {"ok": False, "error_type": "FabricError", "message": f"Node {node_id} already crashed."}
+        rel_path = _validate_pr03_rel_filename(req.get("rel_path"))
+        mode = req.get("mode")
+        if rel_path is None or not isinstance(mode, str) or mode not in _PR03_VALID_FILE_MODES:
+            self.protocol_error = True
+            return {"ok": False, "message": "Invalid open_file arguments."}
+        if self._total_tracked_fds >= _MAX_PR03_TRACKED_FDS:
+            self.protocol_error = True
+            return {"ok": False, "message": "Tracked FD cap exceeded."}
+        fd_id = self._next_fd_id
+        self._next_fd_id += 1
+        self._total_tracked_fds += 1
+        tracker.open_fd(fd_id, rel_path, mode)
+        return {"ok": True, "fd_id": fd_id}
+
+    def _handle_buffer_op_locked(self, op: str, tracker: _HostPr03NodeResources, req: dict[str, Any]) -> dict[str, Any]:
+        nbytes = req.get("nbytes")
+        if not _is_strict_int(nbytes) or nbytes < 0 or nbytes > _MAX_PR03_BUFFER_ALLOC_BYTES:
+            self.protocol_error = True
+            return {"ok": False, "message": f"Invalid {op} size."}
+        if op == "alloc_buffer":
+            tracker.alloc_buffer(int(nbytes))
+        else:
+            tracker.release_buffer(int(nbytes))
+        return {"ok": True}
+
+    def _handle_close_file_locked(self, tracker: _HostPr03NodeResources, req: dict[str, Any]) -> dict[str, Any]:
+        fd_id = req.get("fd_id")
+        if not _is_strict_int(fd_id):
+            self.protocol_error = True
+            return {"ok": False, "message": "Invalid fd_id."}
+        if int(fd_id) in tracker.open_fds:
+            tracker.close_fd(int(fd_id))
+            self._total_tracked_fds = max(0, self._total_tracked_fds - 1)
+        return {"ok": True}
+
+    def _handle_resource_op(self, op: str, req: dict[str, Any]) -> dict[str, Any]:
+        if op == "worker_summary":
+            with self._lock:
+                return {"ok": True, "summary": asdict(self._worker_summary_locked())}
+
+        node_id = req.get("node_id")
+        if not isinstance(node_id, str) or node_id not in self._worker_set:
+            return {"ok": False, "error_type": "KeyError", "message": f"Unknown worker node: {node_id!r}"}
+
+        with self._lock:
+            tracker = self._resources[node_id]
+            if op in {"alloc_buffer", "release_buffer"}:
+                reply = self._handle_buffer_op_locked(op, tracker, req)
+            elif op == "open_file":
+                reply = self._handle_open_file_locked(node_id, tracker, req)
+            elif op == "close_file":
+                reply = self._handle_close_file_locked(tracker, req)
+            elif op == "simulate_process_crash":
+                if node_id not in self._crashed_nodes:
+                    reply = {"ok": True, "accepted": False}
+                else:
+                    self._total_tracked_fds = max(0, self._total_tracked_fds - len(tracker.open_fds))
+                    tracker.simulate_process_crash()
+                    reply = {"ok": True, "accepted": True}
+            elif op == "snapshot":
+                reply = {"ok": True, "snapshot": asdict(tracker.snapshot())}
+            else:
+                self.protocol_error = True
+                reply = {"ok": False, "message": f"Unknown resource op: {op!r}"}
+        return reply
+
+    def _handle_record_span_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        span_raw = req.get("span")
+        if not isinstance(span_raw, dict) or self._guest_spans >= _MAX_PR03_GUEST_SPANS:
+            return {"ok": True}
+        cid = span_raw.get("chunk_id")
+        nbytes = span_raw.get("bytes")
+        s_ms = span_raw.get("start_ms")
+        e_ms = span_raw.get("end_ms")
+        if _is_strict_int(cid) and _is_strict_int(nbytes) and _is_finite_number(s_ms) and _is_finite_number(e_ms):
+            self._guest_spans += 1
+            self._spans.append(
+                pr03_fabric.TraceSpan(
+                    node_id=str(span_raw.get("node_id", ""))[:64],
+                    op=str(span_raw.get("op", ""))[:64],
+                    chunk_id=int(cid),
+                    start_ms=float(s_ms),
+                    end_ms=float(e_ms),
+                    bytes=int(nbytes),
+                    peer_id=str(span_raw.get("peer_id", ""))[:64],
+                )
+            )
+        return {"ok": True}
+
+    def _handle_fabric_query_op(self, op: str, req: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            reply: dict[str, Any]
+            if op == "chunk_ready_ms":
+                host_id = req.get("host_id")
+                chunk_id = req.get("chunk_id")
+                ready_val = (
+                    self._verified_ready_if_intact_locked(host_id, int(chunk_id))
+                    if isinstance(host_id, str)
+                    and _is_strict_int(chunk_id)
+                    and host_id in self._host_links
+                    and 0 <= int(chunk_id) < len(self.manifest.chunks)
+                    else None
+                )
+                reply = {"ok": True, "ready_ms": ready_val}
+            elif op in {"egress_free_ms", "ingress_free_ms"}:
+                host_id = req.get("host_id")
+                table = self._egress_free_ms if op == "egress_free_ms" else self._ingress_free_ms
+                if not isinstance(host_id, str) or host_id not in table:
+                    reply = {"ok": False, "message": f"Unknown host: {host_id!r}"}
+                else:
+                    reply = {"ok": True, "ms": table[host_id]}
+            elif op == "origin_bytes_sent":
+                reply = {"ok": True, "bytes": self._origin_bytes_sent}
+            elif op == "host_bytes_sent":
+                reply = {"ok": True, "host_bytes": dict(self._host_bytes_sent)}
+            elif op == "spans":
+                reply = {"ok": True, "spans": [s.to_dict() for s in self._spans]}
+            elif op == "record_span":
+                reply = self._handle_record_span_locked(req)
+            else:
+                self.protocol_error = True
+                reply = {"ok": False, "message": f"Unknown query op: {op!r}"}
+        return reply
+
+    def _validate_transfer_request(
+        self,
+        req: dict[str, Any],
+    ) -> tuple[str, str, pr03_fabric.ChunkMeta, str, Path, float, float | None] | dict[str, Any]:
+        src_host = req.get("src_host")
+        dst_host = req.get("dst_host")
+        chunk_id = req.get("chunk_id")
+        fd_id = req.get("fd_id")
+        dst_rel_path = _validate_pr03_rel_filename(req.get("dst_rel_path"))
+        start_after_raw = req.get("start_after_ms", 0.0)
+        timeout_raw = req.get("timeout_ms")
+
+        if not _is_finite_number(start_after_raw) or (
+            timeout_raw is not None and (not _is_finite_number(timeout_raw) or float(timeout_raw) <= 0.0)
+        ):
+            return {"ok": False, "error_type": "ValueError", "message": "Invalid start_after_ms or timeout_ms."}
+        if (
+            not isinstance(src_host, str)
+            or src_host not in self._host_dirs
+            or not isinstance(dst_host, str)
+            or dst_host not in self._worker_set
+        ):
+            return {
+                "ok": False,
+                "error_type": "KeyError",
+                "message": f"Invalid transfer hosts: {src_host!r}->{dst_host!r}",
+            }
+        if not _is_strict_int(chunk_id) or not (0 <= int(chunk_id) < len(self.manifest.chunks)):
+            return {"ok": False, "error_type": "ValueError", "message": f"Invalid chunk_id: {chunk_id!r}"}
+        if not _is_strict_int(fd_id) or dst_rel_path is None:
+            return {"ok": False, "error_type": "FabricError", "message": "Invalid destination file descriptor."}
+
+        with self._lock:
+            crashed = dst_host in self._crashed_nodes or src_host in self._crashed_nodes
+            fd_entry = self._resources[dst_host].open_fds.get(int(fd_id))
+            fd_valid = fd_entry is not None and fd_entry[0] == dst_rel_path and fd_entry[1] != "rb"
+        if crashed or not fd_valid:
+            msg = "Crashed node cannot transfer chunks." if crashed else "Destination file handle is not open writable."
+            return {"ok": False, "error_type": "FabricError", "message": msg}
+
+        meta = self.manifest.chunks[int(chunk_id)]
+        dst_path = self._host_dirs[dst_host] / dst_rel_path
+        return (
+            src_host,
+            dst_host,
+            meta,
+            dst_rel_path,
+            dst_path,
+            float(start_after_raw),
+            None if timeout_raw is None else float(timeout_raw),
+        )
+
+    def _validate_source_chunk_path(self, src_host: str, meta: pr03_fabric.ChunkMeta) -> Path | dict[str, Any]:
+        src_path = self._host_dirs[src_host] / meta.filename
+        dir_fd = _open_dir_nofollow(src_path.parent)
+        if dir_fd is None:
+            return {"ok": False, "error_type": "FabricError", "message": f"Source directory invalid on {src_host}."}
+        try:
+            src_st = os.stat(src_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {
+                "ok": False,
+                "error_type": "ChunkNotAvailableError",
+                "message": f"{src_host} does not hold chunk {meta.chunk_id} on disk",
+            }
+        except OSError:
+            return {"ok": False, "error_type": "FabricError", "message": f"Source chunk unreadable on {src_host}."}
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode) or src_st.st_nlink != 1:
+            return {"ok": False, "error_type": "FabricError", "message": f"Source chunk invalid on {src_host}."}
+        return src_path
+
+    def _handle_transfer_chunk(self, req: dict[str, Any]) -> dict[str, Any]:
+        validated = self._validate_transfer_request(req)
+        if isinstance(validated, dict):
+            return validated
+        src_host, dst_host, meta, dst_rel_path, dst_path, start_after_ms, timeout_ms = validated
+
+        opened_dst = _open_and_fstat_regular_bounded(dst_path, max_bytes=max(meta.size_bytes * 2, 1024 * 1024))
+        if opened_dst is None:
+            return {"ok": False, "error_type": "FabricError", "message": "Destination file is invalid or symlinked."}
+        dst_fd, dst_st = opened_dst
+        with contextlib.suppress(OSError):
+            os.close(dst_fd)
+        dst_inode = (dst_st.st_dev, dst_st.st_ino)
+        if dst_inode == self._origin_inodes[meta.chunk_id]:
+            return {"ok": False, "error_type": "FabricError", "message": "Destination shares origin inode."}
+
+        src_checked = self._validate_source_chunk_path(src_host, meta)
+        if isinstance(src_checked, dict):
+            return src_checked
+
+        slot = self._reserve_transfer_slot(
+            src_host=src_host,
+            dst_host=dst_host,
+            meta=meta,
+            dst_path=dst_path,
+            dst_inode=dst_inode,
+            start_after_ms=start_after_ms,
+            timeout_ms=timeout_ms,
+        )
+        if "error_type" in slot:
+            return slot
+
+        return self._stream_transfer_reply(
+            src_host=src_host,
+            dst_host=dst_host,
+            src_path=src_checked,
+            dst_path=dst_path,
+            dst_rel_path=dst_rel_path,
+            dst_inode=dst_inode,
+            meta=meta,
+            slot=slot,
+        )
+
+    def _reserve_transfer_slot(
+        self,
+        *,
+        src_host: str,
+        dst_host: str,
+        meta: pr03_fabric.ChunkMeta,
+        dst_path: Path,
+        dst_inode: pr03_fabric.InodeKey,
+        start_after_ms: float,
+        timeout_ms: float | None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._invalidate_if_overwritten_locked(dst_host, meta.chunk_id, dst_path, dst_inode)
+            src_ready = self._verified_ready_if_intact_locked(src_host, meta.chunk_id)
+            if src_ready is None:
+                src_ready = self._raw_delivered_end_ms.get((src_host, meta.chunk_id))
+            if src_ready is None:
+                return {
+                    "ok": False,
+                    "error_type": "ChunkNotAvailableError",
+                    "message": f"{src_host} has not received chunk {meta.chunk_id} via fabric",
+                }
+
+            clamped_start = max(0.0, start_after_ms)
+            src_cfg = self._host_links[src_host]
+            dst_cfg = self._host_links[dst_host]
+            earliest_start = max(
+                clamped_start,
+                src_ready,
+                self._egress_free_ms[src_host],
+                self._ingress_free_ms[dst_host],
+            )
+            eff_bps = min(src_cfg.egress_bytes_per_sec, dst_cfg.ingress_bytes_per_sec)
+            duration_ms = (meta.size_bytes / eff_bps) * 1000.0
+            if src_cfg.stalled:
+                duration_ms = max(duration_ms, src_cfg.stall_duration_ms)
+            if dst_cfg.stalled:
+                duration_ms = max(duration_ms, dst_cfg.stall_duration_ms)
+
+            if timeout_ms is not None and duration_ms > timeout_ms:
+                timeout_start = earliest_start
+                timeout_end = timeout_start + timeout_ms
+                if not src_cfg.stalled:
+                    self._egress_free_ms[src_host] = timeout_start + min(timeout_ms * 0.05, 25.0)
+                else:
+                    self._egress_free_ms[src_host] = max(self._egress_free_ms[src_host], timeout_end)
+                self._ingress_free_ms[dst_host] = timeout_end
+                self._last_fabric_event_ms = max(self._last_fabric_event_ms, timeout_end)
+                self._spans.append(
+                    pr03_fabric.TraceSpan(
+                        node_id=dst_host,
+                        op="straggler_timeout",
+                        chunk_id=meta.chunk_id,
+                        start_ms=round(timeout_start, 2),
+                        end_ms=round(timeout_end, 2),
+                        bytes=0,
+                        peer_id=src_host,
+                    )
+                )
+                return {
+                    "ok": False,
+                    "error_type": "TransferTimeoutError",
+                    "message": (
+                        f"Transfer {src_host}->{dst_host} chunk {meta.chunk_id} timed out after {timeout_ms:.1f} ms"
+                    ),
+                    "end_ms": timeout_end,
+                }
+
+            span_start = earliest_start
+            crash_rule = self._select_crash_rule_locked(dst_host, meta.chunk_id)
+            if crash_rule is not None:
+                actual_bytes = min(crash_rule.write_bytes, meta.size_bytes)
+                crash_ms = span_start + duration_ms * (actual_bytes / meta.size_bytes)
+                self._egress_free_ms[src_host] = crash_ms
+                self._ingress_free_ms[dst_host] = crash_ms
+                self._host_bytes_sent[src_host] += actual_bytes
+                if src_host == "origin":
+                    self._origin_bytes_sent += actual_bytes
+                self._last_fabric_event_ms = max(self._last_fabric_event_ms, crash_ms)
+                return {"span_start": span_start, "span_end": crash_ms, "crash_rule": crash_rule, "flip_fault": None}
+
+            span_end = span_start + duration_ms
+            self._egress_free_ms[src_host] = span_end
+            self._ingress_free_ms[dst_host] = span_end
+            self._host_bytes_sent[src_host] += meta.size_bytes
+            if src_host == "origin":
+                self._origin_bytes_sent += meta.size_bytes
+            self._last_fabric_event_ms = max(self._last_fabric_event_ms, span_end)
+            flip_fault = self._select_bit_flip_locked(meta.chunk_id, dst_host)
+            return {"span_start": span_start, "span_end": span_end, "crash_rule": None, "flip_fault": flip_fault}
+
+    def _stream_transfer_reply(
+        self,
+        *,
+        src_host: str,
+        dst_host: str,
+        src_path: Path,
+        dst_path: Path,
+        dst_rel_path: str,
+        dst_inode: pr03_fabric.InodeKey,
+        meta: pr03_fabric.ChunkMeta,
+        slot: dict[str, Any],
+    ) -> dict[str, Any]:
+        span_start = float(slot["span_start"])
+        span_end = float(slot["span_end"])
+        crash_rule: pr03_fabric.CrashInjectRule | None = slot["crash_rule"]
+        flip_fault: pr03_fabric.BitFlipFault | None = slot["flip_fault"]
+
+        src_tracker = self._resources.get(src_host)
+        if src_tracker is not None:
+            with self._lock:
+                src_tracker.begin_internal_transfer_read(self.frame_bytes)
+        try:
+            origin_check = None if src_host == "origin" else self._origin_inodes[meta.chunk_id]
+            read_res = _read_regular_file_bounded_with_hash(
+                src_path,
+                max_bytes=meta.size_bytes,
+                origin_inode=origin_check,
+                expected_size=meta.size_bytes,
+            )
+        finally:
+            if src_tracker is not None:
+                with self._lock:
+                    src_tracker.end_internal_transfer_read(self.frame_bytes)
+
+        if read_res is None:
+            return {"ok": False, "error_type": "FabricError", "message": f"Source chunk unreadable on {src_host}."}
+        raw_src_bytes, _, _ = read_res
+
+        if crash_rule is not None:
+            actual_bytes = min(crash_rule.write_bytes, meta.size_bytes)
+            partial = bytearray(raw_src_bytes[:actual_bytes])
+            if crash_rule.mode == "torn_zero_tail":
+                zero_tail = meta.size_bytes - actual_bytes
+                if zero_tail > 0:
+                    partial.extend(b"\x00" * zero_tail)
+            partial_bytes = bytes(partial)
+            partial_sha = hashlib.sha256(partial_bytes).hexdigest()
+            with self._lock:
+                self._crashed_nodes.add(dst_host)
+                self._crash_targets[(dst_host, meta.chunk_id)] = (
+                    dst_path,
+                    len(partial_bytes),
+                    partial_sha,
+                    dst_rel_path == meta.filename,
+                )
+                self._spans.append(
+                    pr03_fabric.TraceSpan(
+                        node_id=crash_rule.node_id,
+                        op="node_crash_mid_write",
+                        chunk_id=meta.chunk_id,
+                        start_ms=round(span_start, 2),
+                        end_ms=round(span_end, 2),
+                        bytes=actual_bytes,
+                        peer_id=src_host,
+                    )
+                )
+            return {
+                "ok": False,
+                "error_type": "TransferInterruptedError",
+                "node_id": crash_rule.node_id,
+                "chunk_id": meta.chunk_id,
+                "crash_ms": span_end,
+                "partial_b64": base64.b64encode(partial_bytes).decode("ascii"),
+            }
+
+        payload = bytearray(raw_src_bytes)
+        if flip_fault is not None and 0 <= flip_fault.byte_offset < len(payload):
+            payload[flip_fault.byte_offset] ^= flip_fault.xor_mask
+        payload_bytes = bytes(payload)
+        actual_digest = hashlib.sha256(payload_bytes).hexdigest()
+        verified_clean = actual_digest == meta.sha256
+        key = (dst_host, meta.chunk_id)
+        with self._lock:
+            self._raw_delivered_end_ms[key] = span_end
+            if verified_clean:
+                self._delivered_inodes[key] = {dst_inode}
+                self._verified_ready_ms[key] = span_end
+                self._verified_inodes[key] = dst_inode
+                self._verified_sources[key] = (dst_path, dst_inode)
+            self._node_last_transfer_end_ms[dst_host] = max(self._node_last_transfer_end_ms[dst_host], span_end)
+            self._spans.append(
+                pr03_fabric.TraceSpan(
+                    node_id=dst_host,
+                    op="fetch_chunk",
+                    chunk_id=meta.chunk_id,
+                    start_ms=round(span_start, 2),
+                    end_ms=round(span_end, 2),
+                    bytes=meta.size_bytes,
+                    peer_id=src_host,
+                )
+            )
+        return {
+            "ok": True,
+            "receipt": {
+                "chunk_id": meta.chunk_id,
+                "src_host": src_host,
+                "dst_host": dst_host,
+                "start_ms": span_start,
+                "end_ms": span_end,
+                "bytes_transferred": meta.size_bytes,
+            },
+            "data_b64": base64.b64encode(payload_bytes).decode("ascii"),
+        }
+
+    def _handle_finish(self, req: dict[str, Any]) -> dict[str, Any]:
+        impl_raw = req.get("implementation")
+        if isinstance(impl_raw, str) and impl_raw.strip():
+            self.implementation = impl_raw[:128]
+        outcome = req.get("outcome")
+        if not isinstance(outcome, dict):
+            self.protocol_error = True
+            self._done_event.set()
+            return {"ok": False}
+
+        def _parse_node_set(key: str) -> frozenset[str] | None:
+            raw = outcome.get(key)
+            if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+                return None
+            return frozenset(x for x in raw if x in self._worker_set)
+
+        comp = _parse_node_set("completed_nodes")
+        dead = _parse_node_set("deadlocked_nodes")
+        crashed = _parse_node_set("crashed_nodes")
+        if comp is None or dead is None or crashed is None:
+            self.protocol_error = True
+            self._done_event.set()
+            return {"ok": False}
+        self.completed_nodes = comp
+        self.deadlocked_nodes = dead
+        self.crashed_nodes_reported = crashed
+        self.finished_cleanly = True
+        self._done_event.set()
+        return {"ok": True}
+
+    def _dispatch_rpc(self, req: Any) -> tuple[dict[str, Any], bool]:
+        if not isinstance(req, dict):
+            self.protocol_error = True
+            return {"ok": False, "message": "Non-object RPC frame."}, True
+        self._rpc_calls += 1
+        op = req.get("op")
+        if self._rpc_calls > _MAX_PR03_RPC_CALLS or not isinstance(op, str):
+            self.protocol_error = True
+            return {"ok": False, "message": "RPC limit exceeded or missing op."}, True
+
+        reply: dict[str, Any]
+        should_stop = False
+        if op == "transfer_chunk":
+            reply = self._handle_transfer_chunk(req)
+        elif op in {
+            "alloc_buffer",
+            "release_buffer",
+            "open_file",
+            "close_file",
+            "simulate_process_crash",
+            "snapshot",
+            "worker_summary",
+        }:
+            reply = self._handle_resource_op(op, req)
+        elif op in {
+            "chunk_ready_ms",
+            "egress_free_ms",
+            "ingress_free_ms",
+            "origin_bytes_sent",
+            "host_bytes_sent",
+            "record_span",
+            "spans",
+        }:
+            reply = self._handle_fabric_query_op(op, req)
+        elif op == "finish":
+            reply, should_stop = self._handle_finish(req), True
+        elif op == "run_error":
+            self.run_error = str(req.get("error") or "Guest execution failed.")
+            self._done_event.set()
+            reply, should_stop = {"ok": True}, True
+        else:
+            self.protocol_error = True
+            reply, should_stop = {"ok": False, "message": f"Unsupported RPC op: {op!r}"}, True
+        return reply, should_stop
+
+    def _accept_single_client(self) -> socket.socket | None:
+        while not self._stop_event.is_set():
+            try:
+                client, _ = self._srv.accept()
+                return client
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+        return None
+
+    def _serve_single_client(self) -> None:
+        client = self._accept_single_client()
+        if client is None:
+            self._done_event.set()
+            return
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._client = client
+        with contextlib.suppress(OSError):
+            self._srv.close()
+
+        start_payload = {
+            "op": "start",
+            "protocol": PR03_GUEST_PROTOCOL,
+            "manifest": self.manifest.to_json_dict(),
+            "worker_ids": list(self.worker_ids),
+            "frame_bytes": self.frame_bytes,
+            "max_mem_bytes": self.max_mem_bytes,
+            "max_open_fds": self.max_open_fds,
+        }
+        buf = bytearray()
+        try:
+            client.sendall((json.dumps(start_payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            while not self._stop_event.is_set():
+                try:
+                    raw_line = _read_bounded_line(
+                        client,
+                        max_bytes=_MAX_PR03_RPC_LINE_BYTES,
+                        timeout=0.2,
+                        buf=buf,
+                    )
+                except TimeoutError:
+                    continue
+                if raw_line is None:
+                    break
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                reply, should_stop = self._dispatch_rpc(json.loads(stripped.decode("utf-8")))
+                client.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8"))
+                if should_stop:
+                    break
+        except _LineTooLongError, UnicodeDecodeError, ValueError, OverflowError, RecursionError:
+            self.protocol_error = True
+        except OSError:
+            pass
+        finally:
+            self._done_event.set()
+            with contextlib.suppress(OSError):
+                client.close()
+
+    def wait_done(
+        self,
+        *,
+        deadline: float,
+        proc: subprocess.Popen[bytes],
+        cancel_event: threading.Event | None,
+    ) -> tuple[bool, bool, bool]:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, False, True
+            if self._done_event.is_set():
+                return (self.finished_cleanly and self.run_error is None and not self.protocol_error), False, False
+            if proc.poll() is not None:
+                return (self.finished_cleanly and self.run_error is None and not self.protocol_error), False, False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False, True, False
+            self._done_event.wait(timeout=min(0.05, remaining))
+
+    def _worker_summary_locked(self) -> pr03_resources.ClusterResourceSummary:
+        snaps = {nid: self._resources[nid].snapshot() for nid in self.worker_ids}
+        return pr03_resources.ClusterResourceSummary(
+            peak_node_mem_bytes=max((s.peak_mem_bytes for s in snaps.values()), default=0),
+            max_mem_bytes=self.max_mem_bytes,
+            peak_open_fds=max((s.peak_open_fds for s in snaps.values()), default=0),
+            max_open_fds=self.max_open_fds,
+            leaked_fds=sum(s.leaked_fds for s in snaps.values()),
+            mem_breaches=sum(s.mem_breaches for s in snaps.values()),
+            fd_breaches=sum(s.fd_breaches for s in snaps.values()),
+            per_node=snaps,
+        )
+
+    def worker_summary(self, *, reap_crashed_nodes: bool = False) -> pr03_resources.ClusterResourceSummary:
+        with self._lock:
+            if reap_crashed_nodes:
+                for nid in self._crashed_nodes:
+                    self._resources[nid].simulate_process_crash()
+            return self._worker_summary_locked()
+
+    def origin_bytes_sent(self) -> int:
+        with self._lock:
+            return self._origin_bytes_sent
+
+    def span_count(self) -> int:
+        with self._lock:
+            return len(self._spans)
+
+    def trusted_elapsed_ms(self, *, healthy_nodes: tuple[str, ...], all_healthy_completed: bool) -> float:
+        with self._lock:
+            healthy_max = max((self._node_last_transfer_end_ms.get(nid, 0.0) for nid in healthy_nodes), default=0.0)
+            if all_healthy_completed:
+                return round(healthy_max, 2)
+            return round(max(self._last_fabric_event_ms, healthy_max), 2)
+
+    def trusted_phase_end_ms(self) -> float:
+        with self._lock:
+            return round(self._last_fabric_event_ms, 2)
+
+    def delivered_inodes(self) -> dict[tuple[str, int], frozenset[pr03_fabric.InodeKey]]:
+        with self._lock:
+            for host_id, cid in list(self._verified_inodes):
+                self._verified_ready_if_intact_locked(host_id, cid)
+            return {k: frozenset(v) for k, v in self._delivered_inodes.items() if v}
+
+    def authenticated_inodes_for(self, node_id: str) -> dict[int, frozenset[pr03_fabric.InodeKey]]:
+        with self._lock:
+            for host_id, cid in list(self._verified_inodes):
+                if host_id == node_id:
+                    self._verified_ready_if_intact_locked(host_id, cid)
+            return {
+                cid: frozenset(inodes)
+                for (host_id, cid), inodes in self._delivered_inodes.items()
+                if host_id == node_id and inodes
+            }
+
+    @property
+    def crash_targets(self) -> dict[tuple[str, int], tuple[Path, int, str, bool]]:
+        with self._lock:
+            return dict(self._crash_targets)
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with contextlib.suppress(OSError):
+            self._srv.close()
+        if self._client is not None:
+            with contextlib.suppress(OSError):
+                self._client.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                self._client.close()
+        self._thread.join(timeout=1.5)
+
+
+def stage_isolated_pr03_fix_bundle(stage_root: Path, *, submission_source: str) -> Path:
+    """Export verified zero-leakage PR-03 starter runtime, overlay `fanout.py`, and add guest runner."""
+    _mkdir_chmod(stage_root, 0o755)
+    pr03_starter.export_starter_repo(stage_root)
+    pr03_starter.verify_zero_leakage(stage_root)
+
+    for rel_file in _PR03_STARTER_PRUNE_FILES:
+        target = stage_root / rel_file
+        if target.exists():
+            target.unlink()
+    for rel_dir in _PR03_STARTER_PRUNE_DIRS:
+        target_dir = stage_root / rel_dir
+        if target_dir.is_dir():
+            shutil.rmtree(target_dir)
+
+    fanout_path = stage_root / "fanout.py"
+    fanout_path.write_text(submission_source, encoding="utf-8")
+    fanout_path.chmod(0o644)
+
+    runner_dst = stage_root / "guest_pr03_runner.py"
+    shutil.copyfile(_sandbox_dir() / "guest_pr03_runner.py", runner_dst)
+    runner_dst.chmod(0o644)
+
+    for item in stage_root.rglob("*"):
+        if item.is_dir():
+            item.chmod(0o755)
+        elif item.is_file():
+            item.chmod(0o644)
+    return stage_root
+
+
+def build_isolated_pr03_container_args(
+    runtime_bin: str,
+    *,
+    container_name: str,
+    work_dir: Path,
+    data_dir: Path,
+    sock_dir: Path,
+    image: str,
+    config: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None = None,
+) -> list[str]:
+    """Build hardened OCI arguments for a PR-03 Track A out-of-container guest instance."""
+    ro_opts = "ro,Z" if selinux_enforcing else "ro"
+    rw_opts = "rw,Z" if selinux_enforcing else "rw"
+    sock_opts = "ro,z" if selinux_enforcing else "ro"
+    args = [
+        runtime_bin,
+        "run",
+        "--rm",
+        "--pull=never",
+        "--name",
+        container_name,
+    ]
+    if run_id is not None:
+        args.extend(["--label", f"{SANDBOX_RUN_LABEL_KEY}={run_id}"])
+    args.extend(
+        [
+            "--init",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            f"/tmp:rw,noexec,nosuid,size={config.tmpfs_size_mb}m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--pids-limit",
+            str(config.pids_limit),
+            "--memory",
+            config.memory_limit,
+            "--cpus",
+            config.cpus,
+            "--user",
+            "65534:65534",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-v",
+            f"{work_dir}:/work:{ro_opts}",
+            "-v",
+            f"{data_dir}:/data:{rw_opts}",
+            "-v",
+            f"{sock_dir}:{_CONTAINER_UDS_DIR}:{sock_opts}",
+            "-w",
+            "/work",
+            image,
+            "python3",
+            "-I",
+            "-B",
+            "/work/guest_pr03_runner.py",
+            "--work-dir",
+            "/work",
+            "--data-dir",
+            "/data",
+            "--uds-dir",
+            _CONTAINER_UDS_DIR,
+        ]
+    )
+    return args
+
+
+@dataclass
+class _Pr03ScheduleOutcome:
+    schedule_name: str
+    implementation: str = "CheckpointFanout"
+    telemetry: pr03_grader.ObservableTelemetry | None = None
+    passed: bool = False
+    fault_injection_bypassed: bool = False
+    timed_out: bool = False
+    cancelled: bool = False
+    protocol_error: bool = False
+    error: str | None = None
+    stderr_tail: str = ""
+    stderr_truncated: bool = False
+    cleanup_failed: bool = False
+    image_missing: bool = False
+    exit_code: int = 0
+    containers: tuple[str, ...] = ()
+
+
+def _prepare_pr03_worker_dirs(
+    origin_dir: Path,
+    data_dir: Path,
+    worker_ids: tuple[str, ...],
+) -> dict[str, Path]:
+    host_dirs: dict[str, Path] = {"origin": origin_dir}
+    for nid in worker_ids:
+        host_dirs[nid] = _mkdir_chmod(data_dir / nid, 0o777)
+    return host_dirs
+
+
+def _audit_pr03_cluster_host(
+    *,
+    schedule: pr03_grader.FanoutSchedule,
+    host_dirs: Mapping[str, Path],
+    manifest: pr03_fabric.CheckpointManifest,
+    server: _HostPr03FabricServer,
+    cold_start_origin_bytes: int,
+) -> tuple[tuple[str, ...], int, int, int, int]:
+    healthy_ids = tuple(nid for nid in schedule.worker_ids if nid not in schedule.stalled_nodes)
+    origin_dir = host_dirs["origin"]
+    audits = {
+        nid: _audit_pr03_node_checkpoint(
+            nid,
+            host_dirs[nid],
+            manifest,
+            origin_dir=origin_dir,
+            authenticated_inodes=server.authenticated_inodes_for(nid),
+        )
+        for nid in schedule.worker_ids
+    }
+    healthy_completed = sum(1 for nid in healthy_ids if nid in server.completed_nodes)
+    corrupted_nodes = sum(1 for nid in healthy_ids if audits[nid].corrupted)
+    verified_nodes = sum(1 for nid in healthy_ids if audits[nid].verified_sha256)
+    deadlocked_nodes = sum(1 for nid in healthy_ids if nid in server.deadlocked_nodes)
+    if verified_nodes > 0 and cold_start_origin_bytes < manifest.total_bytes:
+        corrupted_nodes = max(corrupted_nodes, verified_nodes)
+        verified_nodes = 0
+    return healthy_ids, healthy_completed, corrupted_nodes, verified_nodes, deadlocked_nodes
+
+
+def _run_pr03_phase_container(
+    *,
+    container_name: str,
+    work_dir: Path,
+    data_dir: Path,
+    sock_dir: Path,
+    ctl_dir: Path,
+    server: _HostPr03FabricServer,
+    runtime_name: str,
+    runtime_bin: str,
+    image: str,
+    cfg: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None,
+    deadline: float,
+    cancel_event: threading.Event | None,
+    force_kill_on_finish: bool,
+) -> tuple[_GuestContainerSession, bool, bool, bool]:
+    mappings = ((sock_dir / _FABRIC_SOCK_NAME, "127.0.0.1", server.port, None),)
+    session: _GuestContainerSession | None = None
+    try:
+        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+            cmd = build_isolated_pr03_container_args(
+                runtime_bin,
+                container_name=container_name,
+                work_dir=work_dir,
+                data_dir=data_dir,
+                sock_dir=sock_dir,
+                image=image,
+                config=cfg,
+                selinux_enforcing=selinux_enforcing,
+                run_id=run_id,
+            )
+            session = _launch_pr01_container(
+                cmd=cmd,
+                runtime_bin=runtime_bin,
+                container_name=container_name,
+                max_output_bytes=cfg.max_output_bytes,
+            )
+            done_ok, timed_out, cancelled = server.wait_done(
+                deadline=deadline,
+                proc=session.proc,
+                cancel_event=cancel_event,
+            )
+            _finish_pr01_container(
+                session,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                cleanup_timeout_sec=cfg.cleanup_timeout_sec,
+                force_kill=force_kill_on_finish or timed_out or cancelled or not done_ok,
+                grace_sec=min(3.0, max(0.5, deadline - time.monotonic())),
+            )
+            return session, done_ok, timed_out, cancelled
+    except BaseException:
+        if session is not None and session.proc.poll() is None:
+            _finish_pr01_container(
+                session,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                cleanup_timeout_sec=cfg.cleanup_timeout_sec,
+                force_kill=True,
+            )
+        raise
+
+
+def _pr03_phase_failure_outcome(
+    *,
+    schedule_name: str,
+    session: _GuestContainerSession,
+    server: _HostPr03FabricServer,
+    image: str,
+    timed_out: bool,
+    cancelled: bool,
+    containers: tuple[str, ...],
+    prev_trunc: bool = False,
+    prev_cleanup_failed: bool = False,
+) -> _Pr03ScheduleOutcome:
+    image_missing = _is_missing_local_image_error(session.stderr_tail, exit_code=session.exit_code)
+    if image_missing:
+        err: str | None = _missing_image_message(image)
+    elif timed_out or cancelled:
+        err = None
+    elif server.protocol_error:
+        err = "PR-03 guest violated fabric RPC wire protocol."
+    elif server.run_error:
+        err = server.run_error
+    else:
+        err = _extract_prefixed_error(
+            session.stderr_tail,
+            prefix=PR03_ERROR_PREFIX,
+            default_msg=f"PR-03 guest container failed (exit {session.exit_code}).",
+        )
+    return _Pr03ScheduleOutcome(
+        schedule_name=schedule_name,
+        implementation=server.implementation,
+        timed_out=timed_out,
+        cancelled=cancelled,
+        protocol_error=server.protocol_error and not timed_out and not cancelled and not image_missing,
+        error=err,
+        stderr_tail=session.stderr_tail,
+        stderr_truncated=prev_trunc or session.stderr_truncated,
+        cleanup_failed=prev_cleanup_failed or session.cleanup_failed,
+        image_missing=image_missing,
+        exit_code=session.exit_code,
+        containers=containers,
+    )
+
+
+def _run_pr03_single_phase_isolated(
+    *,
+    schedule: pr03_grader.FanoutSchedule,
+    manifest: pr03_fabric.CheckpointManifest,
+    origin_dir: Path,
+    work_dir: Path,
+    tmp_root: Path,
+    phase_tag: str,
+    runtime_name: str,
+    runtime_bin: str,
+    image: str,
+    cfg: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> _Pr03ScheduleOutcome:
+    phase_root = _mkdir_chmod(tmp_root / phase_tag, 0o755)
+    data_dir = _mkdir_chmod(phase_root / "d", 0o777)
+    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
+    ctl_dir = phase_root / "c"
+    host_dirs = _prepare_pr03_worker_dirs(origin_dir, data_dir, schedule.worker_ids)
+    host_links = pr03_grader._build_host_links(schedule)
+
+    server = _HostPr03FabricServer(
+        manifest=manifest,
+        worker_ids=schedule.worker_ids,
+        host_dirs=host_dirs,
+        host_links=host_links,
+        max_mem_bytes=schedule.max_mem_bytes,
+        max_open_fds=schedule.max_open_fds,
+        bit_flips=schedule.bit_flips,
+    )
+    cname = f"proofrig-iso-pr03-{phase_tag}-{secrets.token_hex(6)}"
+    try:
+        session, done_ok, timed_out, cancelled = _run_pr03_phase_container(
+            container_name=cname,
+            work_dir=work_dir,
+            data_dir=data_dir,
+            sock_dir=sock_dir,
+            ctl_dir=ctl_dir,
+            server=server,
+            runtime_name=runtime_name,
+            runtime_bin=runtime_bin,
+            image=image,
+            cfg=cfg,
+            selinux_enforcing=selinux_enforcing,
+            run_id=run_id,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            force_kill_on_finish=False,
+        )
+        if not done_ok:
+            return _pr03_phase_failure_outcome(
+                schedule_name=schedule.name,
+                session=session,
+                server=server,
+                image=image,
+                timed_out=timed_out,
+                cancelled=cancelled,
+                containers=(cname,),
+            )
+
+        res_summary = server.worker_summary()
+        origin_bytes = server.origin_bytes_sent()
+        healthy_ids, healthy_completed, corrupted, verified, deadlocked = _audit_pr03_cluster_host(
+            schedule=schedule,
+            host_dirs=host_dirs,
+            manifest=manifest,
+            server=server,
+            cold_start_origin_bytes=origin_bytes,
+        )
+        all_healthy_done = (healthy_completed == len(healthy_ids)) and (deadlocked == 0)
+        telemetry = pr03_grader.ObservableTelemetry(
+            schedule_name=schedule.name,
+            is_crash_restart=False,
+            total_nodes=len(schedule.worker_ids),
+            healthy_nodes_expected=len(healthy_ids),
+            healthy_nodes_completed=healthy_completed,
+            fanout_elapsed_ms=server.trusted_elapsed_ms(
+                healthy_nodes=healthy_ids,
+                all_healthy_completed=all_healthy_done,
+            ),
+            origin_bytes_sent=origin_bytes,
+            checkpoint_bytes=manifest.total_bytes,
+            origin_egress_amplification=round(origin_bytes / manifest.total_bytes, 3),
+            peak_node_mem_bytes=res_summary.peak_node_mem_bytes,
+            max_mem_bytes=schedule.max_mem_bytes,
+            peak_open_fds=res_summary.peak_open_fds,
+            max_open_fds=schedule.max_open_fds,
+            leaked_fds=res_summary.leaked_fds,
+            corrupted_nodes=corrupted,
+            verified_sha256_nodes=verified,
+            deadlocked_nodes=deadlocked,
+            trace_span_count=server.span_count(),
+        )
+        sched_passed = (not server.protocol_error) and bool(pr03_grader.spec_complete_fanout(telemetry))
+        return _Pr03ScheduleOutcome(
+            schedule_name=schedule.name,
+            implementation=server.implementation,
+            telemetry=telemetry,
+            passed=sched_passed,
+            stderr_tail=session.stderr_tail,
+            stderr_truncated=session.stderr_truncated,
+            cleanup_failed=session.cleanup_failed,
+            exit_code=session.exit_code,
+            containers=(cname,),
+        )
+    finally:
+        server.close()
+
+
+def _check_pr03_phase1_crash_bypass(server: _HostPr03FabricServer) -> bool:
+    """Return True if Phase 1 avoided all crash rules or erased in-place torn bytes before kill."""
+    targets = server.crash_targets
+    if not targets:
+        return True
+    for dst_path, expected_size, expected_sha, is_final_path in targets.values():
+        if not is_final_path:
+            continue
+        checked = _read_regular_file_bounded_with_hash(
+            dst_path,
+            max_bytes=expected_size,
+            expected_size=expected_size,
+        )
+        if checked is None or checked[2] != expected_sha:
+            return True
+    return False
+
+
+def _run_pr03_crash_restart_isolated(
+    *,
+    schedule: pr03_grader.FanoutSchedule,
+    manifest: pr03_fabric.CheckpointManifest,
+    origin_dir: Path,
+    work_dir: Path,
+    tmp_root: Path,
+    runtime_name: str,
+    runtime_bin: str,
+    image: str,
+    cfg: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> _Pr03ScheduleOutcome:
+    phase_root = _mkdir_chmod(tmp_root / "p2", 0o755)
+    data_dir = _mkdir_chmod(phase_root / "d", 0o777)
+    sock_dir1 = _mkdir_chmod(phase_root / "s1", 0o755)
+    sock_dir2 = _mkdir_chmod(phase_root / "s2", 0o755)
+    host_dirs = _prepare_pr03_worker_dirs(origin_dir, data_dir, schedule.worker_ids)
+    host_links = pr03_grader._build_host_links(schedule)
+
+    server1 = _HostPr03FabricServer(
+        manifest=manifest,
+        worker_ids=schedule.worker_ids,
+        host_dirs=host_dirs,
+        host_links=host_links,
+        max_mem_bytes=schedule.max_mem_bytes,
+        max_open_fds=schedule.max_open_fds,
+        bit_flips=schedule.bit_flips,
+        crash_rules=schedule.crash_rules,
+    )
+    cname1 = f"proofrig-iso-pr03-cr1-{secrets.token_hex(6)}"
+    try:
+        # True process death: force-kill Container #1 (`rm -f --time 0`) after Phase 1 so zero RAM survives.
+        session1, done1, timed_out1, cancelled1 = _run_pr03_phase_container(
+            container_name=cname1,
+            work_dir=work_dir,
+            data_dir=data_dir,
+            sock_dir=sock_dir1,
+            ctl_dir=phase_root / "c1",
+            server=server1,
+            runtime_name=runtime_name,
+            runtime_bin=runtime_bin,
+            image=image,
+            cfg=cfg,
+            selinux_enforcing=selinux_enforcing,
+            run_id=run_id,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            force_kill_on_finish=True,
+        )
+        if not done1:
+            return _pr03_phase_failure_outcome(
+                schedule_name=schedule.name,
+                session=session1,
+                server=server1,
+                image=image,
+                timed_out=timed_out1,
+                cancelled=cancelled1,
+                containers=(cname1,),
+            )
+        summary1 = server1.worker_summary(reap_crashed_nodes=True)
+        origin_bytes1 = server1.origin_bytes_sent()
+        phase1_elapsed = server1.trusted_phase_end_ms()
+        spans1_count = server1.span_count()
+        phase1_inodes = server1.delivered_inodes()
+        phase1_bypassed = _check_pr03_phase1_crash_bypass(server1)
+        impl1 = server1.implementation
+    finally:
+        server1.close()
+
+    server2 = _HostPr03FabricServer(
+        manifest=manifest,
+        worker_ids=schedule.worker_ids,
+        host_dirs=host_dirs,
+        host_links=host_links,
+        max_mem_bytes=schedule.max_mem_bytes,
+        max_open_fds=schedule.max_open_fds,
+        prior_delivered_inodes=phase1_inodes,
+    )
+    cname2 = f"proofrig-iso-pr03-cr2-{secrets.token_hex(6)}"
+    try:
+        session2, done2, timed_out2, cancelled2 = _run_pr03_phase_container(
+            container_name=cname2,
+            work_dir=work_dir,
+            data_dir=data_dir,
+            sock_dir=sock_dir2,
+            ctl_dir=phase_root / "c2",
+            server=server2,
+            runtime_name=runtime_name,
+            runtime_bin=runtime_bin,
+            image=image,
+            cfg=cfg,
+            selinux_enforcing=selinux_enforcing,
+            run_id=run_id,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            force_kill_on_finish=False,
+        )
+        if not done2:
+            return _pr03_phase_failure_outcome(
+                schedule_name=schedule.name,
+                session=session2,
+                server=server2,
+                image=image,
+                timed_out=timed_out2,
+                cancelled=cancelled2,
+                containers=(cname1, cname2),
+                prev_trunc=session1.stderr_truncated,
+                prev_cleanup_failed=session1.cleanup_failed,
+            )
+
+        summary2 = server2.worker_summary()
+        total_origin_bytes = origin_bytes1 + server2.origin_bytes_sent()
+        healthy_ids, healthy_completed, corrupted, verified, deadlocked = _audit_pr03_cluster_host(
+            schedule=schedule,
+            host_dirs=host_dirs,
+            manifest=manifest,
+            server=server2,
+            cold_start_origin_bytes=total_origin_bytes,
+        )
+        all_healthy_done = (healthy_completed == len(healthy_ids)) and (deadlocked == 0)
+        phase2_elapsed = server2.trusted_elapsed_ms(
+            healthy_nodes=healthy_ids,
+            all_healthy_completed=all_healthy_done,
+        )
+        total_elapsed_ms = round(phase1_elapsed + pr03_grader.REBOOT_OVERHEAD_MS + phase2_elapsed, 2)
+        telemetry = pr03_grader.ObservableTelemetry(
+            schedule_name=schedule.name,
+            is_crash_restart=True,
+            total_nodes=len(schedule.worker_ids),
+            healthy_nodes_expected=len(healthy_ids),
+            healthy_nodes_completed=healthy_completed,
+            fanout_elapsed_ms=total_elapsed_ms,
+            origin_bytes_sent=total_origin_bytes,
+            checkpoint_bytes=manifest.total_bytes,
+            origin_egress_amplification=round(total_origin_bytes / manifest.total_bytes, 3),
+            peak_node_mem_bytes=max(summary1.peak_node_mem_bytes, summary2.peak_node_mem_bytes),
+            max_mem_bytes=schedule.max_mem_bytes,
+            peak_open_fds=max(summary1.peak_open_fds, summary2.peak_open_fds),
+            max_open_fds=schedule.max_open_fds,
+            leaked_fds=summary1.leaked_fds + summary2.leaked_fds,
+            corrupted_nodes=corrupted,
+            verified_sha256_nodes=verified,
+            deadlocked_nodes=deadlocked,
+            trace_span_count=spans1_count + server2.span_count(),
+        )
+        crash_passed = (
+            (not phase1_bypassed) and (not server2.protocol_error) and bool(pr03_grader.spec_complete_fanout(telemetry))
+        )
+        merged_err, merged_trunc = _merge_named_stderr_tails(
+            [(session1.stderr_tail, session1.stderr_truncated), (session2.stderr_tail, session2.stderr_truncated)]
+        )
+        return _Pr03ScheduleOutcome(
+            schedule_name=schedule.name,
+            implementation=server2.implementation or impl1,
+            telemetry=telemetry,
+            passed=crash_passed,
+            fault_injection_bypassed=phase1_bypassed,
+            stderr_tail=merged_err,
+            stderr_truncated=merged_trunc,
+            cleanup_failed=session1.cleanup_failed or session2.cleanup_failed,
+            exit_code=session2.exit_code,
+            containers=(cname1, cname2),
+        )
+    finally:
+        server2.close()
+
+
+def _finalize_pr03_fix_result(
+    *,
+    outcomes: Sequence[_Pr03ScheduleOutcome],
+    runtime_name: str,
+    image: str,
+    image_digest: str | None,
+    submission_sha256: str,
+    group_name: str,
+    wall_ms: float,
+    timeout_sec: float,
+) -> SandboxGradeResult:
+    stderr_tail, stderr_truncated = _merge_named_stderr_tails([(o.stderr_tail, o.stderr_truncated) for o in outcomes])
+    cleanup_failed = any(o.cleanup_failed for o in outcomes)
+    last = outcomes[-1]
+
+    if last.cancelled or last.timed_out or last.error is not None or last.image_missing or last.protocol_error:
+        if last.cancelled:
+            msg = "Sandbox execution cancelled due to server shutdown."
+        elif last.timed_out:
+            msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
+        else:
+            msg = last.error or _missing_image_message(image)
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {group_name}."
+        return SandboxGradeResult(
+            scenario="pr03",
+            submission_kind="fix",
+            runtime=runtime_name,
+            image=image,
+            container_name=group_name,
+            ok=False,
+            passed=False,
+            timed_out=last.timed_out,
+            exit_code=last.exit_code,
+            wall_time_ms=wall_ms,
+            error=msg,
+            stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
+            image_missing=last.image_missing,
+            protocol_error=last.protocol_error,
+        )
+
+    schedule_reports: list[dict[str, Any]] = []
+    all_passed = True
+    any_fault_bypassed = False
+    containers: list[str] = []
+    impl_name = "CheckpointFanout"
+    for item in outcomes:
+        assert item.telemetry is not None
+        impl_name = item.implementation
+        all_passed = all_passed and item.passed
+        any_fault_bypassed = any_fault_bypassed or item.fault_injection_bypassed
+        containers.extend(item.containers)
+        schedule_reports.append(
+            {
+                "schedule": item.telemetry.schedule_name,
+                "passed": item.passed,
+                "fault_injection_bypassed": item.fault_injection_bypassed,
+                "telemetry": asdict(item.telemetry),
+            }
+        )
+
+    ok = not cleanup_failed
+    passed = all_passed and ok
+    report: dict[str, Any] = {
+        "isolation_mode": ISOLATION_MODE_OUT_OF_CONTAINER,
+        "scenario": "pr03",
+        "kind": "fix",
+        "implementation": impl_name,
+        "fault_injection_bypassed": any_fault_bypassed,
+        "schedules": schedule_reports,
+        "containers": containers,
+        "submission_sha256": submission_sha256,
+        "image_digest": image_digest,
+    }
+    report["verdict_sha256"] = compute_verdict_sha256(
+        scenario="pr03",
+        submission_kind="fix",
+        submission_sha256=submission_sha256,
+        image=image,
+        image_digest=image_digest,
+        passed=passed,
+        report_body=report,
+    )
+    err = f"Failed to confirm removal of container {group_name}." if cleanup_failed else None
+    return SandboxGradeResult(
+        scenario="pr03",
+        submission_kind="fix",
+        runtime=runtime_name,
+        image=image,
+        container_name=group_name,
+        ok=ok,
+        passed=passed,
+        timed_out=False,
+        exit_code=0,
+        wall_time_ms=wall_ms,
+        report=report,
+        error=err,
+        stderr_tail=stderr_tail,
+        stderr_truncated=stderr_truncated,
+        cleanup_failed=cleanup_failed,
+    )
+
+
+def grade_pr03_fix_isolated(
+    *,
+    submission_source: str,
+    config: SandboxConfig | None = None,
+) -> SandboxGradeResult:
+    """Grade PR-03 Track A (`fanout.py`) strictly out-of-container across all 3 schedules."""
+    cfg = config or SandboxConfig()
+    _validate_sandbox_config(cfg)
+    validated_source = _validate_submission_source(submission_source)
+    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
+    image = _validate_image(raw_image)
+    run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
+    cancel_event = _active_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
+
+    runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    selinux = is_selinux_enforcing()
+    group_name = f"proofrig-iso-pr03-{secrets.token_hex(6)}"
+    image_digest, early_err = _resolve_pinned_image_or_error(
+        scenario="pr03",
+        submission_kind="fix",
+        runtime_name=runtime_name,
+        image=image,
+        container_name=group_name,
+    )
+    if early_err is not None:
+        return early_err
+
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + cfg.timeout_sec
+    submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="pr3-iso-", dir="/tmp"))
+    tmp_root.chmod(0o755)
+    try:
+        origin_dir = _mkdir_chmod(tmp_root / "origin", 0o700)
+        manifest = pr03_fabric.create_checkpoint_on_disk(
+            origin_dir,
+            checkpoint_id="ckpt-step-042000",
+            num_chunks=pr03_grader.NUM_CHUNKS,
+            chunk_size_bytes=pr03_grader.CHUNK_SIZE_BYTES,
+            seed=4203,
+        )
+        work_dir = tmp_root / "w"
+        stage_isolated_pr03_fix_bundle(work_dir, submission_source=validated_source)
+
+        single_schedules = (
+            ("p0", pr03_grader.make_visible_dev_schedule()),
+            ("p1", pr03_grader.make_withheld_bandwidth_straggler_schedule()),
+        )
+        outcomes: list[_Pr03ScheduleOutcome] = []
+        for tag, sched in single_schedules:
+            outcome = _run_pr03_single_phase_isolated(
+                schedule=sched,
+                manifest=manifest,
+                origin_dir=origin_dir,
+                work_dir=work_dir,
+                tmp_root=tmp_root,
+                phase_tag=tag,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                image=image,
+                cfg=cfg,
+                selinux_enforcing=selinux,
+                run_id=run_id,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            outcomes.append(outcome)
+            if (
+                outcome.timed_out
+                or outcome.cancelled
+                or outcome.error is not None
+                or outcome.image_missing
+                or outcome.protocol_error
+            ):
+                break
+        else:
+            outcomes.append(
+                _run_pr03_crash_restart_isolated(
+                    schedule=pr03_grader.make_withheld_crash_restart_schedule(),
+                    manifest=manifest,
+                    origin_dir=origin_dir,
+                    work_dir=work_dir,
+                    tmp_root=tmp_root,
+                    runtime_name=runtime_name,
+                    runtime_bin=runtime_bin,
+                    image=image,
+                    cfg=cfg,
+                    selinux_enforcing=selinux,
+                    run_id=run_id,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+            )
+    finally:
+        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+
+    return _finalize_pr03_fix_result(
+        outcomes=outcomes,
+        runtime_name=runtime_name,
+        image=image,
+        image_digest=image_digest,
+        submission_sha256=submission_sha256,
+        group_name=group_name,
+        wall_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        timeout_sec=cfg.timeout_sec,
+    )
+
+
+class Pr03OutOfContainerFixVerifier:
+    """PR-03 Track A implementation of `OutOfContainerFixProtocol`."""
+
+    scenario: ScenarioId = "pr03"
+    protocol_spec: FixProtocolSpec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr03"]
+
+    def grade_fix(
+        self,
+        submission_source: str,
+        *,
+        config: SandboxConfig | None = None,
+    ) -> SandboxGradeResult:
+        return grade_pr03_fix_isolated(submission_source=submission_source, config=config)
+
+
 def grade_submission_isolated(
     *,
     scenario: ScenarioId,
@@ -3010,7 +5004,7 @@ def grade_submission_isolated(
     submission_source: str,
     config: SandboxConfig | None = None,
 ) -> SandboxGradeResult:
-    """Top-level out-of-container grading dispatcher for Track B (`pr01`..`pr03`) and Track A (`pr01`)."""
+    """Top-level out-of-container grading dispatcher for Track B and Track A across `pr01`..`pr03`."""
     if scenario not in _SUPPORTED_SCENARIOS:
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind == "spec":
@@ -3022,11 +5016,14 @@ def grade_submission_isolated(
     if submission_kind == "fix":
         if scenario == "pr01":
             return Pr01OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
-        spec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[scenario]
-        raise NotImplementedError(
-            f"Out-of-container Track A grading for {scenario!r} is specified by {spec.protocol_version!r} "
-            "but not yet implemented; refusing to fall back to in-container grading."
-        )
+        if scenario == "pr02":
+            raise NotImplementedError(
+                "Out-of-container Track A grading for 'pr02' is not yet implemented; "
+                "it requires redesigning the PR-02 starter API so the virtual clock and KV block pool "
+                "are owned by the host over RPC."
+            )
+        if scenario == "pr03":
+            return Pr03OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
     raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
 
 
@@ -3082,6 +5079,8 @@ def _serve_uds_relay_cli(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "ISOLATION_MODE_OUT_OF_CONTAINER",
     "OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS",
+    "PR03_ERROR_PREFIX",
+    "PR03_GUEST_PROTOCOL",
     "PROVENANCE_VERSION",
     "SPEC_ERROR_PREFIX",
     "SPEC_GUEST_PROTOCOL",
@@ -3089,20 +5088,24 @@ __all__ = [
     "GuestProtocolError",
     "OutOfContainerFixProtocol",
     "Pr01OutOfContainerFixVerifier",
+    "Pr03OutOfContainerFixVerifier",
     "SpecObservation",
     "UdsToTcpRelay",
     "build_isolated_pr01_container_args",
+    "build_isolated_pr03_container_args",
     "build_isolated_spec_container_args",
     "build_shuffled_spec_batch",
     "collect_spec_observations",
     "compute_verdict_sha256",
     "grade_pr01_fix_isolated",
+    "grade_pr03_fix_isolated",
     "grade_spec_isolated",
     "grade_submission_isolated",
     "parse_guest_spec_verdicts",
     "sanitize_telemetry_dict",
     "score_spec_verdicts",
     "stage_isolated_pr01_fix_bundle",
+    "stage_isolated_pr03_fix_bundle",
     "stage_isolated_spec_bundle",
     "verify_verdict_seal",
 ]

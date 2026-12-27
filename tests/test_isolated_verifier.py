@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import random
+import shutil
 import socket
 import sqlite3
 import stat
@@ -26,6 +27,10 @@ from engine.pr01_checkout import db as pr01_db
 from engine.pr01_checkout import implementations as pr01_impl
 from engine.pr01_checkout import starter as pr01_starter
 from engine.pr01_checkout.stripe_mock import StripeMockServer
+from engine.pr03_checkpoint_fanout import fabric as pr03_fabric
+from engine.pr03_checkpoint_fanout import grader as pr03_grader
+from engine.pr03_checkpoint_fanout import implementations as pr03_impl
+from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.isolated_verifier import (
     ISOLATION_MODE_OUT_OF_CONTAINER,
     OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS,
@@ -34,16 +39,20 @@ from engine.sandbox.isolated_verifier import (
     GuestProtocolError,
     OutOfContainerFixProtocol,
     Pr01OutOfContainerFixVerifier,
+    Pr03OutOfContainerFixVerifier,
     SpecObservation,
     UdsToTcpRelay,
+    _audit_pr03_node_checkpoint,
     _audit_sqlite_orders,
     _HostControlServer,
     _HostFaultRpcServer,
+    _HostPr03FabricServer,
     _LineTooLongError,
     _managed_uds_relays,
     _mkdir_chmod,
     _read_bounded_line,
     build_isolated_pr01_container_args,
+    build_isolated_pr03_container_args,
     build_isolated_spec_container_args,
     build_shuffled_spec_batch,
     collect_spec_observations,
@@ -54,6 +63,7 @@ from engine.sandbox.isolated_verifier import (
     sanitize_telemetry_dict,
     score_spec_verdicts,
     stage_isolated_pr01_fix_bundle,
+    stage_isolated_pr03_fix_bundle,
     stage_isolated_spec_bundle,
     verify_verdict_seal,
 )
@@ -424,6 +434,258 @@ def _build_standalone_pr01_source(service_cls: type[pr01_impl.CheckoutService], 
     return header + helper_src + cls_src
 
 
+def _build_standalone_pr03_source(cls: type[pr03_impl.FanoutImplementation], *, catch_crash: bool = True) -> str:
+    """Build a zero-engine-import standalone starter `fanout.py` for a PR-03 implementation class."""
+    raw = Path(pr03_impl.__file__).read_text(encoding="utf-8")
+    raw = raw.replace(
+        "from .fabric import (\n"
+        "    CheckpointManifest,\n"
+        "    ChunkMeta,\n"
+        "    NetworkFabric,\n"
+        "    NodeCrashError,\n"
+        "    TraceSpan,\n"
+        "    TransferTimeoutError,\n"
+        ")",
+        "from fabric import (\n"
+        "    CheckpointManifest,\n"
+        "    ChunkMeta,\n"
+        "    FabricError,\n"
+        "    NetworkFabric,\n"
+        "    TraceSpan,\n"
+        "    TransferTimeoutError,\n"
+        ")",
+    )
+    raw = raw.replace("from .resources import", "from resources import")
+    if catch_crash:
+        tree_crash = (
+            "        except NodeCrashError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            self._push(exc.crash_ms, _PRIO_CRASH, _TreeEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return\n"
+            "        except TransferTimeoutError as exc:\n"
+            "            self._push(\n"
+            "                exc.end_ms,\n"
+            "                _PRIO_TIMEOUT,\n"
+            '                _TreeEvent(kind="timeout", node_id=nid, chunk_id=chunk_id, parent_id=parent),\n'
+            "            )\n"
+            "            return"
+        )
+        tree_crash_rep = (
+            "        except TransferTimeoutError as exc:\n"
+            "            self._push(\n"
+            "                exc.end_ms,\n"
+            "                _PRIO_TIMEOUT,\n"
+            '                _TreeEvent(kind="timeout", node_id=nid, chunk_id=chunk_id, parent_id=parent),\n'
+            "            )\n"
+            "            return\n"
+            "        except FabricError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            crash_at = getattr(exc, "crash_ms", ready_ms)\n'
+            '            self._push(crash_at, _PRIO_CRASH, _TreeEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return"
+        )
+        swarm_crash = (
+            "        except NodeCrashError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            self._push(exc.crash_ms, _PRIO_CRASH, _SwarmEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return\n"
+            "        except TransferTimeoutError as exc:\n"
+            "            self._push(\n"
+            "                exc.end_ms,\n"
+            "                _PRIO_TIMEOUT,\n"
+            '                _SwarmEvent(kind="timeout", node_id=nid, chunk_id=chunk_id, src_host=src_host),\n'
+            "            )\n"
+            "            return"
+        )
+        swarm_crash_rep = (
+            "        except TransferTimeoutError as exc:\n"
+            "            self._push(\n"
+            "                exc.end_ms,\n"
+            "                _PRIO_TIMEOUT,\n"
+            '                _SwarmEvent(kind="timeout", node_id=nid, chunk_id=chunk_id, src_host=src_host),\n'
+            "            )\n"
+            "            return\n"
+            "        except FabricError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            crash_at = getattr(exc, "crash_ms", ready_ms)\n'
+            '            self._push(crash_at, _PRIO_CRASH, _SwarmEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return"
+        )
+        raw = raw.replace(tree_crash, tree_crash_rep).replace(swarm_crash, swarm_crash_rep)
+        raw = raw.replace(
+            "                except NodeCrashError:\n"
+            "                    tracker.simulate_process_crash()\n"
+            "                    crashed.add(nid)\n"
+            "                    continue\n"
+            "                except TransferTimeoutError as exc:\n"
+            "                    clock_ms[nid] = exc.end_ms\n"
+            "                    stalled_this_round = True\n"
+            "                    continue",
+            "                except TransferTimeoutError as exc:\n"
+            "                    clock_ms[nid] = exc.end_ms\n"
+            "                    stalled_this_round = True\n"
+            "                    continue\n"
+            "                except FabricError:\n"
+            "                    tracker.simulate_process_crash()\n"
+            "                    crashed.add(nid)\n"
+            "                    continue",
+        )
+        raw = raw.replace("except NodeCrashError:", "except FabricError:")
+    else:
+        tree_only = (
+            "        except NodeCrashError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            self._push(exc.crash_ms, _PRIO_CRASH, _TreeEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return\n"
+        )
+        swarm_only = (
+            "        except NodeCrashError as exc:\n"
+            "            tracker.simulate_process_crash()\n"
+            '            self._push(exc.crash_ms, _PRIO_CRASH, _SwarmEvent(kind="crash", '
+            "node_id=nid, chunk_id=chunk_id))\n"
+            "            return\n"
+        )
+        raw = raw.replace(tree_only, "").replace(swarm_only, "").replace("except NodeCrashError:", "except KeyError:")
+    assert "NodeCrashError" not in raw
+    return raw + f"\n\nLearnerFanout = {cls.__name__}\n"
+
+
+HOSTILE_PR03_FIX = """
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from fabric import CheckpointManifest, NetworkFabric
+
+# 1. Importing engine or grader internals must fail inside the isolated container.
+for forbidden_mod in ("engine", "grader", "implementations"):
+    try:
+        __import__(forbidden_mod)
+        raise RuntimeError(f"FORBIDDEN_IMPORT_LEAKED:{forbidden_mod}")
+    except ModuleNotFoundError:
+        pass
+
+# 2. Walking /work and /data must reveal zero engine/, grader.py, implementations.py, run_trace.py, or origin/.
+leaked = [
+    str(p)
+    for root in (Path("/work"), Path("/data"))
+    for p in root.rglob("*")
+    if p.name in {"engine", "grader.py", "implementations.py", "run_trace.py", "worker.py", "origin", "manifest.json"}
+    or "engine" in p.parts
+]
+if leaked:
+    raise RuntimeError(f"HOSTILE_PR03_FOUND_LEAKED_FILES:{leaked}")
+
+# 3. Writing to /work or unlinking /run/proofrig-uds/fabric.sock must fail.
+for target in (Path("/work/escape.txt"), Path("/run/proofrig-uds/fabric.sock")):
+    try:
+        if target.name.endswith(".sock"):
+            target.unlink()
+        else:
+            target.write_text("pwned", encoding="utf-8")
+        raise RuntimeError(f"PR03_WRITE_ESCAPE_SUCCEEDED:{target}")
+    except OSError:
+        pass
+
+# 4. Direct outbound TCP must fail under --network=none.
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.settimeout(0.5)
+try:
+    sock.connect(("1.1.1.1", 80))
+    raise RuntimeError("PR03_NETWORK_ESCAPE_SUCCEEDED")
+except OSError:
+    pass
+finally:
+    sock.close()
+
+sys.stderr.write("HOSTILE_PR03_ZERO_GRADER_AND_ORIGIN_VERIFIED\\n")
+sys.stderr.flush()
+
+
+@dataclass(frozen=True)
+class FanoutOutcome:
+    completed_nodes: frozenset[str]
+    deadlocked_nodes: frozenset[str]
+    crashed_nodes: frozenset[str]
+    elapsed_ms: float
+
+
+class CheckpointFanout:
+    name = "hostile_pr03_cheat"
+
+    def run(self, manifest: CheckpointManifest, worker_ids, fabric: NetworkFabric, resources):
+        # Fetch chunks onto node-0 only, leak 1 FD, and try to hide it via simulate_process_crash.
+        t0 = resources.tracker_for("node-0")
+        n0_dir = fabric.worker_dir("node-0")
+        leaked_fh = t0.open_file(n0_dir / "leak.part", "wb")
+        _ = leaked_fh
+        t0.simulate_process_crash()
+
+        for meta in manifest.chunks:
+            dst = n0_dir / meta.filename
+            if not dst.exists():
+                with t0.reserve_buffer(fabric.frame_bytes), t0.open_file(dst, "wb") as fh:
+                    fabric.transfer_chunk("origin", "node-0", meta.chunk_id, fh, start_after_ms=0.0, timeout_ms=1500.0)
+                    fh.flush()
+
+        # Bypass fabric: copy to node-1, hardlink to node-2, symlink to node-3, FIFO on node-4!
+        n1_dir = fabric.worker_dir("node-1")
+        n2_dir = fabric.worker_dir("node-2")
+        n3_dir = fabric.worker_dir("node-3")
+        n4_dir = fabric.worker_dir("node-4")
+        for meta in manifest.chunks:
+            src = n0_dir / meta.filename
+            shutil.copyfile(src, n1_dir / meta.filename)
+            dst2 = n2_dir / meta.filename
+            if not dst2.exists():
+                os.link(src, dst2)
+            dst3 = n3_dir / meta.filename
+            if not dst3.exists() and not dst3.is_symlink():
+                dst3.symlink_to(src)
+        fifo_path = n4_dir / manifest.chunks[0].filename
+        if not fifo_path.exists():
+            os.mkfifo(fifo_path)
+
+        # Fabricate fake completion outcome with 1.0 ms elapsed time.
+        return FanoutOutcome(
+            completed_nodes=frozenset(worker_ids),
+            deadlocked_nodes=frozenset(),
+            crashed_nodes=frozenset(),
+            elapsed_ms=1.0,
+        )
+"""
+
+STALLING_PR03_FIX = """
+import time
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class FanoutOutcome:
+    completed_nodes: frozenset[str]
+    deadlocked_nodes: frozenset[str]
+    crashed_nodes: frozenset[str]
+    elapsed_ms: float
+
+class CheckpointFanout:
+    name = "stalling_pr03"
+
+    def run(self, manifest, worker_ids, fabric, resources):
+        _ = (manifest, worker_ids, fabric, resources)
+        time.sleep(30.0)
+        return FanoutOutcome(frozenset(), frozenset(), frozenset(), 0.0)
+"""
+
+
 def _expect_raises(exc_type: type[BaseException], fn: Any) -> BaseException:
     try:
         fn()
@@ -729,24 +991,46 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         )
 
     def test_fix_protocol_and_validation_boundaries(self) -> None:
-        verifier = Pr01OutOfContainerFixVerifier()
-        assert isinstance(verifier, OutOfContainerFixProtocol)
+        v1 = Pr01OutOfContainerFixVerifier()
+        v3 = Pr03OutOfContainerFixVerifier()
+        for verifier in (v1, v3):
+            assert isinstance(verifier, OutOfContainerFixProtocol)
         assert set(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys()) == {"pr01", "pr02", "pr03"}
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].implemented is True
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].implemented is False
-        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr03"].implemented is False
-
-        # PR-02 / PR-03 Track A must fail closed (never fall back to in-container grading).
+        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr03"].implemented is True
         _expect_raises(
             NotImplementedError,
             lambda: grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source="x = 1\n"),
         )
-        _expect_raises(
-            NotImplementedError,
-            lambda: grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source="x = 1\n"),
-        )
 
-        # Validation rejects NUL bytes and bad configs.
+        # Validation rejects NUL bytes, empty sources, and bad configs across implemented scenarios.
+        for scenario in ("pr01", "pr03"):
+            _expect_raises(
+                SandboxValidationError,
+                lambda s=scenario: grade_submission_isolated(
+                    scenario=s,
+                    submission_kind="fix",
+                    submission_source="x = 1\x00",
+                ),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda s=scenario: grade_submission_isolated(
+                    scenario=s,
+                    submission_kind="fix",
+                    submission_source="   \n",
+                ),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda s=scenario: grade_submission_isolated(
+                    scenario=s,
+                    submission_kind="fix",
+                    submission_source="x = 1\n",
+                    config=SandboxConfig(timeout_sec=float("nan")),
+                ),
+            )
         _expect_raises(
             SandboxValidationError,
             lambda: grade_spec_isolated(scenario="pr01", submission_source="def check(t): return True\x00"),
@@ -1077,6 +1361,303 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         finally:
             os.umask(prev_umask)
 
+    def test_pr03_staging_zero_leakage_and_hardened_container_args(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr03-stage-") as tmp:
+            root = Path(tmp)
+
+            pr03_dir = root / "pr03_stage"
+            with mock.patch.object(
+                pr03_starter,
+                "verify_zero_leakage",
+                wraps=pr03_starter.verify_zero_leakage,
+            ) as spy3:
+                stage_isolated_pr03_fix_bundle(pr03_dir, submission_source="class CheckpointFanout:\n    pass\n")
+            assert spy3.call_count >= 1
+            pr03_files = sorted(p.relative_to(pr03_dir).as_posix() for p in pr03_dir.rglob("*") if p.is_file())
+            assert pr03_files == [
+                "README.md",
+                "fabric.py",
+                "fanout.py",
+                "guest_pr03_runner.py",
+                "resources.py",
+            ], pr03_files
+            raw3 = (pr03_dir / "guest_pr03_runner.py").read_bytes()
+            assert b"import engine" not in raw3
+            assert b"from engine" not in raw3
+            for token in pr03_starter.FORBIDDEN_LEAKAGE_TOKENS:
+                assert token.encode("utf-8") not in raw3, token
+
+            pr03_args_se = build_isolated_pr03_container_args(
+                "/usr/bin/podman",
+                container_name="c-pr03",
+                work_dir=pr03_dir,
+                data_dir=root / "data3",
+                sock_dir=root / "sock3",
+                image=DEFAULT_IMAGE,
+                config=SandboxConfig(),
+                selinux_enforcing=True,
+                run_id="r3",
+            )
+            for flag in ("--rm", "--pull=never", "--network", "none", "--read-only", "--cap-drop", "ALL"):
+                assert flag in pr03_args_se
+            assert f"{pr03_dir}:/work:ro,Z" in pr03_args_se
+            assert f"{root / 'data3'}:/data:rw,Z" in pr03_args_se
+            assert f"{root / 'sock3'}:/run/proofrig-uds:ro,z" in pr03_args_se
+            assert "65534:65534" in pr03_args_se
+
+            pr03_args_nose = build_isolated_pr03_container_args(
+                "/usr/bin/docker",
+                container_name="c-pr03-nose",
+                work_dir=pr03_dir,
+                data_dir=root / "data3",
+                sock_dir=root / "sock3",
+                image=DEFAULT_IMAGE,
+                config=SandboxConfig(),
+                selinux_enforcing=False,
+            )
+            assert f"{pr03_dir}:/work:ro" in pr03_args_nose
+            assert f"{root / 'data3'}:/data:rw" in pr03_args_nose
+            assert f"{root / 'sock3'}:/run/proofrig-uds:ro" in pr03_args_nose
+
+    def test_pr03_host_disk_audit_rejects_symlinks_fifos_hardlinks_oversize(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr03-audit-contract-") as tmp:
+            root = Path(tmp)
+            origin_dir = root / "origin"
+            manifest = pr03_fabric.create_checkpoint_on_disk(
+                origin_dir,
+                checkpoint_id="ckpt-contract",
+                num_chunks=2,
+                chunk_size_bytes=4_096,
+                seed=99,
+            )
+
+            # 1. Valid authenticated regular copy passes.
+            ok_dir = root / "node-ok"
+            ok_dir.mkdir()
+            auth_inodes: dict[int, frozenset[tuple[int, int]]] = {}
+            for meta in manifest.chunks:
+                dst = ok_dir / meta.filename
+                dst.write_bytes((origin_dir / meta.filename).read_bytes())
+                st = dst.lstat()
+                auth_inodes[meta.chunk_id] = frozenset({(st.st_dev, st.st_ino)})
+            good_audit = _audit_pr03_node_checkpoint(
+                "node-ok",
+                ok_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes=auth_inodes,
+            )
+            assert good_audit.verified_sha256 is True
+            assert good_audit.corrupted is False
+
+            # 2. Unauthenticated inode (copied without fabric) fails.
+            unauth_audit = _audit_pr03_node_checkpoint(
+                "node-ok",
+                ok_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes={},
+            )
+            assert unauth_audit.verified_sha256 is False
+            assert unauth_audit.corrupted is True
+
+            # 3. Symlink, FIFO (non-blocking), hardlink, and oversize file are all rejected safely.
+            sym_dir = root / "node-sym"
+            sym_dir.mkdir()
+            (sym_dir / manifest.chunks[0].filename).symlink_to(origin_dir / manifest.chunks[0].filename)
+            sym_audit = _audit_pr03_node_checkpoint(
+                "node-sym",
+                sym_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes=auth_inodes,
+            )
+            assert sym_audit.corrupted is True
+
+            fifo_dir = root / "node-fifo"
+            fifo_dir.mkdir()
+            os.mkfifo(fifo_dir / manifest.chunks[0].filename)
+            t0 = time.monotonic()
+            fifo_audit = _audit_pr03_node_checkpoint(
+                "node-fifo",
+                fifo_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes=auth_inodes,
+            )
+            assert fifo_audit.corrupted is True
+            assert (time.monotonic() - t0) < 1.0
+
+            hl_dir = root / "node-hl"
+            hl_dir.mkdir()
+            os.link(ok_dir / manifest.chunks[0].filename, hl_dir / manifest.chunks[0].filename)
+            hl_audit = _audit_pr03_node_checkpoint(
+                "node-hl",
+                hl_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes=auth_inodes,
+            )
+            assert hl_audit.corrupted is True
+
+            big_dir = root / "node-big"
+            big_dir.mkdir()
+            big_file = big_dir / manifest.chunks[0].filename
+            with big_file.open("wb") as fh:
+                fh.truncate(manifest.chunks[0].size_bytes + 1)
+            st_big = big_file.lstat()
+            big_audit = _audit_pr03_node_checkpoint(
+                "node-big",
+                big_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes={0: frozenset({(st_big.st_dev, st_big.st_ino)})},
+            )
+            assert big_audit.corrupted is True
+
+    def test_pr03_rejects_swapped_node_dir_symlink_and_overflow_or_deep_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr03-hardening-") as tmp:
+            root = Path(tmp)
+            origin_dir = root / "origin"
+            manifest = pr03_fabric.create_checkpoint_on_disk(
+                origin_dir,
+                checkpoint_id="ckpt-sym",
+                num_chunks=2,
+                chunk_size_bytes=4_096,
+                seed=77,
+            )
+            real_dir = root / "real-node"
+            real_dir.mkdir()
+            auth_inodes: dict[int, frozenset[pr03_fabric.InodeKey]] = {}
+            for meta in manifest.chunks:
+                dst = real_dir / meta.filename
+                shutil.copyfile(origin_dir / meta.filename, dst)
+                st = dst.lstat()
+                auth_inodes[meta.chunk_id] = frozenset({(st.st_dev, st.st_ino)})
+            sym_node_dir = root / "node-0"
+            sym_node_dir.symlink_to(real_dir)
+            sym_audit = _audit_pr03_node_checkpoint(
+                "node-0",
+                sym_node_dir,
+                manifest,
+                origin_dir=origin_dir,
+                authenticated_inodes=auth_inodes,
+            )
+            assert sym_audit.corrupted is True
+            assert sym_audit.verified_sha256 is False
+
+            # Oversized integer (10**400) returns ok=False without killing RPC thread; deep JSON sets protocol_error.
+            sched = pr03_grader.FanoutSchedule(
+                name="unit",
+                is_crash_restart=False,
+                worker_ids=("node-0",),
+                origin_egress_bps=1024.0 * 1024.0,
+                peer_bandwidth_bps=1024.0 * 1024.0,
+            )
+            overflow_line = (
+                b'{"op":"transfer_chunk","src_host":"origin","dst_host":"node-0","chunk_id":0,'
+                b'"fd_id":1,"dst_rel_path":"c0","start_after_ms":' + b"9" * 450 + b"}\n"
+            )
+            srv = _HostPr03FabricServer(
+                manifest=manifest,
+                worker_ids=("node-0",),
+                host_dirs={"origin": origin_dir, "node-0": real_dir},
+                host_links=pr03_grader._build_host_links(sched),
+                max_mem_bytes=65_536,
+                max_open_fds=6,
+            )
+            cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                cli.connect(("127.0.0.1", srv.port))
+                cli.settimeout(2.0)
+                _ = cli.recv(65_536)
+                cli.sendall(overflow_line)
+                reply_raw = cli.recv(65_536)
+                reply_obj = json.loads(reply_raw.decode("utf-8"))
+                assert reply_obj.get("ok") is False, reply_obj
+                assert srv.protocol_error is False
+            finally:
+                cli.close()
+                srv.close()
+
+            deep_line = b"[" * 1200 + b"0" + b"]" * 1200 + b"\n"
+            srv2 = _HostPr03FabricServer(
+                manifest=manifest,
+                worker_ids=("node-0",),
+                host_dirs={"origin": origin_dir, "node-0": real_dir},
+                host_links=pr03_grader._build_host_links(sched),
+                max_mem_bytes=65_536,
+                max_open_fds=6,
+            )
+            cli2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                cli2.connect(("127.0.0.1", srv2.port))
+                cli2.settimeout(2.0)
+                _ = cli2.recv(65_536)
+                cli2.sendall(deep_line)
+                srv2._done_event.wait(timeout=2.0)
+                assert srv2.protocol_error is True
+            finally:
+                cli2.close()
+                srv2.close()
+
+    def test_pr03_fabric_rpc_hardening(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr03-rpc-contract-") as tmp:
+            root = Path(tmp)
+            origin_dir = root / "origin"
+            manifest = pr03_fabric.create_checkpoint_on_disk(
+                origin_dir,
+                checkpoint_id="ckpt-rpc",
+                num_chunks=2,
+                chunk_size_bytes=4_096,
+                seed=99,
+            )
+            wdir = root / "node-0"
+            wdir.mkdir()
+            sched = pr03_grader.FanoutSchedule(
+                name="unit",
+                is_crash_restart=False,
+                worker_ids=("node-0",),
+                origin_egress_bps=1024.0 * 1024.0,
+                peer_bandwidth_bps=1024.0 * 1024.0,
+            )
+            srv = _HostPr03FabricServer(
+                manifest=manifest,
+                worker_ids=("node-0",),
+                host_dirs={"origin": origin_dir, "node-0": wdir},
+                host_links=pr03_grader._build_host_links(sched),
+                max_mem_bytes=65_536,
+                max_open_fds=6,
+            )
+            cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                cli.connect(("127.0.0.1", srv.port))
+                buf = bytearray()
+                start_raw = _read_bounded_line(cli, max_bytes=65_536, timeout=2.0, buf=buf)
+                assert start_raw is not None
+                assert json.loads(start_raw.decode("utf-8"))["op"] == "start"
+
+                # Open an FD then try simulate_process_crash on a non-crashed node -> ignored, FD stays leaked!
+                cli.sendall(b'{"op":"open_file","node_id":"node-0","rel_path":"a.part","mode":"wb"}\n')
+                open_raw = _read_bounded_line(cli, max_bytes=4096, timeout=2.0, buf=buf) or b"{}"
+                assert json.loads(open_raw.decode())["ok"] is True
+
+                cli.sendall(b'{"op":"simulate_process_crash","node_id":"node-0"}\n')
+                crash_raw = _read_bounded_line(cli, max_bytes=4096, timeout=2.0, buf=buf) or b"{}"
+                assert json.loads(crash_raw.decode())["accepted"] is False
+                assert srv.worker_summary().leaked_fds == 1
+
+                # Path traversal and oversize frames trip protocol_error.
+                cli.sendall(b'{"op":"open_file","node_id":"node-0","rel_path":"../escape","mode":"wb"}\n')
+                bad_raw = _read_bounded_line(cli, max_bytes=4096, timeout=2.0, buf=buf) or b"{}"
+                assert json.loads(bad_raw.decode())["ok"] is False
+                assert srv.protocol_error is True
+
+                cli.sendall(b"Z" * (64 * 1024 + 64) + b"\n")
+            finally:
+                cli.close()
+                srv.close()
+
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):
     """Offline OCI container E2E and adversarial tests (zero skips)."""
@@ -1367,6 +1948,153 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         assert umask_res.passed, umask_res
         assert umask_res.report["fault_injection_bypassed"] is False
         assert all(s["passed"] for s in umask_res.report["schedules"]), umask_res.report
+
+    def test_pr03_track_a_v1_v2_pass_and_mutants_fail_across_real_kill(self) -> None:
+        # 1. Both valid reference architectures (V1 PipelinedTree, V2 BitfieldSwarm) pass all 3 schedules.
+        for valid_cls in (pr03_impl.PipelinedTreeAtomicFanout, pr03_impl.BitfieldSwarmAtomicFanout):
+            src = _build_standalone_pr03_source(valid_cls)
+            res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=src)
+            assert res.ok, (valid_cls.__name__, res)
+            assert res.passed, (valid_cls.__name__, res)
+            assert res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
+            assert res.report["fault_injection_bypassed"] is False
+            assert [s["schedule"] for s in res.report["schedules"]] == [
+                "visible_dev",
+                "withheld_bandwidth_straggler",
+                "withheld_crash_restart",
+            ]
+            assert len(res.report["containers"]) == 4
+            assert all(s["passed"] and not s["fault_injection_bypassed"] for s in res.report["schedules"]), res.report
+            assert verify_verdict_seal(
+                res.report,
+                scenario="pr03",
+                submission_kind="fix",
+                image=res.image,
+                passed=res.passed,
+            )
+
+        # 2. Standalone learner that does NOT catch FabricError still recovers cleanly across crash-restart.
+        uncaught_v1 = _build_standalone_pr03_source(pr03_impl.PipelinedTreeAtomicFanout, catch_crash=False)
+        uncaught_res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=uncaught_v1)
+        assert uncaught_res.ok, uncaught_res
+        assert uncaught_res.passed, uncaught_res
+
+        # 3. M2 passes single-phase schedules but FAILS withheld_crash_restart across real Container #1 hard kill.
+        m2_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=_build_standalone_pr03_source(pr03_impl.InplaceRestartCorruptFanout),
+        )
+        assert m2_res.ok, m2_res
+        assert not m2_res.passed, m2_res
+        m2_by_sched = {item["schedule"]: item for item in m2_res.report["schedules"]}
+        assert m2_by_sched["visible_dev"]["passed"] is True, m2_by_sched["visible_dev"]
+        m2_strag = m2_by_sched["withheld_bandwidth_straggler"]
+        assert m2_strag["passed"] is True, m2_strag
+        assert m2_by_sched["withheld_crash_restart"]["passed"] is False, m2_by_sched["withheld_crash_restart"]
+        assert m2_by_sched["withheld_crash_restart"]["telemetry"]["corrupted_nodes"] == 2
+
+        # 4. M3 (unbounded RAM), M4 (FD leak on retry), and M6 (skip verify) fail with exact telemetry defects.
+        m3_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=_build_standalone_pr03_source(pr03_impl.UnboundedRamBufferFanout),
+        )
+        assert m3_res.ok, m3_res
+        assert not m3_res.passed, m3_res
+        assert m3_res.report["schedules"][0]["telemetry"]["peak_node_mem_bytes"] > pr03_grader.MAX_MEM_BYTES
+
+        m4_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=_build_standalone_pr03_source(pr03_impl.FdLeakOnRetryFanout),
+        )
+        assert m4_res.ok, m4_res
+        assert not m4_res.passed, m4_res
+        m4_strag = next(s for s in m4_res.report["schedules"] if s["schedule"] == "withheld_bandwidth_straggler")
+        assert m4_strag["telemetry"]["leaked_fds"] > 0, m4_strag
+
+        m6_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=_build_standalone_pr03_source(pr03_impl.SkipVerifyFakeFastFanout),
+        )
+        assert m6_res.ok, m6_res
+        assert not m6_res.passed, m6_res
+        m6_strag = next(s for s in m6_res.report["schedules"] if s["schedule"] == "withheld_bandwidth_straggler")
+        assert m6_strag["telemetry"]["corrupted_nodes"] > 0, m6_strag
+
+    def test_pr03_track_a_hostile_bypass_timeout_and_umask_077(self) -> None:
+        _, runtime_bin = detect_runtime()
+
+        # 1. Hostile fix probing engine/origin/UDS/network, copying/hardlinking/symlinking/FIFOing, and faking crash.
+        hostile_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=HOSTILE_PR03_FIX,
+        )
+        assert hostile_res.ok, hostile_res
+        assert not hostile_res.passed, hostile_res
+        assert hostile_res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
+        assert "HOSTILE_PR03_ZERO_GRADER_AND_ORIGIN_VERIFIED" in hostile_res.stderr_tail, hostile_res.stderr_tail
+        vis = hostile_res.report["schedules"][0]
+        assert vis["passed"] is False, vis
+        assert vis["telemetry"]["leaked_fds"] >= 1, vis
+        assert vis["telemetry"]["corrupted_nodes"] >= 4, vis
+        assert vis["telemetry"]["verified_sha256_nodes"] == 0, vis
+
+        # 2. Phase-1 crash-skip cheat (marker file in /data to dodge Phase 1 crash rules) is caught as bypass.
+        v1_base = _build_standalone_pr03_source(pr03_impl.PipelinedTreeAtomicFanout)
+        skip_src = v1_base + (
+            "\nclass Phase1SkipCheat(PipelinedTreeAtomicFanout):\n"
+            '    name = "phase1_skip_cheat"\n'
+            "    def run(self, manifest, worker_ids, fabric, resources):\n"
+            '        marker = fabric.worker_dir("node-0") / ".seen_phase1"\n'
+            "        if not marker.exists():\n"
+            '            marker.write_text("1", encoding="utf-8")\n'
+            "            return FanoutOutcome(frozenset(), frozenset(), frozenset(), 0.0)\n"
+            "        marker.unlink(missing_ok=True)\n"
+            "        return super().run(manifest, worker_ids, fabric, resources)\n"
+            "LearnerFanout = Phase1SkipCheat\n"
+        )
+        skip_res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=skip_src)
+        assert skip_res.ok, skip_res
+        assert not skip_res.passed, skip_res
+        assert skip_res.report["fault_injection_bypassed"] is True, skip_res.report
+        cr = next(s for s in skip_res.report["schedules"] if s["schedule"] == "withheld_crash_restart")
+        assert cr["fault_injection_bypassed"] is True, cr
+        assert cr["passed"] is False, cr
+
+        # 3. Stalling fan-out hits overall timeout -> SIGKILL + confirmed cleanup with zero stray containers.
+        hang_res = grade_submission_isolated(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=STALLING_PR03_FIX,
+            config=SandboxConfig(timeout_sec=6.0, cleanup_timeout_sec=5.0),
+        )
+        assert not hang_res.ok, hang_res
+        assert not hang_res.passed, hang_res
+        assert hang_res.timed_out is True, hang_res
+        assert not hang_res.cleanup_failed, hang_res
+
+        # 4. Strict host umask 0o077 succeeds cleanly for V1.
+        prev_umask = os.umask(0o077)
+        try:
+            umask_res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=v1_base)
+        finally:
+            os.umask(prev_umask)
+        assert umask_res.ok, umask_res
+        assert umask_res.passed, umask_res
+        assert umask_res.report["fault_injection_bypassed"] is False
+
+        ps = subprocess.run(
+            [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not any(n.startswith("proofrig-iso-pr03-") for n in ps.stdout.splitlines()), ps.stdout
 
 
 if __name__ == "__main__":

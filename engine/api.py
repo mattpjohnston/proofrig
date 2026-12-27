@@ -10,6 +10,7 @@ import importlib
 import io
 import json
 import math
+import os
 import re
 import socket
 import sys
@@ -54,6 +55,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 MAX_CONCURRENT_CONTAINERS = 2
 DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC = 15.0
+DEFAULT_MAX_HARBOR_TIMEOUT_SEC = 600.0
+DEFAULT_BUSY_RETRY_AFTER_SEC = 5
 _SERVER_BACKLOG = 64
 _CONTENT_LENGTH_RE = re.compile(r"^-?[0-9]+$")
 _ALLOWED_CORS_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -241,12 +244,18 @@ class _LocalhostCorsMiddleware(ASGIMiddleware):
         await next_app(scope, receive, send_with_headers)
 
 
-def _json_response(request: Request[Any, Any, Any], status_code: int, payload: Mapping[str, Any]) -> Response[bytes]:
+def _json_response(
+    request: Request[Any, Any, Any],
+    status_code: int,
+    payload: Mapping[str, Any],
+    *,
+    extra_headers: Mapping[str, str] | None = None,
+) -> Response[bytes]:
     return Response(
         content=json.dumps(payload).encode("utf-8"),
         status_code=status_code,
         media_type="application/json; charset=utf-8",
-        headers=_response_headers(request),
+        headers=_response_headers(request, extra_headers),
     )
 
 
@@ -307,6 +316,30 @@ async def _read_bounded_body(request: Request[Any, Any, Any]) -> bytes:
     return bytes(chunks)
 
 
+def _resolve_max_harbor_timeout_sec(explicit: float | None) -> float:
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
+            raise SandboxValidationError(f"max_harbor_timeout_sec must be a finite number >= 5.0, got {explicit!r}.")
+        value = float(explicit)
+    else:
+        raw = os.environ.get("PROOFRIG_HARBOR_MAX_TIMEOUT_SEC")
+        if raw is None or not raw.strip():
+            return DEFAULT_MAX_HARBOR_TIMEOUT_SEC
+        try:
+            value = float(raw.strip())
+        except ValueError as exc:
+            raise SandboxValidationError(f"Invalid PROOFRIG_HARBOR_MAX_TIMEOUT_SEC: {raw!r}") from exc
+    if not math.isfinite(value) or value < 5.0:
+        raise SandboxValidationError(f"max_harbor_timeout_sec must be a finite number >= 5.0, got {value!r}.")
+    return value
+
+
+def _validate_busy_retry_after_sec(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value <= 0:
+        raise SandboxValidationError(f"busy_retry_after_sec must be a positive finite number, got {value!r}.")
+    return float(value)
+
+
 class _ApiState:
     """Mutable per-application runtime state (fixture cache, bounded grader executor, and concurrency gate)."""
 
@@ -316,10 +349,14 @@ class _ApiState:
         sandbox_config: SandboxConfig,
         max_concurrency: int,
         slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
+        max_harbor_timeout_sec: float = DEFAULT_MAX_HARBOR_TIMEOUT_SEC,
+        busy_retry_after_sec: float = DEFAULT_BUSY_RETRY_AFTER_SEC,
     ) -> None:
         self.sandbox_config = sandbox_config
         self.max_concurrency = max(1, max_concurrency)
         self.slot_acquire_timeout_sec = slot_acquire_timeout_sec
+        self.max_harbor_timeout_sec = _resolve_max_harbor_timeout_sec(max_harbor_timeout_sec)
+        self.busy_retry_after_sec = _validate_busy_retry_after_sec(busy_retry_after_sec)
         self.shutdown_event = threading.Event()
         self._fixture_cache: dict[ScenarioId, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
@@ -532,7 +569,11 @@ async def _post_grade(request: Request[Any, Any, Any]) -> Response[bytes]:
     return _json_response(request, 200, payload)
 
 
-def _parse_harbor_score_payload(raw_bytes: bytes) -> tuple[ScenarioId, SubmissionKind, str, str | None, float | None]:
+def _parse_harbor_score_payload(
+    raw_bytes: bytes,
+    *,
+    max_timeout_sec: float = DEFAULT_MAX_HARBOR_TIMEOUT_SEC,
+) -> tuple[ScenarioId, SubmissionKind, str, str | None, float | None]:
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -576,7 +617,7 @@ def _parse_harbor_score_payload(raw_bytes: bytes) -> tuple[ScenarioId, Submissio
             or float(raw_timeout) <= 0.0
         ):
             raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.")
-        timeout_sec = min(180.0, float(raw_timeout))
+        timeout_sec = min(max_timeout_sec, float(raw_timeout))
 
     return scenario, track, raw_source, expected_sha, timeout_sec
 
@@ -590,7 +631,10 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
         return _json_response(request, exc.status_code, {"ok": False, "error": exc.message})
 
     try:
-        scenario, track, source, expected_sha, timeout_sec = _parse_harbor_score_payload(raw_body)
+        scenario, track, source, expected_sha, timeout_sec = _parse_harbor_score_payload(
+            raw_body,
+            max_timeout_sec=api_state.max_harbor_timeout_sec,
+        )
     except SandboxValidationError as exc:
         return _json_response(request, 400, {"ok": False, "error": str(exc)})
 
@@ -602,10 +646,26 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
     try:
         await asyncio.wait_for(sem.acquire(), timeout=api_state.slot_acquire_timeout_sec)
     except TimeoutError:
+        retry_after_val: int | float = (
+            int(api_state.busy_retry_after_sec)
+            if api_state.busy_retry_after_sec.is_integer()
+            else api_state.busy_retry_after_sec
+        )
+        retry_after_header = str(max(1, math.ceil(api_state.busy_retry_after_sec)))
         return _json_response(
             request,
             503,
-            {"ok": False, "error": "Grader container slots are busy. Retry in a few seconds."},
+            {
+                "ok": False,
+                "error": (
+                    f"Grader container slots are busy (max {api_state.max_concurrency} concurrent). "
+                    f"Retry after {retry_after_val}s."
+                ),
+                "retryable": True,
+                "retry_after_sec": retry_after_val,
+                "max_concurrency": api_state.max_concurrency,
+            },
+            extra_headers={"Retry-After": retry_after_header},
         )
 
     released = False
@@ -629,6 +689,7 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
                 sandbox_config=api_state.sandbox_config,
                 expected_starter_sha256=expected_sha,
                 timeout_sec=timeout_sec,
+                max_timeout_sec=api_state.max_harbor_timeout_sec,
             )
 
     try:
@@ -674,13 +735,18 @@ def create_app(
     sandbox_config: SandboxConfig | None = None,
     max_concurrency: int = MAX_CONCURRENT_CONTAINERS,
     slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
+    max_harbor_timeout_sec: float | None = None,
+    busy_retry_after_sec: float = DEFAULT_BUSY_RETRY_AFTER_SEC,
 ) -> Litestar:
     """Build the Litestar ASGI application for ProofRig's local Grader API."""
     validate_scenario_registry()
+    resolved_harbor_timeout = _resolve_max_harbor_timeout_sec(max_harbor_timeout_sec)
     api_state = _ApiState(
         sandbox_config=sandbox_config or SandboxConfig(),
         max_concurrency=max_concurrency,
         slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+        max_harbor_timeout_sec=resolved_harbor_timeout,
+        busy_retry_after_sec=busy_retry_after_sec,
     )
 
     @contextlib.asynccontextmanager
@@ -766,6 +832,8 @@ class GraderApiServer:
         sandbox_config: SandboxConfig | None = None,
         max_concurrency: int = MAX_CONCURRENT_CONTAINERS,
         slot_acquire_timeout_sec: float = DEFAULT_SLOT_ACQUIRE_TIMEOUT_SEC,
+        max_harbor_timeout_sec: float | None = None,
+        busy_retry_after_sec: float = DEFAULT_BUSY_RETRY_AFTER_SEC,
     ) -> None:
         self.host = host
         self.sandbox_config = sandbox_config or SandboxConfig()
@@ -773,6 +841,8 @@ class GraderApiServer:
             sandbox_config=self.sandbox_config,
             max_concurrency=max_concurrency,
             slot_acquire_timeout_sec=slot_acquire_timeout_sec,
+            max_harbor_timeout_sec=max_harbor_timeout_sec,
+            busy_retry_after_sec=busy_retry_after_sec,
         )
         self._api_state = cast(_ApiState, self.app.state[_API_STATE_KEY])
         self._socket, bound_host, bound_port = _bind_tcp_socket(host, port)

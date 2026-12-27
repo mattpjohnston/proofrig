@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import http.client
+import http.server
 import io
 import json
 import os
@@ -12,13 +14,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+import engine.api as api_mod
 import engine.harbor_adapter as harbor_mod
 from engine.api import GraderApiServer
 from engine.harbor_adapter import (
@@ -27,6 +34,7 @@ from engine.harbor_adapter import (
     DEFAULT_CONTAINER_WORKDIR,
     DEFAULT_CPUS,
     DEFAULT_MEMORY_MB,
+    DEFAULT_REMOTE_VERIFIER_TIMEOUT_SEC,
     DEFAULT_REWARD_DIR,
     DEFAULT_STORAGE_MB,
     DEFAULT_VERIFIER_TIMEOUT_SEC,
@@ -38,6 +46,7 @@ from engine.harbor_adapter import (
     HARBOR_TASK_VERSION,
     HARBOR_TEST_SCRIPT_REL,
     HARBOR_WORKSPACE_REL,
+    MAX_HARBOR_SCORE_TIMEOUT_SEC,
     PROOFRIG_RESULT_JSON_FILENAME,
     REWARD_JSON_FILENAME,
     REWARD_TXT_FILENAME,
@@ -49,6 +58,7 @@ from engine.harbor_adapter import (
     render_harbor_instruction,
     resolve_harbor_score_config,
     run_harbor_cli,
+    score_harbor_source_in_sandbox,
     score_harbor_workspace,
     validate_harbor_task,
 )
@@ -1438,6 +1448,623 @@ class HarborAdapterContractTests(unittest.TestCase):
             assert res["primary_code"] == "H3"
             (reward_dir / REWARD_JSON_FILENAME).read_bytes().decode("ascii")
             (reward_dir / PROOFRIG_RESULT_JSON_FILENAME).read_bytes().decode("ascii")
+
+    def _post_harbor_score_raw(
+        self,
+        url: str,
+        req_body: bytes,
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
+        req = urllib.request.Request(
+            f"{url}/api/harbor-score",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, dict(resp.headers.items()), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8")
+                return exc.code, dict(exc.headers.items()), json.loads(raw)
+            finally:
+                exc.close()
+
+    def _run_remote_test_sh(
+        self,
+        task_dir: Path,
+        ws: Path,
+        reward_dir: Path,
+        grader_url: str,
+        *,
+        cwd: Path,
+        extra_env: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(cwd),
+            "TMPDIR": str(cwd),
+            "PYTHONPATH": "",
+            "PROOFRIG_GRADER_URL": grader_url,
+            "PROOFRIG_HARBOR_WORKSPACE": str(ws),
+            "PROOFRIG_HARBOR_REWARD_DIR": str(reward_dir),
+            **(extra_env or {}),
+        }
+        return subprocess.run(
+            [str(task_dir / HARBOR_TEST_SCRIPT_REL)],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    def _make_fake_pass_harbor_reward(
+        self, *, scenario: str, track: str, starter_sha: str, run_id: str
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": HARBOR_REWARD_SCHEMA_VERSION,
+            "run_record_schema_version": RUN_RECORD_SCHEMA_VERSION,
+            "reward": 1,
+            "verdict": "PASS",
+            "ambiguous": False,
+            "scenario": scenario,
+            "scenario_id": "PR-01",
+            "track": track,
+            "primary_code": "P0",
+            "secondary_codes": [],
+            "run_id": run_id,
+            "isolation": "network=none,pull=never",
+            "starter_sha256": starter_sha,
+            "oci_image_digest": "docker.io/library/python@sha256:" + ("a" * 64),
+            "fault_schedules_passed": 3,
+            "fault_schedules_total": 3,
+            "invariants_failed": 0,
+            "failed_schedules": [],
+            "summary": "ProofRig PR-01 passed 3/3 fault schedules (P0)",
+        }
+
+    def _start_blocking_harbor_server(
+        self,
+        starter_sha: str,
+    ) -> tuple[GraderApiServer, threading.Event, threading.Event, Callable[..., dict[str, Any]]]:
+        entered = threading.Event()
+        release = threading.Event()
+        call_count = 0
+        call_lock = threading.Lock()
+
+        def _fake_harbor_score(**kwargs: Any) -> dict[str, Any]:
+            nonlocal call_count
+            with call_lock:
+                call_count += 1
+                idx = call_count
+            if idx == 1:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return self._make_fake_pass_harbor_reward(
+                scenario=str(kwargs["scenario"]),
+                track=str(kwargs["track"]),
+                starter_sha=starter_sha,
+                run_id=f"fake-harbor-{idx}",
+            )
+
+        server = GraderApiServer(
+            host="127.0.0.1",
+            port=0,
+            max_concurrency=1,
+            slot_acquire_timeout_sec=0.1,
+            busy_retry_after_sec=0.1,
+        )
+        server.start_background()
+        return server, entered, release, _fake_harbor_score
+
+    def test_harbor_score_503_explicit_backoff_and_remote_client_retry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-503-retry-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-fix-task"
+            starter_sha = str(export_harbor_task("pr01", task_dir, track="fix")["starter_sha256"])
+            ws = root / "ws"
+            shutil.copytree(task_dir / HARBOR_WORKSPACE_REL, ws)
+            (ws / "checkout.py").write_text(PR01_DURABLE_OUTBOX_CHECKOUT, encoding="utf-8")
+            req_body = json.dumps(
+                {
+                    "scenario": "pr01",
+                    "track": "fix",
+                    "source": PR01_DURABLE_OUTBOX_CHECKOUT,
+                    "expected_starter_sha256": starter_sha,
+                }
+            ).encode("utf-8")
+            server, entered, release, fake_score = self._start_blocking_harbor_server(starter_sha)
+            try:
+                with (
+                    mock.patch.object(harbor_mod, "score_harbor_source_in_sandbox", side_effect=fake_score),
+                    ThreadPoolExecutor(max_workers=2) as pool,
+                ):
+                    first_fut = pool.submit(self._post_harbor_score_raw, server.base_url, req_body)
+                    assert entered.wait(timeout=3.0)
+
+                    busy_code, busy_headers, busy_payload = self._post_harbor_score_raw(server.base_url, req_body)
+                    assert busy_code == 503
+                    assert {k.lower(): v for k, v in busy_headers.items()}.get("retry-after") == "1"
+                    assert (
+                        busy_payload["ok"],
+                        busy_payload["retryable"],
+                        busy_payload["retry_after_sec"],
+                        busy_payload["max_concurrency"],
+                    ) == (False, True, 0.1, 1)
+
+                    reward_retry = root / "reward-retry"
+                    retry_fut = pool.submit(
+                        self._run_remote_test_sh,
+                        task_dir,
+                        ws,
+                        reward_retry,
+                        server.base_url,
+                        cwd=root,
+                        extra_env={"PROOFRIG_REMOTE_TIMEOUT_S": "10"},
+                    )
+                    threading.Event().wait(0.25)
+                    release.set()
+                    retry_proc = retry_fut.result(timeout=15.0)
+                    assert first_fut.result(timeout=5.0)[0] == 200
+                    assert retry_proc.returncode == 0, f"out={retry_proc.stdout}\nerr={retry_proc.stderr}"
+                    _assert_reward_trio(
+                        reward_retry,
+                        expected_reward=1,
+                        expected_verdict="PASS",
+                        expected_code="P0",
+                        expected_ambiguous=False,
+                    )
+            finally:
+                release.set()
+                server.close()
+
+    def test_harbor_score_503_exhausts_remote_budget_with_preserved_body(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-503-exhaust-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-fix-task"
+            starter_sha = str(export_harbor_task("pr01", task_dir, track="fix")["starter_sha256"])
+            ws = root / "ws"
+            shutil.copytree(task_dir / HARBOR_WORKSPACE_REL, ws)
+            (ws / "checkout.py").write_text(PR01_DURABLE_OUTBOX_CHECKOUT, encoding="utf-8")
+            req_body = json.dumps(
+                {
+                    "scenario": "pr01",
+                    "track": "fix",
+                    "source": PR01_DURABLE_OUTBOX_CHECKOUT,
+                    "expected_starter_sha256": starter_sha,
+                }
+            ).encode("utf-8")
+            server, entered, release, fake_score = self._start_blocking_harbor_server(starter_sha)
+            try:
+                with (
+                    mock.patch.object(harbor_mod, "score_harbor_source_in_sandbox", side_effect=fake_score),
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    blocker_fut = pool.submit(self._post_harbor_score_raw, server.base_url, req_body)
+                    assert entered.wait(timeout=3.0)
+                    reward_exhaust = root / "reward-exhaust"
+                    exhaust_proc = self._run_remote_test_sh(
+                        task_dir,
+                        ws,
+                        reward_exhaust,
+                        server.base_url,
+                        cwd=root,
+                        extra_env={"PROOFRIG_REMOTE_TIMEOUT_S": "1"},
+                        timeout=10.0,
+                    )
+                    release.set()
+                    blocker_fut.result(timeout=5.0)
+                assert exhaust_proc.returncode == 2
+                exhaust_res = _assert_reward_trio(
+                    reward_exhaust,
+                    expected_reward=0,
+                    expected_verdict="AMBIGUOUS",
+                    expected_code="H3",
+                    expected_ambiguous=True,
+                )
+                assert exhaust_res["http_status"] == 503
+                assert "Grader container slots are busy" in exhaust_res["summary"]
+                assert "Grader container slots are busy" in exhaust_res["http_error_body"]
+            finally:
+                release.set()
+                server.close()
+
+    def test_harbor_remote_client_preserves_incomplete_read_partial_body(self) -> None:
+        class _TruncatedHttpError(urllib.error.HTTPError):
+            def read(self, n: int = -1) -> bytes:
+                _ = n
+                raise http.client.IncompleteRead(b'{"error":"partial-400-truncated', 32)
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-inc-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-inc-task"
+            export_harbor_task("pr01", task_dir, track="fix")
+            script_text = (task_dir / HARBOR_TEST_SCRIPT_REL).read_text(encoding="utf-8")
+            marker = "<<'PROOFRIG_REMOTE_PY' || rc=$?\n"
+            py_src = script_text.split(marker, 1)[1].split("\nPROOFRIG_REMOTE_PY", 1)[0]
+            ns: dict[str, Any] = {}
+            exec(py_src, ns)
+            exc = _TruncatedHttpError(
+                "http://127.0.0.1:1/api/harbor-score",
+                400,
+                "Bad Request",
+                cast(Any, None),
+                cast(Any, None),
+            )
+            detail, parsed = ns["extract_http_error_detail"](exc)
+            assert "partial-400-truncated" in detail
+            assert parsed is None
+
+    def test_harbor_remote_client_preserves_http_400_body_text(self) -> None:
+        responses: list[tuple[int, str, bytes]] = [
+            (
+                400,
+                "application/json",
+                json.dumps({"ok": False, "error": "Expected starter_sha256 mismatch: custom-json-400-detail"}).encode(
+                    "utf-8"
+                ),
+            ),
+            (
+                400,
+                "text/plain; charset=utf-8",
+                b"plain-text-400-validation-reason",
+            ),
+        ]
+        response_idx = 0
+
+        class _Error400Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                nonlocal response_idx
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                status, ctype, payload = responses[response_idx]
+                response_idx += 1
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                _ = (format, args)
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-400-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-fix-task"
+            export_harbor_task("pr01", task_dir, track="fix")
+            ws = root / "ws"
+            shutil.copytree(task_dir / HARBOR_WORKSPACE_REL, ws)
+
+            stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Error400Handler)
+            port = stub.server_address[1]
+            thread = threading.Thread(target=stub.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for label, expected_needle in (
+                    ("json-400", "custom-json-400-detail"),
+                    ("plain-400", "plain-text-400-validation-reason"),
+                ):
+                    reward_dir = root / f"reward-{label}"
+                    proc = subprocess.run(
+                        [str(task_dir / HARBOR_TEST_SCRIPT_REL)],
+                        cwd=root,
+                        env={
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": str(root),
+                            "TMPDIR": str(root),
+                            "PYTHONPATH": "",
+                            "PROOFRIG_GRADER_URL": f"http://127.0.0.1:{port}",
+                            "PROOFRIG_HARBOR_WORKSPACE": str(ws),
+                            "PROOFRIG_HARBOR_REWARD_DIR": str(reward_dir),
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                    assert proc.returncode == 2, f"label={label} err={proc.stderr}"
+                    res = _assert_reward_trio(
+                        reward_dir,
+                        expected_reward=0,
+                        expected_verdict="AMBIGUOUS",
+                        expected_code="H3",
+                        expected_ambiguous=True,
+                    )
+                    assert res["http_status"] == 400
+                    assert "HTTP 400" in res["summary"]
+                    assert expected_needle in res["summary"]
+                    assert expected_needle in res["http_error_body"]
+            finally:
+                stub.shutdown()
+                stub.server_close()
+                thread.join(timeout=3.0)
+
+    def test_harbor_verifier_timeout_configurable_and_widened_above_180s(self) -> None:
+        assert DEFAULT_VERIFIER_TIMEOUT_SEC == 300.0
+        assert DEFAULT_REMOTE_VERIFIER_TIMEOUT_SEC < DEFAULT_VERIFIER_TIMEOUT_SEC
+        assert DEFAULT_REMOTE_VERIFIER_TIMEOUT_SEC == 285.0
+        assert MAX_HARBOR_SCORE_TIMEOUT_SEC > DEFAULT_VERIFIER_TIMEOUT_SEC
+
+        captured_bodies: list[dict[str, Any]] = []
+
+        class _CaptureTimeoutHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                captured_bodies.append(json.loads(raw.decode("utf-8")))
+                payload = json.dumps(
+                    {
+                        "schema_version": HARBOR_REWARD_SCHEMA_VERSION,
+                        "run_record_schema_version": RUN_RECORD_SCHEMA_VERSION,
+                        "reward": 1,
+                        "verdict": "PASS",
+                        "ambiguous": False,
+                        "scenario": "pr01",
+                        "scenario_id": "PR-01",
+                        "track": "fix",
+                        "primary_code": "P0",
+                        "secondary_codes": [],
+                        "run_id": "timeout-capture",
+                        "isolation": "remote-grader-api",
+                        "starter_sha256": str(captured_bodies[-1]["expected_starter_sha256"]),
+                        "oci_image_digest": "",
+                        "fault_schedules_passed": 3,
+                        "fault_schedules_total": 3,
+                        "invariants_failed": 0,
+                        "failed_schedules": [],
+                        "summary": "ok",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                _ = (format, args)
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-timeout-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-fix-360"
+            exported = export_harbor_task("pr01", task_dir, track="fix", verifier_timeout_sec=360.0)
+            validated = validate_harbor_task(task_dir)
+            assert exported == validated
+            assert validated["verifier_timeout_sec"] == 360.0
+            assert 'VERIFIER_TIMEOUT_SEC="360.0"' in (task_dir / HARBOR_TEST_SCRIPT_REL).read_text(encoding="utf-8")
+
+            ws = root / "ws"
+            shutil.copytree(task_dir / HARBOR_WORKSPACE_REL, ws)
+
+            stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CaptureTimeoutHandler)
+            port = stub.server_address[1]
+            thread = threading.Thread(target=stub.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1) Task-exported verifier_timeout_sec=360 flows to remote grader without 180s clamp.
+                proc_default = subprocess.run(
+                    [str(task_dir / HARBOR_TEST_SCRIPT_REL)],
+                    cwd=root,
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(root),
+                        "TMPDIR": str(root),
+                        "PYTHONPATH": "",
+                        "PROOFRIG_GRADER_URL": f"http://127.0.0.1:{port}",
+                        "PROOFRIG_HARBOR_WORKSPACE": str(ws),
+                        "PROOFRIG_HARBOR_REWARD_DIR": str(root / "reward-default"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                assert proc_default.returncode == 0, proc_default.stderr
+                assert captured_bodies[-1]["timeout_sec"] <= 345.0
+                assert captured_bodies[-1]["timeout_sec"] > 340.0
+
+                # 2) Explicit PROOFRIG_TIMEOUT_S=420 + PROOFRIG_REMOTE_TIMEOUT_S=540 honored above 180s.
+                proc_override = subprocess.run(
+                    [str(task_dir / HARBOR_TEST_SCRIPT_REL)],
+                    cwd=root,
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(root),
+                        "TMPDIR": str(root),
+                        "PYTHONPATH": "",
+                        "PROOFRIG_GRADER_URL": f"http://127.0.0.1:{port}",
+                        "PROOFRIG_HARBOR_WORKSPACE": str(ws),
+                        "PROOFRIG_HARBOR_REWARD_DIR": str(root / "reward-override"),
+                        "PROOFRIG_TIMEOUT_S": "420",
+                        "PROOFRIG_REMOTE_TIMEOUT_S": "540",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                assert proc_override.returncode == 0, proc_override.stderr
+                assert captured_bodies[-1]["timeout_sec"] <= 420.0
+                assert captured_bodies[-1]["timeout_sec"] > 415.0
+            finally:
+                stub.shutdown()
+                stub.server_close()
+                thread.join(timeout=3.0)
+
+            # 3) Server-side API + score_harbor_source_in_sandbox honor configurable max timeout > 180s.
+            with mock.patch.dict(os.environ, {"PROOFRIG_HARBOR_MAX_TIMEOUT_SEC": "480"}, clear=False):
+                app = api_mod.create_app()
+                state = api_mod._ApiState(
+                    sandbox_config=SandboxConfig(),
+                    max_concurrency=2,
+                    max_harbor_timeout_sec=480.0,
+                )
+                assert state.max_harbor_timeout_sec == 480.0
+                assert app.state[api_mod._API_STATE_KEY].max_harbor_timeout_sec == 480.0
+
+            _, _, _, _, parsed_320 = api_mod._parse_harbor_score_payload(
+                json.dumps({"scenario": "pr01", "track": "fix", "source": "x = 1\n", "timeout_sec": 320.0}).encode(
+                    "utf-8"
+                ),
+                max_timeout_sec=480.0,
+            )
+            assert parsed_320 == 320.0
+            _, _, _, _, clamped_900 = api_mod._parse_harbor_score_payload(
+                json.dumps({"scenario": "pr01", "track": "fix", "source": "x = 1\n", "timeout_sec": 900.0}).encode(
+                    "utf-8"
+                ),
+                max_timeout_sec=480.0,
+            )
+            assert clamped_900 == 480.0
+
+            seen_eval_timeouts: list[float] = []
+
+            def _capture_exec(**kwargs: Any) -> dict[str, Any]:
+                cfg = cast(HarborScoreConfig, kwargs["config"])
+                seen_eval_timeouts.append(cfg.timeout_sec)
+                return {
+                    "schema_version": HARBOR_REWARD_SCHEMA_VERSION,
+                    "run_record_schema_version": RUN_RECORD_SCHEMA_VERSION,
+                    "reward": 1,
+                    "verdict": "PASS",
+                    "ambiguous": False,
+                    "scenario": "pr01",
+                    "scenario_id": "PR-01",
+                    "track": "fix",
+                    "primary_code": "P0",
+                    "secondary_codes": [],
+                    "run_id": "cap",
+                    "isolation": "network=none,pull=never",
+                    "starter_sha256": str(validated["starter_sha256"]),
+                    "oci_image_digest": "",
+                    "fault_schedules_passed": 3,
+                    "fault_schedules_total": 3,
+                    "invariants_failed": 0,
+                    "failed_schedules": [],
+                    "summary": "ok",
+                }
+
+            with mock.patch.object(harbor_mod, "_execute_harbor_eval", side_effect=_capture_exec):
+                score_harbor_source_in_sandbox(
+                    scenario="pr01",
+                    track="fix",
+                    source=PR01_DURABLE_OUTBOX_CHECKOUT,
+                    sandbox_config=SandboxConfig(),
+                    expected_starter_sha256=str(validated["starter_sha256"]),
+                    timeout_sec=320.0,
+                    max_timeout_sec=480.0,
+                )
+            assert seen_eval_timeouts == [320.0]
+
+    def test_concurrent_harbor_eval_stdout_redirect_has_zero_race(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-harbor-stdout-race-") as tmp:
+            root = Path(tmp)
+            task_dir = root / "pr01-task"
+            validated = export_harbor_task("pr01", task_dir, track="fix")
+            ws = root / "ws"
+            shutil.copytree(task_dir / HARBOR_WORKSPACE_REL, ws)
+
+            workers = 4
+            barrier = threading.Barrier(workers)
+            outside_done = threading.Event()
+            fake_stdout = io.StringIO()
+            fake_stderr = io.StringIO()
+            stdout_lock = threading.Lock()
+            stderr_lock = threading.Lock()
+
+            class _SyncStringIO(io.StringIO):
+                def __init__(self, lock: threading.Lock, inner: io.StringIO) -> None:
+                    super().__init__()
+                    self._lock = lock
+                    self._inner = inner
+
+                def write(self, s: str) -> int:
+                    with self._lock:
+                        return self._inner.write(s)
+
+                def flush(self) -> None:
+                    with self._lock:
+                        self._inner.flush()
+
+            sync_stdout = _SyncStringIO(stdout_lock, fake_stdout)
+            sync_stderr = _SyncStringIO(stderr_lock, fake_stderr)
+
+            def _noisy_run_eval(cfg: Any) -> list[dict[str, Any]]:
+                label = str(cfg.agent_name)
+                sys.stdout.write(f"EVAL_BEFORE:{label}\n")
+                barrier.wait(timeout=5.0)
+                sys.stdout.write(f"EVAL_AFTER:{label}\n")
+                return [
+                    _base_valid_run_record(
+                        passed=True,
+                        primary_code="P0",
+                        starter_tests=_passing_starter_tests(),
+                        verifier_telemetry={
+                            "skipped": False,
+                            "ok": True,
+                            "passed": True,
+                            "timed_out": False,
+                            "exit_code": 0,
+                            "cleanup_failed": False,
+                            "image_missing": False,
+                            "protocol_error": False,
+                            "report": _pr01_fix_report(visible_pass=True, withheld_pass=True, crash_pass=True),
+                        },
+                    )
+                ]
+
+            def _outside_writer() -> None:
+                for idx in range(40):
+                    sys.stdout.write(f"OUTSIDE_LINE:{idx}\n")
+                    threading.Event().wait(0.002)
+                outside_done.set()
+
+            with (
+                mock.patch.object(sys, "stdout", sync_stdout),
+                mock.patch.object(sys, "stderr", sync_stderr),
+                mock.patch.object(harbor_mod, "run_eval", side_effect=_noisy_run_eval),
+            ):
+                outside_thread = threading.Thread(target=_outside_writer)
+                outside_thread.start()
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(
+                            harbor_mod._execute_harbor_eval,
+                            scenario="pr01",
+                            track="fix",
+                            config=HarborScoreConfig(
+                                scenario="pr01",
+                                track="fix",
+                                workspace=ws,
+                                reward_dir=root / f"r-{i}",
+                                grader_mode="local",
+                                agent_name=f"worker-{i}",
+                            ),
+                            starter_sha256=str(validated["starter_sha256"]),
+                            diff_text="",
+                        )
+                        for i in range(workers)
+                    ]
+                    results = [fut.result(timeout=10.0) for fut in futures]
+                outside_thread.join(timeout=5.0)
+                assert outside_done.is_set()
+                assert sys.stdout is sync_stdout
+
+            assert all(r["primary_code"] == "P0" for r in results)
+            captured_out = fake_stdout.getvalue()
+            captured_err = fake_stderr.getvalue()
+            assert "EVAL_BEFORE:" not in captured_out
+            assert "EVAL_AFTER:" not in captured_out
+            assert "OUTSIDE_LINE:" not in captured_err
+            for i in range(workers):
+                assert f"EVAL_BEFORE:worker-{i}\n" in captured_err
+                assert f"EVAL_AFTER:worker-{i}\n" in captured_err
+            for idx in range(40):
+                assert f"OUTSIDE_LINE:{idx}\n" in captured_out
 
 
 def _assert_podman_reward_files(

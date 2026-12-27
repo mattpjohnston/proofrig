@@ -373,6 +373,7 @@ class _StreamingTapCounter:
         self._buf = bytearray()
         self._line_overflowed = False
         self._any_line_overflowed = False
+        self._pending_cr = False
         self._planned: int | None = None
         self._passed = 0
         self._failed = 0
@@ -381,15 +382,32 @@ class _StreamingTapCounter:
         self._bailed_out = False
 
     def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
         start = 0
-        while True:
+        if self._pending_cr:
+            self._pending_cr = False
+            if chunk[0] == 10:
+                start = 1
+        length = len(chunk)
+        while start < length:
             nl = chunk.find(b"\n", start)
-            if nl == -1:
+            cr = chunk.find(b"\r", start)
+            if nl == -1 and cr == -1:
                 self._append_fragment(chunk[start:])
                 return
-            self._append_fragment(chunk[start:nl])
-            self._consume_line()
-            start = nl + 1
+            if cr == -1 or (nl != -1 and nl < cr):
+                self._append_fragment(chunk[start:nl])
+                self._consume_line()
+                start = nl + 1
+            else:
+                self._append_fragment(chunk[start:cr])
+                self._consume_line()
+                if cr + 1 < length:
+                    start = cr + 2 if chunk[cr + 1] == 10 else cr + 1
+                else:
+                    self._pending_cr = True
+                    return
 
     def _append_fragment(self, fragment: bytes) -> None:
         if not fragment:

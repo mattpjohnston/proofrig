@@ -8,6 +8,7 @@ import type {
   TelemetryMetricColumn,
   UserInvariantSelection,
 } from "../data/schema";
+import { badgeClassForCue } from "../lib/cues";
 interface ReplayMatrixProps {
   readonly scenario: ScenarioFixture;
   readonly selection: UserInvariantSelection;
@@ -49,10 +50,16 @@ export function formatColumnTarget(
         rhs = `${selection.thresholdValue} ${scenario.threshold.unit}`;
       } else if (pred.metricRef !== undefined) {
         const refCol = scenario.metricColumns.find((c) => c.key === pred.metricRef);
-        const refLabel = refCol ? refCol.shortLabel : pred.metricRef === "total_orders" ? "total" : pred.metricRef;
+        const refLabel = refCol
+          ? refCol.shortLabel
+          : pred.metricRef === "total_orders"
+            ? "total"
+            : pred.metricRef === "min_throughput_tok_s"
+              ? "floor"
+              : pred.metricRef;
         rhs = refLabel;
       } else if (pred.value !== undefined) {
-        const unitSuffix = col.unit ? ` ${col.unit}` : "";
+        const unitSuffix = col.unit ? (col.unit === "x" || col.unit === "%" ? col.unit : ` ${col.unit}`) : "";
         rhs = `${pred.value}${unitSuffix}`;
       }
       if (rhs === null) {
@@ -67,24 +74,31 @@ export function formatColumnTarget(
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function formatMetricValue(col: TelemetryMetricColumn, run: ScheduleRun): string {
+export function formatMetricValue(col: TelemetryMetricColumn, run: ScheduleRun): string {
   const raw = run.metrics[col.key];
   if (raw === undefined || raw === null) {
     const elapsed = run.metrics["elapsed_ms"];
     if (col.key === "p99_ms" && elapsed !== undefined && elapsed !== null) {
-      return `tot ${elapsed.toFixed(1)}`;
+      return `tot ${elapsed.toFixed(1)} ms`;
     }
     return "n/a";
   }
   switch (col.format) {
-    case "int":
-      return String(Math.round(raw));
+    case "int": {
+      const rounded = String(Math.round(raw));
+      return col.unit ? `${rounded} ${col.unit}` : rounded;
+    }
     case "ms":
-      return raw.toFixed(1);
+      return `${raw.toFixed(1)} ${col.unit ?? "ms"}`;
     case "pct":
       return `${raw.toFixed(1)}%`;
-    case "gbps":
-      return raw.toFixed(1);
+    case "gbps": {
+      const formatted = raw.toFixed(1);
+      if (col.unit === "x") {
+        return `${formatted}x`;
+      }
+      return col.unit ? `${formatted} ${col.unit}` : formatted;
+    }
     case "ratio_total": {
       const total = run.metrics["total_orders"];
       return total !== undefined && total !== null
@@ -222,16 +236,7 @@ export function ReplayMatrix({ scenario, selection, grade }: ReplayMatrixProps) 
                         <td data-label="Cues" className="cue-cell">
                           <span className="cue-group">
                             {run.cues.map((cue) => (
-                              <span
-                                key={cue}
-                                className={`badge mono ${
-                                  cue === "PASS"
-                                    ? "badge-ok"
-                                    : cue === "SLOW" || cue === "WARN" || cue === "INFO"
-                                      ? "badge-warn"
-                                      : "badge-fail"
-                                }`}
-                              >
+                              <span key={cue} className={`badge mono ${badgeClassForCue(cue)}`}>
                                 {cue}
                               </span>
                             ))}

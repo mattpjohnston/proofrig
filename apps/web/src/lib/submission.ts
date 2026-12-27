@@ -13,7 +13,7 @@ export const MAX_STARTER_ARCHIVE_BYTES = 2 * 1024 * 1024;
 const SubmissionKindSchema = z.enum(["spec", "fix"]);
 export type SubmissionKind = z.infer<typeof SubmissionKindSchema>;
 
-export const GraderScenarioSlugSchema = z.enum(["pr01", "pr02", "pr03"]);
+const GraderScenarioSlugSchema = z.enum(["pr01", "pr02", "pr03"]);
 export type GraderScenarioSlug = z.infer<typeof GraderScenarioSlugSchema>;
 
 const SCENARIO_TO_SLUG: Readonly<Record<ScenarioId, GraderScenarioSlug>> = {
@@ -24,6 +24,15 @@ const SCENARIO_TO_SLUG: Readonly<Record<ScenarioId, GraderScenarioSlug>> = {
 
 export function toGraderScenarioSlug(scenarioId: ScenarioId): GraderScenarioSlug {
   return SCENARIO_TO_SLUG[scenarioId];
+}
+
+export function normalizeGraderScenarioSlug(raw: string): GraderScenarioSlug | null {
+  const compact = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^pr-?(0[1-3])$/, "pr$1");
+  const parsed = GraderScenarioSlugSchema.safeParse(compact);
+  return parsed.success ? parsed.data : null;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -64,12 +73,16 @@ const GraderHealthOnlinePayloadSchema = z.object({
   ok: z.literal(true),
   runtime: z.string().min(1),
   image: z.string().min(1),
+  image_digest: z.string().min(1).optional(),
   scenarios: z.array(z.string()),
 });
 
 const GraderErrorPayloadSchema = z.object({
   ok: z.literal(false).optional(),
   error: z.string().min(1),
+  runtime: z.string().min(1).optional(),
+  image: z.string().min(1).optional(),
+  image_missing: z.boolean().optional(),
 });
 
 export type GraderHealthResult =
@@ -77,10 +90,14 @@ export type GraderHealthResult =
       readonly online: true;
       readonly runtime: string;
       readonly image: string;
+      readonly imageDigest?: string;
       readonly scenarios: readonly string[];
     }
   | {
       readonly online: false;
+      readonly imageMissing?: boolean;
+      readonly runtime?: string;
+      readonly image?: string;
       readonly error: string;
       readonly startCommand: typeof START_GRADER_COMMAND;
     };
@@ -126,6 +143,8 @@ export type ContainerGradeReport = z.infer<typeof ContainerGradeReportSchema>;
 const RawContainerGradePayloadSchema = z.object({
   scenario: GraderScenarioSlugSchema,
   submission_kind: SubmissionKindSchema,
+  submission_id: z.string().min(1).optional(),
+  container_name: z.string().min(1).optional(),
   runtime: z.string(),
   image: z.string(),
   ok: z.boolean(),
@@ -143,6 +162,8 @@ export interface ContainerGradeResponse {
   readonly ok: boolean;
   readonly passed: boolean;
   readonly timedOut: boolean;
+  readonly submissionId?: string;
+  readonly containerName?: string;
   readonly runtime: string | null;
   readonly image: string | null;
   readonly wallTimeMs: number | null;
@@ -269,6 +290,17 @@ export async function fetchGraderHealth(
   }
 
   if (!response.ok) {
+    const errParsed = GraderErrorPayloadSchema.safeParse(payload);
+    if (errParsed.success && errParsed.data.image_missing === true) {
+      return {
+        online: false,
+        imageMissing: true,
+        ...(errParsed.data.runtime !== undefined ? { runtime: errParsed.data.runtime } : {}),
+        ...(errParsed.data.image !== undefined ? { image: errParsed.data.image } : {}),
+        error: errParsed.data.error,
+        startCommand: START_GRADER_COMMAND,
+      };
+    }
     return {
       online: false,
       error: extractApiError(payload, `Grader health check returned HTTP ${response.status}.`),
@@ -289,6 +321,7 @@ export async function fetchGraderHealth(
     online: true,
     runtime: parsed.data.runtime,
     image: parsed.data.image,
+    ...(parsed.data.image_digest !== undefined ? { imageDigest: parsed.data.image_digest } : {}),
     scenarios: parsed.data.scenarios,
   };
 }
@@ -371,6 +404,10 @@ export async function submitToGraderApi(
   const raw = parsed.data;
   const parsedReport = ContainerGradeReportSchema.safeParse(raw.report);
   const report = parsedReport.success ? parsedReport.data : null;
+  const identityFields = {
+    ...(raw.submission_id !== undefined ? { submissionId: raw.submission_id } : {}),
+    ...(raw.container_name !== undefined ? { containerName: raw.container_name } : {}),
+  };
 
   if (
     raw.ok &&
@@ -385,6 +422,7 @@ export async function submitToGraderApi(
       ok: false,
       passed: false,
       timedOut: false,
+      ...identityFields,
       runtime: raw.runtime,
       image: raw.image,
       wallTimeMs: raw.wall_time_ms,
@@ -402,6 +440,7 @@ export async function submitToGraderApi(
     ok: raw.ok,
     passed: raw.ok && raw.passed,
     timedOut: raw.timed_out,
+    ...identityFields,
     runtime: raw.runtime,
     image: raw.image,
     wallTimeMs: raw.wall_time_ms,

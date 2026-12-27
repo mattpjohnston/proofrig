@@ -27,11 +27,13 @@ function legacyCopy(text: string): boolean {
 }
 
 export function CopyButton({ text, label, accessibleLabel }: CopyButtonProps) {
+  const [hydrated, setHydrated] = useState(false);
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
   const [message, setMessage] = useState("");
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    setHydrated(true);
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
@@ -76,6 +78,7 @@ export function CopyButton({ text, label, accessibleLabel }: CopyButtonProps) {
       <button
         type="button"
         className="btn btn-secondary btn-compact copy-btn"
+        disabled={!hydrated}
         aria-label={status === "idle" ? accessibleLabel : undefined}
         data-copied={status === "copied" ? "" : undefined}
         data-failed={status === "failed" ? "" : undefined}

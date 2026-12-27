@@ -209,7 +209,6 @@ export interface ScenarioFixture {
   readonly causal: CausalBreakdownData;
   readonly sampleStarterSpecPy: string;
   readonly samplePassingSpecPy: string;
-  readonly samplePatchDiff: string;
 }
 
 export interface UserInvariantSelection {

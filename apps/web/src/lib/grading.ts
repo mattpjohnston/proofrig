@@ -529,9 +529,6 @@ export function validateScenarioFixture(scenario: ScenarioFixture): readonly str
   }
 
   issues.push(...validateStructuredDiffLines(scenario.diffLines, `${scenario.id} diffLines`));
-  issues.push(
-    ...validateUnifiedDiffText(scenario.samplePatchDiff).map((msg) => `${scenario.id} samplePatchDiff: ${msg}`),
-  );
 
   return issues;
 }

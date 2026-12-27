@@ -81,7 +81,6 @@
   --radius-control: 5px;
   --mark: #e64025;
   --signal: #bd311b;
-  --pass: #12674f;
   --field: #f0f2f5;
   --dot: #c5c9cf;
   --paper: #fff;
@@ -91,7 +90,6 @@
   :root {
     --mark: #ff755c;
     --signal: #ff886f;
-    --pass: #7ce3be;
     --field: #202226;
     --dot: #41444c;
     --paper: #2a2c30;
@@ -274,7 +272,7 @@ pre,
 .badge-neutral {
   background: var(--bg-tray);
   border-color: var(--rule);
-  color: var(--ink);
+  color: var(--ink-muted);
 }
 
 .badge-ok {
@@ -326,6 +324,12 @@ pre,
   font-size: 0.75rem;
 }
 
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .btn-primary {
   background: var(--ink);
   border-color: var(--ink);
@@ -337,12 +341,6 @@ pre,
   border-color: var(--ink-primary-hover);
 }
 
-.btn-primary:disabled,
-.btn-primary[aria-disabled="true"] {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
 .btn-secondary {
   background: var(--bg-canvas);
   border-color: var(--rule-strong);
@@ -351,11 +349,6 @@ pre,
 
 .btn-secondary:hover:not(:disabled) {
   background: var(--bg-tray);
-}
-
-.btn-secondary:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .btn-link {
@@ -853,9 +846,25 @@ pre,
 }
 
 .chart-event-cue {
-  fill: var(--amber);
+  fill: var(--ink-muted);
   font-size: 11px;
   font-weight: 600;
+}
+
+.chart-event-cue-ok {
+  fill: var(--ink-pass);
+}
+
+.chart-event-cue-neutral {
+  fill: var(--ink-muted);
+}
+
+.chart-event-cue-warn {
+  fill: var(--amber);
+}
+
+.chart-event-cue-fail {
+  fill: var(--crimson);
 }
 
 .chart-cursor-line {
@@ -998,6 +1007,10 @@ pre,
   border-block-start: 0;
 }
 
+.grade-summary-bar.has-consistency {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
 .grade-stat {
   padding: 0.625rem 1rem;
   border-inline-end: 1px solid var(--rule);
@@ -1016,10 +1029,14 @@ pre,
 }
 
 .callout {
-  margin: 0.75rem 1rem 0;
+  margin: 0.75rem 0 0;
   padding: 0.625rem 0.75rem;
   border: 1px solid var(--rule);
   font-size: 0.8125rem;
+}
+
+.panel > .callout {
+  margin-inline: 1rem;
 }
 
 .callout-neutral {
@@ -1087,6 +1104,10 @@ pre,
   background: var(--bg-canvas);
 }
 
+.data-table tbody th {
+  text-align: start;
+}
+
 .data-table tbody tr.row-group-start th,
 .data-table tbody tr.row-group-start td {
   border-block-start: 1px solid var(--rule);
@@ -1108,6 +1129,7 @@ pre,
   z-index: 1;
   text-align: start;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .impl-expand-btn {
@@ -1190,12 +1212,18 @@ pre,
     padding: 0.5rem 0.75rem;
   }
 
-  .matrix-table tbody th,
-  .matrix-table tbody td {
+  .data-table.matrix-table tbody tr th,
+  .data-table.matrix-table tbody tr td,
+  .data-table.matrix-table tbody tr.row-group-start th,
+  .data-table.matrix-table tbody tr.row-group-start td {
     position: static;
     border: 0;
     padding: 0.1875rem 0;
     text-align: start;
+  }
+
+  .matrix-table tbody .impl-cell {
+    white-space: normal;
   }
 
   .matrix-table td.num-col {
@@ -1374,6 +1402,19 @@ pre,
 .grader-status-text {
   font-size: 0.8125rem;
   color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.grader-status-error {
+  margin: 0;
+  flex-basis: 100%;
+  font-size: 0.8125rem;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.verdict-ids {
+  margin-block-start: 0.25rem;
   overflow-wrap: anywhere;
 }
 
@@ -1637,7 +1678,8 @@ pre,
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .grade-summary-bar {
+  .grade-summary-bar,
+  .grade-summary-bar.has-consistency {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1647,6 +1689,15 @@ pre,
 
   .grade-stat:nth-child(-n + 2) {
     border-block-end: 1px solid var(--rule);
+  }
+
+  .grade-summary-bar.has-consistency .grade-stat:nth-child(n + 3):not(:last-child) {
+    border-block-end: 1px solid var(--rule);
+  }
+
+  .grade-summary-bar.has-consistency .grade-stat:last-child {
+    grid-column: 1 / -1;
+    border-inline-end: 0;
   }
 }
 
@@ -1726,6 +1777,10 @@ pre,
   .chart-draft-threshold-line {
     stroke: CanvasText;
   }
+
+  .chart-event-cue {
+    fill: CanvasText;
+  }
 }
 
 /* Patch review */
@@ -1784,7 +1839,8 @@ main.wrap {
   border-radius: 0.5rem;
 }
 @media (scripting: none) {
-  .mast .switch {
+  .mast .switch,
+  .js-only {
     display: none;
   }
 }
@@ -2304,7 +2360,11 @@ button.action {
   font-size: 1.125rem;
 }
 .outcome.pass {
-  color: var(--pass);
+  color: var(--ink-pass);
+}
+
+.not-found-page {
+  padding-block-start: clamp(3rem, 7vh, 5rem);
 }
 .plan-name {
   font-weight: 600;
@@ -2321,7 +2381,9 @@ button.action {
   font-size: 1.125rem;
 }
 .score dd {
-  font: 500 1.7rem var(--font-mono);
+  font-family: var(--font-mono);
+  font-size: 1.7rem;
+  font-weight: 500;
   margin: 0;
   white-space: nowrap;
   letter-spacing: -0.045em;
@@ -2730,7 +2792,7 @@ button.action {
 }
 
 .seq-step-item.is-active {
-  background: var(--surface, transparent);
+  background: var(--bg-tray);
   border-inline-start: 2px solid var(--accent, var(--ink));
   padding-inline-start: 0.65rem;
 }
@@ -2802,6 +2864,10 @@ button.action {
   .seq-boundary-bar {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.25rem;
+  }
+
+  .seq-zone-divider {
+    display: none;
   }
 
   .seq-zone-right {

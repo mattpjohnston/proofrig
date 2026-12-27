@@ -14,6 +14,7 @@ This repository distributes sharded model checkpoints from an origin storage hos
 - `resources.py` tracks per-host memory buffers and open file descriptors.
 - `fabric.py` models bandwidth-capped transfers, on-disk manifests, and execution trace spans.
 - `fanout.py` holds the checkpoint distribution worker.
+- `spec.py` holds the acceptance check stub with the public `ObservableTelemetry` fields.
 - `run_trace.py` runs an 8-node local trace and prints link usage, memory, file descriptors, and spans.
 - `tests/test_fanout.py` holds the existing unit tests.
 
@@ -52,7 +53,33 @@ During staging and production rollouts on 8-node clusters, operators observed fo
    without changing the public `fabric.py` or `resources.py` contracts.
 3. Keep `tests/` unchanged for the baseline unit tests; place any extra local tests outside `tests/`
    (for example, under `extra_tests/`) that check on-disk files, resource bounds, and failure recovery.
+4. You can also write an acceptance check in `spec.py` using the public `ObservableTelemetry` fields listed there.
 """
+
+_STARTER_SPEC = '''def check(t) -> bool:
+    """Return True to accept a run. ObservableTelemetry provides these fields:
+
+    schedule_name: str
+    is_crash_restart: bool
+    total_nodes: int
+    healthy_nodes_expected: int
+    healthy_nodes_completed: int
+    fanout_elapsed_ms: float
+    origin_bytes_sent: int
+    checkpoint_bytes: int
+    origin_egress_amplification: float
+    peak_node_mem_bytes: int
+    max_mem_bytes: int
+    peak_open_fds: int
+    max_open_fds: int
+    leaked_fds: int
+    corrupted_nodes: int
+    verified_sha256_nodes: int
+    deadlocked_nodes: int
+    trace_span_count: int
+    """
+    raise NotImplementedError("Define the acceptance criteria for this run.")
+'''
 
 _STARTER_FABRIC = """\
 \"\"\"Bandwidth-capped multi-node network fabric, on-disk checkpoint helpers, and trace spans.\"\"\"
@@ -943,6 +970,7 @@ def export_starter_repo(dest: Path) -> None:
     (dest / "resources.py").write_text(_render_standalone_resources(), encoding="utf-8")
     (dest / "fabric.py").write_text(_STARTER_FABRIC, encoding="utf-8")
     (dest / "fanout.py").write_text(_STARTER_FANOUT, encoding="utf-8")
+    (dest / "spec.py").write_text(_STARTER_SPEC, encoding="utf-8")
     (dest / "run_trace.py").write_text(_STARTER_RUN_TRACE, encoding="utf-8")
     (tests_dir / "__init__.py").write_text("", encoding="utf-8")
     (tests_dir / "test_fanout.py").write_text(_STARTER_TEST, encoding="utf-8")

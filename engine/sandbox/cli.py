@@ -34,12 +34,26 @@ def main(argv: list[str] | None = None) -> int:
         description="Grade an untrusted ProofRig spec or fix inside an offline container.",
         exit_on_error=False,
     )
-    parser.add_argument("--scenario", choices=installed, required=True)
-    parser.add_argument("--kind", choices=("spec", "fix"), required=True)
+    parser.add_argument("--scenario", choices=installed, required=True, help="Scenario ID (pr01, pr02, pr03).")
+    parser.add_argument("--kind", choices=("spec", "fix"), required=True, help="Submission track ('spec' or 'fix').")
     parser.add_argument("--file", type=Path, help="Path to submission Python file; reads stdin if omitted.")
-    parser.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
-    parser.add_argument("--image", default=DEFAULT_IMAGE)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
+    parser.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
+    parser.add_argument(
+        "--image",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Container execution timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
+    )
 
     try:
         args = parser.parse_args(argv)
@@ -49,8 +63,9 @@ def main(argv: list[str] | None = None) -> int:
             source = sys.stdin.buffer.read().decode("utf-8")
         config = SandboxConfig(
             runtime=cast(RuntimeKind | None, args.runtime),
-            image=args.image,
+            image=args.image if args.image is not None else DEFAULT_IMAGE,
             timeout_sec=args.timeout,
+            allow_env_image_override=args.image is None,
         )
         result = grade_submission_in_sandbox(
             scenario=cast(ScenarioId, args.scenario),

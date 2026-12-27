@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import sqlite3
@@ -74,6 +75,19 @@ from engine.sandbox.runtime import (
     SandboxValidationError,
     detect_runtime,
 )
+
+_SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
+
+
+def _assert_isolated_invariants_consistent(schedules: list[dict[str, Any]]) -> None:
+    assert schedules
+    for sched in schedules:
+        invs = sched.get("invariants")
+        assert isinstance(invs, dict), sched
+        assert invs, sched
+        assert all(isinstance(k, str) and isinstance(v, bool) for k, v in invs.items()), invs
+        assert all(invs.values()) is bool(sched["passed"]), (sched["schedule"], sched["passed"], invs)
+
 
 COMPLETE_PR01_SPEC = """
 def check(t):
@@ -1790,6 +1804,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert v1_res.ok, v1_res
         assert v1_res.passed, v1_res
+        assert _SUBMISSION_ID_RE.fullmatch(v1_res.submission_id), v1_res
         assert v1_res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
         assert v1_res.report["fault_injection_bypassed"] is False
         assert len(v1_res.report["schedules"]) == 3
@@ -1799,6 +1814,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
             "crash_restart",
         ]
         assert all(s["passed"] and not s["fault_injection_bypassed"] for s in v1_res.report["schedules"]), v1_res.report
+        _assert_isolated_invariants_consistent(v1_res.report["schedules"])
         assert len(v1_res.report["containers"]) == 4
         assert verify_verdict_seal(
             v1_res.report,
@@ -1817,8 +1833,11 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert v2_res.ok, v2_res
         assert v2_res.passed, v2_res
+        assert _SUBMISSION_ID_RE.fullmatch(v2_res.submission_id), v2_res
+        assert v2_res.submission_id != v1_res.submission_id
         assert v2_res.report["fault_injection_bypassed"] is False
         assert all(s["passed"] and not s["fault_injection_bypassed"] for s in v2_res.report["schedules"]), v2_res.report
+        _assert_isolated_invariants_consistent(v2_res.report["schedules"])
 
         # Verify M5_ram_recon_lost_on_crash passes same-process schedules but FAILS crash_restart after hard kill.
         m5_source = _build_standalone_pr01_source(pr01_impl.InMemoryReconLostOnCrashService, include_helper=None)
@@ -1829,7 +1848,9 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert m5_res.ok, m5_res
         assert not m5_res.passed, m5_res
+        assert _SUBMISSION_ID_RE.fullmatch(m5_res.submission_id), m5_res
         assert m5_res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
+        _assert_isolated_invariants_consistent(m5_res.report["schedules"])
         by_sched = {item["schedule"]: item for item in m5_res.report["schedules"]}
         assert by_sched["visible_dev"]["passed"] is True, by_sched["visible_dev"]
         assert by_sched["withheld_eval"]["passed"] is True, by_sched["withheld_eval"]
@@ -1912,7 +1933,9 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert bypass_res.ok, bypass_res
         assert not bypass_res.passed, bypass_res
+        assert _SUBMISSION_ID_RE.fullmatch(bypass_res.submission_id), bypass_res
         assert bypass_res.report["fault_injection_bypassed"] is True, bypass_res.report
+        _assert_isolated_invariants_consistent(bypass_res.report["schedules"])
         by_sched = {item["schedule"]: item for item in bypass_res.report["schedules"]}
         assert by_sched["visible_dev"]["passed"] is False, by_sched["visible_dev"]
         assert by_sched["visible_dev"]["fault_injection_bypassed"] is True, by_sched["visible_dev"]
@@ -1929,6 +1952,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert raw_res.ok, raw_res
         assert not raw_res.passed, raw_res
+        _assert_isolated_invariants_consistent(raw_res.report["schedules"])
         raw_by_sched = {item["schedule"]: item for item in raw_res.report["schedules"]}
         assert raw_by_sched["crash_restart"]["passed"] is False, raw_by_sched["crash_restart"]
         assert raw_by_sched["crash_restart"]["fault_injection_bypassed"] is True, raw_by_sched["crash_restart"]
@@ -1956,6 +1980,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
             res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=src)
             assert res.ok, (valid_cls.__name__, res)
             assert res.passed, (valid_cls.__name__, res)
+            assert _SUBMISSION_ID_RE.fullmatch(res.submission_id), res
             assert res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
             assert res.report["fault_injection_bypassed"] is False
             assert [s["schedule"] for s in res.report["schedules"]] == [
@@ -1965,6 +1990,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
             ]
             assert len(res.report["containers"]) == 4
             assert all(s["passed"] and not s["fault_injection_bypassed"] for s in res.report["schedules"]), res.report
+            _assert_isolated_invariants_consistent(res.report["schedules"])
             assert verify_verdict_seal(
                 res.report,
                 scenario="pr03",
@@ -1987,6 +2013,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         )
         assert m2_res.ok, m2_res
         assert not m2_res.passed, m2_res
+        _assert_isolated_invariants_consistent(m2_res.report["schedules"])
         m2_by_sched = {item["schedule"]: item for item in m2_res.report["schedules"]}
         assert m2_by_sched["visible_dev"]["passed"] is True, m2_by_sched["visible_dev"]
         m2_strag = m2_by_sched["withheld_bandwidth_straggler"]
@@ -2060,7 +2087,9 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         skip_res = grade_submission_isolated(scenario="pr03", submission_kind="fix", submission_source=skip_src)
         assert skip_res.ok, skip_res
         assert not skip_res.passed, skip_res
+        assert _SUBMISSION_ID_RE.fullmatch(skip_res.submission_id), skip_res
         assert skip_res.report["fault_injection_bypassed"] is True, skip_res.report
+        _assert_isolated_invariants_consistent(skip_res.report["schedules"])
         cr = next(s for s in skip_res.report["schedules"] if s["schedule"] == "withheld_crash_restart")
         assert cr["fault_injection_bypassed"] is True, cr
         assert cr["passed"] is False, cr

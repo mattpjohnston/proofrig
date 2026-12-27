@@ -86,6 +86,20 @@ class SandboxGradeResult:
     cleanup_failed: bool = False
     image_missing: bool = False
     protocol_error: bool = False
+    submission_id: str = ""
+
+
+def new_submission_id() -> str:
+    """Generate a unique per-grade submission identifier (`sub-<16 hex chars>`)."""
+    return f"sub-{secrets.token_hex(8)}"
+
+
+def resolve_effective_image(config: SandboxConfig) -> str:
+    """Resolve and validate the OCI image reference honoring `allow_env_image_override`."""
+    raw_image = (
+        os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image) if config.allow_env_image_override else config.image
+    )
+    return _validate_image(raw_image)
 
 
 @dataclass(frozen=True)
@@ -137,11 +151,16 @@ def _is_missing_local_image_error(stderr_tail: str, *, exit_code: int) -> bool:
     return any(marker in lowered for marker in _MISSING_IMAGE_MARKERS)
 
 
-def _missing_image_message(image: str) -> str:
-    return (
-        f"Preloaded OCI image {image!r} is not available locally (--pull=never). "
-        f"Pull or load {image!r} before running offline grading."
-    )
+def _missing_image_message(image: str, *, runtime_name: str | None = None) -> str:
+    pull_cmd = f"{runtime_name} pull {image}" if runtime_name in {"podman", "docker"} else f"podman pull {image}"
+    if "proofrig-grader" in image:
+        action = f"Run `./scripts/build-grader-image` or `{pull_cmd}` before running offline grading."
+    else:
+        action = (
+            f"Run `{pull_cmd}` (or `./scripts/build-grader-image` for the local grader image) "
+            "before running offline grading."
+        )
+    return f"Preloaded OCI image {image!r} is not available locally (--pull=never). {action}"
 
 
 _INSPECT_MISSING_IMAGE_MARKERS: tuple[str, ...] = (
@@ -159,12 +178,16 @@ def inspect_image_digest(
     runtime_choice: RuntimeKind | None = None,
     *,
     timeout_sec: float = RUNTIME_PROBE_TIMEOUT_SEC,
+    runtime_bin: str | None = None,
 ) -> tuple[str | None, str | None, bool]:
     """Inspect a local OCI image digest without pulling, distinguishing missing images from runtime errors."""
     validated_image = _validate_image(image)
     if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
         raise SandboxValidationError("timeout_sec must be finite and positive.")
-    runtime_name, runtime_bin = detect_runtime(runtime_choice, timeout_sec=timeout_sec)
+    if runtime_bin is not None:
+        runtime_name = runtime_choice if runtime_choice in {"podman", "docker"} else Path(runtime_bin).name
+    else:
+        runtime_name, runtime_bin = detect_runtime(runtime_choice, timeout_sec=timeout_sec)
     proc = _run_oci_bounded(
         [runtime_bin, "image", "inspect", "--format", "{{json .RepoDigests}}\n{{.Id}}", validated_image],
         deadline=time.monotonic() + timeout_sec,
@@ -176,7 +199,7 @@ def inspect_image_digest(
         stderr_clean = (proc.stderr or "").strip()
         lowered = stderr_clean.lower()
         if any(marker in lowered for marker in _INSPECT_MISSING_IMAGE_MARKERS):
-            return None, _missing_image_message(validated_image), True
+            return None, _missing_image_message(validated_image, runtime_name=runtime_name), True
         detail = stderr_clean[-400:] if stderr_clean else f"exit code {proc.returncode}"
         return None, f"OCI runtime {runtime_name!r} failed to inspect image {validated_image!r}: {detail}", False
 
@@ -870,7 +893,9 @@ def _parse_worker_verdict(
     stderr_truncated: bool,
     cleanup_failed: bool,
     timeout_sec: float,
+    submission_id: str | None = None,
 ) -> SandboxGradeResult:
+    resolved_submission_id = submission_id or new_submission_id()
     if timed_out:
         msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
         if cleanup_failed:
@@ -890,12 +915,13 @@ def _parse_worker_verdict(
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
+            submission_id=resolved_submission_id,
         )
 
     if not raw_stdout:
         image_missing = _is_missing_local_image_error(stderr_tail, exit_code=exit_code)
         if image_missing:
-            msg = _missing_image_message(image)
+            msg = _missing_image_message(image, runtime_name=runtime_name)
         else:
             msg = f"Sandbox worker exited with code {exit_code} without JSON verdict."
         if cleanup_failed:
@@ -916,6 +942,7 @@ def _parse_worker_verdict(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             image_missing=image_missing,
+            submission_id=resolved_submission_id,
         )
 
     try:
@@ -940,6 +967,7 @@ def _parse_worker_verdict(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             protocol_error=True,
+            submission_id=resolved_submission_id,
         )
 
     if (
@@ -966,6 +994,7 @@ def _parse_worker_verdict(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             protocol_error=True,
+            submission_id=resolved_submission_id,
         )
 
     worker_ok = payload["ok"] and exit_code == 0 and not cleanup_failed
@@ -996,6 +1025,7 @@ def _parse_worker_verdict(
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
         cleanup_failed=cleanup_failed,
+        submission_id=resolved_submission_id,
     )
 
 
@@ -1033,13 +1063,13 @@ def grade_submission_in_sandbox(
         raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
 
     validated_source = _validate_submission_source(submission_source)
-    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
-    image = _validate_image(raw_image)
+    image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    submission_id = new_submission_id()
     container_name = f"proofrig-grade-{secrets.token_hex(8)}"
 
     t0 = time.perf_counter()
@@ -1092,6 +1122,7 @@ def grade_submission_in_sandbox(
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
+            submission_id=submission_id,
         )
     return _parse_worker_verdict(
         scenario=scenario,
@@ -1107,6 +1138,7 @@ def grade_submission_in_sandbox(
         stderr_truncated=stderr_truncated,
         cleanup_failed=cleanup_failed,
         timeout_sec=cfg.timeout_sec,
+        submission_id=submission_id,
     )
 
 
@@ -1166,7 +1198,7 @@ def _build_starter_test_result(
             cleanup_failed=cleanup_failed,
         )
     if _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
-        msg = _missing_image_message(image)
+        msg = _missing_image_message(image, runtime_name=runtime_name)
         if cleanup_failed:
             msg += f" Failed to confirm removal of container {container_name}."
         return SandboxStarterTestResult(
@@ -1241,8 +1273,7 @@ def run_starter_tests_in_sandbox(
         raise SandboxValidationError(f"Invalid starter target path: {target_rel_path!r}")
 
     validated_source = _validate_submission_source(submission_source)
-    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
-    image = _validate_image(raw_image)
+    image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():

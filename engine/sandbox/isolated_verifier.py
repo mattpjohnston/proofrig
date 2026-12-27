@@ -60,13 +60,14 @@ from engine.sandbox.runtime import (
     _join_stream_readers,
     _missing_image_message,
     _start_stream_readers,
-    _validate_image,
     _validate_run_id,
     _validate_submission_source,
     _wait_container_proc,
     detect_runtime,
     inspect_image_digest,
     is_selinux_enforcing,
+    new_submission_id,
+    resolve_effective_image,
     resolve_image_digest,
 )
 
@@ -85,7 +86,7 @@ _FABRIC_SOCK_NAME = "fabric.sock"
 _PR01_CRASH_ORDER_IDS: tuple[str, ...] = ("crash-01", "crash-02", "crash-03")
 _PR01_STARTER_PRUNE_FILES: tuple[str, ...] = ("stripe_mock.py", "run_bench.py", "spec.py")
 _PR01_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
-_PR03_STARTER_PRUNE_FILES: tuple[str, ...] = ("run_trace.py",)
+_PR03_STARTER_PRUNE_FILES: tuple[str, ...] = ("run_trace.py", "spec.py")
 _PR03_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
 _MAX_PR03_RPC_LINE_BYTES = 64 * 1024
 _MAX_PR03_RPC_CALLS = 100_000
@@ -728,6 +729,7 @@ def _resolve_pinned_image_or_error(
     runtime_name: str,
     image: str,
     container_name: str,
+    submission_id: str,
 ) -> tuple[str | None, SandboxGradeResult | None]:
     digest = resolve_image_digest(image, cast(RuntimeKind, runtime_name))
     if digest is not None:
@@ -746,8 +748,9 @@ def _resolve_pinned_image_or_error(
         timed_out=False,
         exit_code=125,
         wall_time_ms=0.0,
-        error=err_msg or _missing_image_message(image),
+        error=err_msg or _missing_image_message(image, runtime_name=runtime_name),
         image_missing=image_missing,
+        submission_id=submission_id,
     )
 
 
@@ -759,6 +762,7 @@ def _finalize_spec_result(
     image_digest: str | None,
     submission_sha256: str,
     container_name: str,
+    submission_id: str,
     eval_items: Sequence[SpecObservation],
     timed_out: bool,
     cancelled: bool,
@@ -789,6 +793,7 @@ def _finalize_spec_result(
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
+            submission_id=submission_id,
         )
 
     if timed_out:
@@ -810,12 +815,13 @@ def _finalize_spec_result(
             stderr_tail=stderr_tail,
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
+            submission_id=submission_id,
         )
 
     if exit_code != 0:
         image_missing = _is_missing_local_image_error(stderr_tail, exit_code=exit_code)
         msg = (
-            _missing_image_message(image)
+            _missing_image_message(image, runtime_name=runtime_name)
             if image_missing
             else _extract_spec_error_message(stderr_tail, exit_code=exit_code)
         )
@@ -837,6 +843,7 @@ def _finalize_spec_result(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             image_missing=image_missing,
+            submission_id=submission_id,
         )
 
     try:
@@ -862,6 +869,7 @@ def _finalize_spec_result(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             protocol_error=True,
+            submission_id=submission_id,
         )
 
     ok = not cleanup_failed
@@ -906,6 +914,7 @@ def _finalize_spec_result(
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
         cleanup_failed=cleanup_failed,
+        submission_id=submission_id,
     )
 
 
@@ -923,14 +932,14 @@ def grade_spec_isolated(
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     _validate_sandbox_config(cfg)
     validated_source = _validate_submission_source(submission_source)
-    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
-    image = _validate_image(raw_image)
+    image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    submission_id = new_submission_id()
     container_name = f"proofrig-iso-spec-{secrets.token_hex(8)}"
     image_digest, early_err = _resolve_pinned_image_or_error(
         scenario=scenario,
@@ -938,6 +947,7 @@ def grade_spec_isolated(
         runtime_name=runtime_name,
         image=image,
         container_name=container_name,
+        submission_id=submission_id,
     )
     if early_err is not None:
         return early_err
@@ -988,6 +998,7 @@ def grade_spec_isolated(
         image_digest=image_digest,
         submission_sha256=submission_sha256,
         container_name=container_name,
+        submission_id=submission_id,
         eval_items=eval_items,
         timed_out=timed_out,
         cancelled=cancelled,
@@ -2090,6 +2101,7 @@ class _ScheduleOutcome:
     schedule_name: str
     implementation: str = "checkout_app"
     telemetry: pr01_grader.ObservableTelemetry | None = None
+    invariants: dict[str, bool] | None = None
     passed: bool = False
     fault_injection_bypassed: bool = False
     timed_out: bool = False
@@ -2335,17 +2347,18 @@ def _run_pr01_single_phase_isolated(
             stripe=stripe,
             injected_fault_orders=fault_rpc.injected_fault_orders,
         )
-        sched_passed = (
-            db_audit_ok
-            and (not fault_bypassed)
-            and (not control.protocol_error)
-            and (not fault_rpc.protocol_error)
-            and bool(pr01_grader.spec_complete_durable(telemetry))
+        checks = pr01_grader.invariants(telemetry)
+        host_integrity_ok = (
+            db_audit_ok and (not fault_bypassed) and (not control.protocol_error) and (not fault_rpc.protocol_error)
         )
+        if not host_integrity_ok:
+            checks["ExecutionIntegrity"] = False
+        sched_passed = all(checks.values())
         return _ScheduleOutcome(
             schedule_name=schedule.name,
             implementation=control.implementation,
             telemetry=telemetry,
+            invariants=checks,
             passed=sched_passed,
             fault_injection_bypassed=fault_bypassed,
             stderr_tail=session.stderr_tail,
@@ -2781,16 +2794,16 @@ def _run_pr01_crash_restart_isolated(
             orphaned_paid_charges=orph,
             verified_paid_matches=verified,
         )
-        crash_passed = (
-            db_audit_ok
-            and (not phase1_bypassed)
-            and (not phase2_proto)
-            and bool(pr01_grader.spec_complete_durable(telemetry))
-        )
+        checks = pr01_grader.invariants(telemetry)
+        host_integrity_ok = db_audit_ok and (not phase1_bypassed) and (not phase2_proto)
+        if not host_integrity_ok:
+            checks["ExecutionIntegrity"] = False
+        crash_passed = all(checks.values())
         return _ScheduleOutcome(
             schedule_name="crash_restart",
             implementation=final_impl,
             telemetry=telemetry,
+            invariants=checks,
             passed=crash_passed,
             fault_injection_bypassed=phase1_bypassed,
             stderr_tail=stderr2,
@@ -2821,6 +2834,7 @@ def _finalize_pr01_fix_result(
     image_digest: str | None,
     submission_sha256: str,
     group_name: str,
+    submission_id: str,
     wall_ms: float,
     timeout_sec: float,
 ) -> SandboxGradeResult:
@@ -2834,7 +2848,7 @@ def _finalize_pr01_fix_result(
         elif last.timed_out:
             msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
         else:
-            msg = last.error or _missing_image_message(image)
+            msg = last.error or _missing_image_message(image, runtime_name=runtime_name)
         if cleanup_failed:
             msg += f" Failed to confirm removal of container {group_name}."
         return SandboxGradeResult(
@@ -2853,6 +2867,7 @@ def _finalize_pr01_fix_result(
             stderr_truncated=stderr_truncated,
             cleanup_failed=cleanup_failed,
             image_missing=last.image_missing,
+            submission_id=submission_id,
         )
 
     schedule_reports: list[dict[str, Any]] = []
@@ -2866,10 +2881,14 @@ def _finalize_pr01_fix_result(
         all_passed = all_passed and item.passed
         any_fault_bypassed = any_fault_bypassed or item.fault_injection_bypassed
         containers.extend(item.containers)
+        checks = dict(item.invariants) if item.invariants is not None else pr01_grader.invariants(item.telemetry)
+        if not item.passed and all(checks.values()):
+            checks["ExecutionIntegrity"] = False
         schedule_reports.append(
             {
                 "schedule": item.telemetry.schedule_name,
                 "passed": item.passed,
+                "invariants": checks,
                 "fault_injection_bypassed": item.fault_injection_bypassed,
                 "telemetry": asdict(item.telemetry),
             }
@@ -2914,6 +2933,7 @@ def _finalize_pr01_fix_result(
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
         cleanup_failed=cleanup_failed,
+        submission_id=submission_id,
     )
 
 
@@ -2926,8 +2946,7 @@ def grade_pr01_fix_isolated(
     cfg = config or SandboxConfig()
     _validate_sandbox_config(cfg)
     validated_source = _validate_submission_source(submission_source)
-    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
-    image = _validate_image(raw_image)
+    image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
@@ -2935,6 +2954,7 @@ def grade_pr01_fix_isolated(
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
     selinux = is_selinux_enforcing()
+    submission_id = new_submission_id()
     group_name = f"proofrig-iso-pr01-{secrets.token_hex(6)}"
     image_digest, early_err = _resolve_pinned_image_or_error(
         scenario="pr01",
@@ -2942,6 +2962,7 @@ def grade_pr01_fix_isolated(
         runtime_name=runtime_name,
         image=image,
         container_name=group_name,
+        submission_id=submission_id,
     )
     if early_err is not None:
         return early_err
@@ -3001,6 +3022,7 @@ def grade_pr01_fix_isolated(
         image_digest=image_digest,
         submission_sha256=submission_sha256,
         group_name=group_name,
+        submission_id=submission_id,
         wall_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         timeout_sec=cfg.timeout_sec,
     )
@@ -4302,6 +4324,7 @@ class _Pr03ScheduleOutcome:
     schedule_name: str
     implementation: str = "CheckpointFanout"
     telemetry: pr03_grader.ObservableTelemetry | None = None
+    invariants: dict[str, bool] | None = None
     passed: bool = False
     fault_injection_bypassed: bool = False
     timed_out: bool = False
@@ -4561,11 +4584,15 @@ def _run_pr03_single_phase_isolated(
             deadlocked_nodes=deadlocked,
             trace_span_count=server.span_count(),
         )
-        sched_passed = (not server.protocol_error) and bool(pr03_grader.spec_complete_fanout(telemetry))
+        checks = pr03_grader.invariants(telemetry)
+        if server.protocol_error:
+            checks["ExecutionIntegrity"] = False
+        sched_passed = all(checks.values())
         return _Pr03ScheduleOutcome(
             schedule_name=schedule.name,
             implementation=server.implementation,
             telemetry=telemetry,
+            invariants=checks,
             passed=sched_passed,
             stderr_tail=session.stderr_tail,
             stderr_truncated=session.stderr_truncated,
@@ -4744,9 +4771,10 @@ def _run_pr03_crash_restart_isolated(
             deadlocked_nodes=deadlocked,
             trace_span_count=spans1_count + server2.span_count(),
         )
-        crash_passed = (
-            (not phase1_bypassed) and (not server2.protocol_error) and bool(pr03_grader.spec_complete_fanout(telemetry))
-        )
+        checks = pr03_grader.invariants(telemetry)
+        if phase1_bypassed or server2.protocol_error:
+            checks["ExecutionIntegrity"] = False
+        crash_passed = all(checks.values())
         merged_err, merged_trunc = _merge_named_stderr_tails(
             [(session1.stderr_tail, session1.stderr_truncated), (session2.stderr_tail, session2.stderr_truncated)]
         )
@@ -4754,6 +4782,7 @@ def _run_pr03_crash_restart_isolated(
             schedule_name=schedule.name,
             implementation=server2.implementation or impl1,
             telemetry=telemetry,
+            invariants=checks,
             passed=crash_passed,
             fault_injection_bypassed=phase1_bypassed,
             stderr_tail=merged_err,
@@ -4774,6 +4803,7 @@ def _finalize_pr03_fix_result(
     image_digest: str | None,
     submission_sha256: str,
     group_name: str,
+    submission_id: str,
     wall_ms: float,
     timeout_sec: float,
 ) -> SandboxGradeResult:
@@ -4787,7 +4817,7 @@ def _finalize_pr03_fix_result(
         elif last.timed_out:
             msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
         else:
-            msg = last.error or _missing_image_message(image)
+            msg = last.error or _missing_image_message(image, runtime_name=runtime_name)
         if cleanup_failed:
             msg += f" Failed to confirm removal of container {group_name}."
         return SandboxGradeResult(
@@ -4807,6 +4837,7 @@ def _finalize_pr03_fix_result(
             cleanup_failed=cleanup_failed,
             image_missing=last.image_missing,
             protocol_error=last.protocol_error,
+            submission_id=submission_id,
         )
 
     schedule_reports: list[dict[str, Any]] = []
@@ -4820,10 +4851,14 @@ def _finalize_pr03_fix_result(
         all_passed = all_passed and item.passed
         any_fault_bypassed = any_fault_bypassed or item.fault_injection_bypassed
         containers.extend(item.containers)
+        checks = dict(item.invariants) if item.invariants is not None else pr03_grader.invariants(item.telemetry)
+        if not item.passed and all(checks.values()):
+            checks["ExecutionIntegrity"] = False
         schedule_reports.append(
             {
                 "schedule": item.telemetry.schedule_name,
                 "passed": item.passed,
+                "invariants": checks,
                 "fault_injection_bypassed": item.fault_injection_bypassed,
                 "telemetry": asdict(item.telemetry),
             }
@@ -4868,6 +4903,7 @@ def _finalize_pr03_fix_result(
         stderr_tail=stderr_tail,
         stderr_truncated=stderr_truncated,
         cleanup_failed=cleanup_failed,
+        submission_id=submission_id,
     )
 
 
@@ -4880,8 +4916,7 @@ def grade_pr03_fix_isolated(
     cfg = config or SandboxConfig()
     _validate_sandbox_config(cfg)
     validated_source = _validate_submission_source(submission_source)
-    raw_image = os.environ.get("PROOFRIG_SANDBOX_IMAGE", cfg.image) if cfg.allow_env_image_override else cfg.image
-    image = _validate_image(raw_image)
+    image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
     cancel_event = _active_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
@@ -4889,6 +4924,7 @@ def grade_pr03_fix_isolated(
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
     selinux = is_selinux_enforcing()
+    submission_id = new_submission_id()
     group_name = f"proofrig-iso-pr03-{secrets.token_hex(6)}"
     image_digest, early_err = _resolve_pinned_image_or_error(
         scenario="pr03",
@@ -4896,6 +4932,7 @@ def grade_pr03_fix_isolated(
         runtime_name=runtime_name,
         image=image,
         container_name=group_name,
+        submission_id=submission_id,
     )
     if early_err is not None:
         return early_err
@@ -4977,6 +5014,7 @@ def grade_pr03_fix_isolated(
         image_digest=image_digest,
         submission_sha256=submission_sha256,
         group_name=group_name,
+        submission_id=submission_id,
         wall_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         timeout_sec=cfg.timeout_sec,
     )

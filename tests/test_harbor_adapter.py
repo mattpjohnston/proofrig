@@ -109,16 +109,16 @@ def check(t) -> bool:
 """
 
 
-def _make_new_file_diff(filename: str, content: str) -> str:
+def _make_replace_file_diff(filename: str, old_content: str, new_content: str) -> str:
     diff_lines = list(
         difflib.unified_diff(
-            [],
-            content.splitlines(keepends=True),
-            fromfile="/dev/null",
+            old_content.splitlines(keepends=True),
+            new_content.splitlines(keepends=True),
+            fromfile=f"a/{filename}",
             tofile=f"b/{filename}",
         )
     )
-    return f"diff --git a/{filename} b/{filename}\nnew file mode 100644\n" + "".join(diff_lines)
+    return f"diff --git a/{filename} b/{filename}\n" + "".join(diff_lines)
 
 
 def _run_harbor_module_cli(
@@ -1228,7 +1228,11 @@ class HarborAdapterContractTests(unittest.TestCase):
             )
 
             diff_file = root / "complete-spec.patch"
-            diff_file.write_text(_make_new_file_diff("spec.py", _PR02_COMPLETE_SPEC), encoding="utf-8")
+            starter_spec = (task_dir / HARBOR_WORKSPACE_REL / "spec.py").read_text(encoding="utf-8")
+            diff_file.write_text(
+                _make_replace_file_diff("spec.py", starter_spec, _PR02_COMPLETE_SPEC),
+                encoding="utf-8",
+            )
             reward_diff = root / "reward-diff"
             diff_proc = _run_harbor_module_cli(
                 [

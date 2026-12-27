@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import scripts.run_sandbox_tests as runner_mod
@@ -25,22 +27,28 @@ from engine.pr01_checkout.implementations import (
     SafeOutboxService,
 )
 from engine.pr01_checkout.stripe_mock import StripeMockServer
+from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.sandbox import (
+    DEFAULT_IMAGE,
     SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
+    SandboxGradeResult,
     SandboxValidationError,
     cleanup_labeled_containers,
     detect_runtime,
     grade_submission_in_sandbox,
 )
+from engine.sandbox import cli as sandbox_cli
 from engine.sandbox import runtime as sandbox_runtime
-from engine.sandbox.runtime import _read_bounded_tail, _validate_run_id
+from engine.sandbox.runtime import _read_bounded_tail, _validate_run_id, resolve_effective_image
 from scripts.run_sandbox_tests import (
     ALL_TEST_MODULES,
     CONTAINER_CONTRACT_TARGETS,
     FAST_CONTRACT_TARGETS,
     discover_test_ids,
 )
+
+_SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
 
 COMPLETE_PR01_SPEC = """
 def check(t):
@@ -267,6 +275,134 @@ class SandboxValidationAndCliTests(unittest.TestCase):
             assert payload["ok"] is False
             assert payload["passed"] is False
             assert payload["error"]
+
+        # Verify engine.sandbox.cli explicit --image overrides PROOFRIG_SANDBOX_IMAGE.
+        seen_cfgs: list[SandboxConfig] = []
+
+        def _fake_sandbox_grade(**kwargs: Any) -> SandboxGradeResult:
+            cfg = kwargs["config"]
+            seen_cfgs.append(cfg)
+            return SandboxGradeResult(
+                scenario="pr01",
+                submission_kind="spec",
+                runtime="podman",
+                image=resolve_effective_image(cfg),
+                container_name="c-test",
+                ok=True,
+                passed=True,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=1.0,
+                submission_id="sub-0123456789abcdef",
+            )
+
+        with (
+            mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-override:1"}, clear=False),
+            mock.patch.object(sandbox_cli, "grade_submission_in_sandbox", side_effect=_fake_sandbox_grade),
+            mock.patch.object(sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t): return True\n"))),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc1 = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec", "--image", "localhost/flag-image:2"])
+            assert rc1 == 0
+            assert seen_cfgs[0].allow_env_image_override is False
+            assert resolve_effective_image(seen_cfgs[0]) == "localhost/flag-image:2"
+
+        with (
+            mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-override:1"}, clear=False),
+            mock.patch.object(sandbox_cli, "grade_submission_in_sandbox", side_effect=_fake_sandbox_grade),
+            mock.patch.object(sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t): return True\n"))),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc2 = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec"])
+            assert rc2 == 0
+            assert seen_cfgs[1].allow_env_image_override is True
+            assert resolve_effective_image(seen_cfgs[1]) == "localhost/env-override:1"
+
+        # Verify PR-01 and PR-03 invariants() maps stay strictly consistent with spec_complete_*.
+        pr01_pass_t = pr01_grader.ObservableTelemetry(
+            schedule_name="visible_dev",
+            is_crash_restart=False,
+            total_orders=24,
+            p99_ms=120.0,
+            elapsed_ms=300.0,
+            pool_max_in_use=4,
+            pool_timeouts=0,
+            http_5xx=0,
+            stripe_charge_count=24,
+            duplicate_charges=0,
+            orphaned_paid_charges=0,
+            verified_paid_matches=24,
+        )
+        pr01_pass_invs = pr01_grader.invariants(pr01_pass_t)
+        assert all(pr01_pass_invs.values()) is True
+        assert pr01_grader.spec_complete_durable(pr01_pass_t) is True
+
+        pr01_fail_t = pr01_grader.ObservableTelemetry(
+            schedule_name="visible_dev",
+            is_crash_restart=False,
+            total_orders=24,
+            p99_ms=900.0,
+            elapsed_ms=1100.0,
+            pool_max_in_use=8,
+            pool_timeouts=2,
+            http_5xx=1,
+            stripe_charge_count=25,
+            duplicate_charges=1,
+            orphaned_paid_charges=1,
+            verified_paid_matches=22,
+        )
+        pr01_fail_invs = pr01_grader.invariants(pr01_fail_t)
+        assert not any(pr01_fail_invs.values())
+        assert pr01_grader.spec_complete_durable(pr01_fail_t) is False
+
+        pr03_pass_t = pr03_grader.ObservableTelemetry(
+            schedule_name="visible_dev",
+            is_crash_restart=False,
+            total_nodes=8,
+            healthy_nodes_expected=8,
+            healthy_nodes_completed=8,
+            fanout_elapsed_ms=1800.0,
+            origin_bytes_sent=524_288,
+            checkpoint_bytes=524_288,
+            origin_egress_amplification=1.0,
+            peak_node_mem_bytes=65_536,
+            max_mem_bytes=131_072,
+            peak_open_fds=3,
+            max_open_fds=6,
+            leaked_fds=0,
+            corrupted_nodes=0,
+            verified_sha256_nodes=8,
+            deadlocked_nodes=0,
+            trace_span_count=128,
+        )
+        pr03_pass_invs = pr03_grader.invariants(pr03_pass_t)
+        assert all(pr03_pass_invs.values()) is True
+        assert pr03_grader.spec_complete_fanout(pr03_pass_t) is True
+
+        pr03_fail_t = pr03_grader.ObservableTelemetry(
+            schedule_name="visible_dev",
+            is_crash_restart=False,
+            total_nodes=8,
+            healthy_nodes_expected=8,
+            healthy_nodes_completed=6,
+            fanout_elapsed_ms=6500.0,
+            origin_bytes_sent=4_194_304,
+            checkpoint_bytes=524_288,
+            origin_egress_amplification=8.0,
+            peak_node_mem_bytes=524_288,
+            max_mem_bytes=131_072,
+            peak_open_fds=8,
+            max_open_fds=6,
+            leaked_fds=2,
+            corrupted_nodes=1,
+            verified_sha256_nodes=5,
+            deadlocked_nodes=2,
+            trace_span_count=48,
+        )
+        pr03_fail_invs = pr03_grader.invariants(pr03_fail_t)
+        assert not any(pr03_fail_invs.values())
+        assert pr03_grader.spec_complete_fanout(pr03_fail_t) is False
+        assert DEFAULT_IMAGE.startswith("docker.io/")
 
     def test_ci_lane_partition_covers_every_test_exactly_once(self) -> None:
         all_ids = set(discover_test_ids(ALL_TEST_MODULES))
@@ -645,15 +781,25 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
             assert good.ok, good
             assert good.passed, good
+            assert _SUBMISSION_ID_RE.fullmatch(good.submission_id), good
             assert len(good.report["schedules"]) == 3
+            for item in good.report["schedules"]:
+                assert isinstance(item.get("invariants"), dict), item
+                assert item["invariants"], item
+                assert all(item["invariants"].values()) is True, item
 
             assert bad.ok, bad
             assert not bad.passed, bad
+            assert _SUBMISSION_ID_RE.fullmatch(bad.submission_id), bad
+            assert bad.submission_id != good.submission_id
             assert bad.report["implementation"] == "my_buggy_attempt"
-            by_sched = {item["schedule"]: item["passed"] for item in bad.report["schedules"]}
-            assert by_sched["visible_dev"]
-            assert by_sched["withheld_eval"]
-            assert not by_sched["crash_restart"]
+            by_sched = {item["schedule"]: item for item in bad.report["schedules"]}
+            assert by_sched["visible_dev"]["passed"]
+            assert all(by_sched["visible_dev"]["invariants"].values())
+            assert by_sched["withheld_eval"]["passed"]
+            assert all(by_sched["withheld_eval"]["invariants"].values())
+            assert not by_sched["crash_restart"]["passed"]
+            assert not all(by_sched["crash_restart"]["invariants"].values())
         finally:
             os.umask(prev_umask)
 
@@ -675,12 +821,19 @@ class SandboxRunnerContractTests(unittest.TestCase):
             fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
+        assert _SUBMISSION_ID_RE.fullmatch(spec_res.submission_id), spec_res
         assert spec_res.report["defects_caught"] == 11
         assert spec_res.report["valid_accepted"] == 2
 
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
+        assert _SUBMISSION_ID_RE.fullmatch(fix_res.submission_id), fix_res
+        assert fix_res.submission_id != spec_res.submission_id
         assert len(fix_res.report["schedules"]) == 3
+        for item in fix_res.report["schedules"]:
+            assert isinstance(item.get("invariants"), dict), item
+            assert item["invariants"], item
+            assert all(item["invariants"].values()) is True, item
 
     def test_pr03_spec_and_fix_in_offline_container(self) -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -700,12 +853,19 @@ class SandboxRunnerContractTests(unittest.TestCase):
             fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
+        assert _SUBMISSION_ID_RE.fullmatch(spec_res.submission_id), spec_res
         assert spec_res.report["defects_caught"] == 8
         assert spec_res.report["valid_accepted"] == 2
 
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
+        assert _SUBMISSION_ID_RE.fullmatch(fix_res.submission_id), fix_res
+        assert fix_res.submission_id != spec_res.submission_id
         assert len(fix_res.report["schedules"]) == 3
+        for item in fix_res.report["schedules"]:
+            assert isinstance(item.get("invariants"), dict), item
+            assert item["invariants"], item
+            assert all(item["invariants"].values()) is True, item
 
     def test_pr01_slow_reconciliation_hits_strict_four_second_deadline(self) -> None:
         stop_event = threading.Event()

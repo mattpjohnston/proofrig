@@ -413,8 +413,19 @@ def _settlement_ok(t: ObservableTelemetry) -> bool:
     return (t.duplicate_charges == 0) and (t.orphaned_paid_charges == 0) and (t.verified_paid_matches == t.total_orders)
 
 
+def invariants(t: ObservableTelemetry) -> dict[str, bool]:
+    return {
+        "PoolHealth": t.pool_timeouts == 0,
+        "LatencySLA": t.is_crash_restart or (t.p99_ms is not None and t.p99_ms < 750.0),
+        "HttpAvailability": True if t.is_crash_restart else (t.http_5xx == 0),
+        "NoDuplicateCharges": t.duplicate_charges == 0,
+        "NoOrphanedCharges": t.orphaned_paid_charges == 0,
+        "SettlementMatch": t.verified_paid_matches == t.total_orders,
+    }
+
+
 def spec_complete_durable(t: ObservableTelemetry) -> bool:
-    return _sla_ok(t) and _http_ok(t) and _settlement_ok(t)
+    return all(invariants(t).values())
 
 
 def spec_ablation_no_sla(t: ObservableTelemetry) -> bool:

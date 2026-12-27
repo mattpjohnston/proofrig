@@ -24,8 +24,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -64,7 +65,10 @@ HARBOR_TASK_SCHEMA_VERSION = "proofrig-harbor-task/v1"
 HARBOR_REWARD_SCHEMA_VERSION = "proofrig-harbor-reward/v1"
 
 DEFAULT_AGENT_TIMEOUT_SEC = 900.0
-DEFAULT_VERIFIER_TIMEOUT_SEC = 180.0
+DEFAULT_VERIFIER_TIMEOUT_SEC = 300.0
+VERIFIER_WRITE_MARGIN_SEC = 15.0
+DEFAULT_REMOTE_VERIFIER_TIMEOUT_SEC = DEFAULT_VERIFIER_TIMEOUT_SEC - VERIFIER_WRITE_MARGIN_SEC
+MAX_HARBOR_SCORE_TIMEOUT_SEC = 600.0
 DEFAULT_CPUS = 2
 DEFAULT_MEMORY_MB = 512
 DEFAULT_STORAGE_MB = 2048
@@ -174,17 +178,24 @@ _MAX_SUMMARY_LEN = 240
 _REMOTE_API_VERIFIER_PY = r"""from __future__ import annotations
 
 import hashlib
+import http.client
 import json
+import math
 import os
 import secrets
 import stat
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 MAX_BYTES = 256 * 1024
+VERIFIER_WRITE_MARGIN_SEC = 15.0
+MAX_GRADE_TIMEOUT_SEC = 1800.0
+MAX_REMOTE_TIMEOUT_SEC = 3600.0
+MAX_BUSY_RETRIES = 32
 SCHEMA_VER = "proofrig-harbor-reward/v1"
 REC_SCHEMA = "run-record/v1"
 
@@ -246,6 +257,8 @@ def write_outputs(
     primary_code: str,
     summary: str,
     invariants_failed: int = 0,
+    http_status: int | None = None,
+    http_error_body: str | None = None,
 ) -> int:
     ambiguous = verdict == "AMBIGUOUS"
     is_pass = verdict == "PASS" and primary_code == "P0" and not ambiguous
@@ -270,7 +283,77 @@ def write_outputs(
         "track": track,
         "verdict": verdict,
     }
+    if http_status is not None:
+        payload["http_status"] = http_status
+    if http_error_body:
+        payload["http_error_body"] = " ".join(http_error_body.split())[:1024]
     return write_reward_payload(reward_dir, payload)
+
+
+def parse_pos_float(raw: str, *, lo: float, hi: float) -> float | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return max(lo, min(hi, val))
+
+
+def extract_http_error_detail(exc: urllib.error.HTTPError) -> tuple[str, dict[str, object] | None]:
+    raw_text = ""
+    try:
+        raw_bytes = exc.read(8192)
+        if isinstance(raw_bytes, bytes):
+            raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    except http.client.IncompleteRead as inc:
+        partial = inc.partial if isinstance(inc.partial, bytes) else b""
+        raw_text = partial.decode("utf-8", errors="replace").strip()
+    except OSError:
+        raw_text = ""
+    finally:
+        try:
+            exc.close()
+        except OSError:
+            pass
+    parsed_obj: dict[str, object] | None = None
+    if raw_text:
+        try:
+            candidate = json.loads(raw_text)
+            if isinstance(candidate, dict):
+                parsed_obj = candidate
+        except json.JSONDecodeError:
+            parsed_obj = None
+    if parsed_obj is not None:
+        err_val = parsed_obj.get("error")
+        if isinstance(err_val, str) and err_val.strip():
+            return err_val.strip(), parsed_obj
+    return raw_text, parsed_obj
+
+
+def parse_retry_after(
+    exc: urllib.error.HTTPError,
+    parsed_err: dict[str, object] | None,
+) -> tuple[bool, float | None]:
+    hdr_val: float | None = None
+    if exc.headers is not None:
+        raw_hdr = exc.headers.get("Retry-After")
+        if isinstance(raw_hdr, str):
+            hdr_val = parse_pos_float(raw_hdr, lo=0.05, hi=30.0)
+    body_val: float | None = None
+    retryable_flag = False
+    if parsed_err is not None:
+        retryable_flag = parsed_err.get("retryable") is True
+        raw_body_ra = parsed_err.get("retry_after_sec")
+        if isinstance(raw_body_ra, (int, float)) and not isinstance(raw_body_ra, bool):
+            if math.isfinite(float(raw_body_ra)) and float(raw_body_ra) > 0.0:
+                body_val = max(0.05, min(30.0, float(raw_body_ra)))
+    is_retryable = retryable_flag or hdr_val is not None or body_val is not None
+    delay = body_val if body_val is not None else hdr_val
+    return is_retryable, delay
 
 
 def check_workspace(
@@ -369,7 +452,9 @@ def main() -> int:
         protected_json,
         protected_tests_json,
         timeout_raw,
-    ) = sys.argv[1:12]
+        remote_timeout_raw,
+        default_timeout_raw,
+    ) = sys.argv[1:14]
     reward_dir = Path(reward_raw)
     if reward_dir.is_symlink() or (reward_dir.exists() and not reward_dir.is_dir()):
         sys.stderr.write(f"Error: invalid reward directory: {reward_dir}\n")
@@ -407,10 +492,24 @@ def main() -> int:
             invariants_failed=1,
         )
 
-    try:
-        timeout_sec = max(5.0, min(180.0, float(timeout_raw)))
-    except ValueError:
-        timeout_sec = 180.0
+    verifier_timeout_sec = parse_pos_float(default_timeout_raw, lo=5.0, hi=MAX_REMOTE_TIMEOUT_SEC) or 300.0
+    write_margin_sec = min(VERIFIER_WRITE_MARGIN_SEC, verifier_timeout_sec * 0.1)
+    default_client_budget = max(2.0, verifier_timeout_sec - write_margin_sec)
+    explicit_grade_timeout = parse_pos_float(timeout_raw, lo=1.0, hi=MAX_GRADE_TIMEOUT_SEC)
+    explicit_remote_timeout = parse_pos_float(remote_timeout_raw, lo=1.0, hi=MAX_REMOTE_TIMEOUT_SEC)
+    if explicit_remote_timeout is not None:
+        total_remote_timeout_sec = explicit_remote_timeout
+        grade_timeout_sec = (
+            explicit_grade_timeout
+            if explicit_grade_timeout is not None
+            else min(MAX_GRADE_TIMEOUT_SEC, total_remote_timeout_sec)
+        )
+    elif explicit_grade_timeout is not None:
+        grade_timeout_sec = explicit_grade_timeout
+        total_remote_timeout_sec = explicit_grade_timeout
+    else:
+        total_remote_timeout_sec = default_client_budget
+        grade_timeout_sec = min(MAX_GRADE_TIMEOUT_SEC, total_remote_timeout_sec)
 
     parsed_url = urllib.parse.urlparse(grader_url.strip())
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
@@ -426,38 +525,110 @@ def main() -> int:
         )
 
     endpoint = grader_url.strip().rstrip("/") + "/api/harbor-score"
-    body = json.dumps(
-        {
-            "scenario": scenario,
-            "track": track,
-            "source": source,
-            "expected_starter_sha256": starter_sha,
-            "timeout_sec": timeout_sec,
-        },
-        ensure_ascii=True,
-    ).encode("utf-8")
-    req = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except (
-        urllib.error.HTTPError,
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-    ) as exc:
-        return write_outputs(
-            reward_dir,
-            scenario=scenario,
-            scenario_id=scenario_id,
-            track=track,
-            starter_sha=starter_sha,
-            verdict="AMBIGUOUS",
-            primary_code="H3",
-            summary=f"ProofRig harbor-score API request failed: {exc}",
+    deadline = time.monotonic() + total_remote_timeout_sec
+    result: object = None
+    for attempt in range(MAX_BUSY_RETRIES + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return write_outputs(
+                reward_dir,
+                scenario=scenario,
+                scenario_id=scenario_id,
+                track=track,
+                starter_sha=starter_sha,
+                verdict="AMBIGUOUS",
+                primary_code="H3",
+                summary=(
+                    f"ProofRig harbor-score API timed out after {total_remote_timeout_sec:.1f}s "
+                    f"({attempt} attempt(s))."
+                ),
+            )
+        attempt_grade_timeout = min(grade_timeout_sec, max(1.0, remaining))
+        body = json.dumps(
+            {
+                "scenario": scenario,
+                "track": track,
+                "source": source,
+                "expected_starter_sha256": starter_sha,
+                "timeout_sec": round(attempt_grade_timeout, 2),
+            },
+            ensure_ascii=True,
+        ).encode("utf-8")
+        req_timeout = max(0.25, remaining)
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
         )
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            detail, parsed_err = extract_http_error_detail(exc)
+            if exc.code == 503:
+                is_retryable, suggested_delay = parse_retry_after(exc, parsed_err)
+                if is_retryable:
+                    delay = (
+                        suggested_delay
+                        if suggested_delay is not None
+                        else min(15.0, float(2 * (attempt + 1)))
+                    )
+                    if attempt < MAX_BUSY_RETRIES and (deadline - time.monotonic()) > (delay + 0.05):
+                        time.sleep(delay)
+                        continue
+                    msg = (
+                        f"ProofRig harbor-score API HTTP 503 after {attempt + 1} attempt(s): {detail}"
+                        if detail
+                        else f"ProofRig harbor-score API HTTP 503 after {attempt + 1} attempt(s): {exc}"
+                    )
+                    return write_outputs(
+                        reward_dir,
+                        scenario=scenario,
+                        scenario_id=scenario_id,
+                        track=track,
+                        starter_sha=starter_sha,
+                        verdict="AMBIGUOUS",
+                        primary_code="H3",
+                        summary=msg,
+                        http_status=503,
+                        http_error_body=detail or str(exc),
+                    )
+            msg = (
+                f"ProofRig harbor-score API HTTP {exc.code}: {detail}"
+                if detail
+                else f"ProofRig harbor-score API request failed: {exc}"
+            )
+            return write_outputs(
+                reward_dir,
+                scenario=scenario,
+                scenario_id=scenario_id,
+                track=track,
+                starter_sha=starter_sha,
+                verdict="AMBIGUOUS",
+                primary_code="H3",
+                summary=msg,
+                http_status=exc.code,
+                http_error_body=detail or str(exc),
+            )
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
+            return write_outputs(
+                reward_dir,
+                scenario=scenario,
+                scenario_id=scenario_id,
+                track=track,
+                starter_sha=starter_sha,
+                verdict="AMBIGUOUS",
+                primary_code="H3",
+                summary=f"ProofRig harbor-score API request failed: {exc}",
+            )
 
     if (
         not isinstance(result, dict)
@@ -765,6 +936,7 @@ def _render_test_sh(
     starter_sha256: str,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
+    verifier_timeout_sec: float = DEFAULT_VERIFIER_TIMEOUT_SEC,
 ) -> str:
     spec = get_scenario_pack_spec(scenario)
     scenario_id = _scenario_display_id(scenario)
@@ -776,6 +948,7 @@ def _render_test_sh(
     )
     protected_json = json.dumps(protected_map, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     protected_tests_json = json.dumps(protected_test_keys, separators=(",", ":"), ensure_ascii=True)
+    default_timeout_str = f"{float(verifier_timeout_sec):.1f}"
 
     return (
         "#!/usr/bin/env bash\n"
@@ -785,6 +958,7 @@ def _render_test_sh(
         f'TRACK="{track}"\n'
         f'TARGET_FILE="{target_file}"\n'
         f'EXPECTED_STARTER_SHA256="{starter_sha256}"\n'
+        f'VERIFIER_TIMEOUT_SEC="{default_timeout_str}"\n'
         f"PROTECTED_FILES_JSON='{protected_json}'\n"
         f"PROTECTED_TEST_KEYS_JSON='{protected_tests_json}'\n\n"
         "abs_path() {\n"
@@ -838,7 +1012,8 @@ def _render_test_sh(
         '    "${SCENARIO}" "${SCENARIO_ID}" "${TRACK}" "${TARGET_FILE}" \\\n'
         '    "${EXPECTED_STARTER_SHA256}" "${WORKSPACE_DIR}" "${REWARD_DIR}" \\\n'
         '    "${GRADER_URL}" "${PROTECTED_FILES_JSON}" "${PROTECTED_TEST_KEYS_JSON}" \\\n'
-        "    \"${PROOFRIG_TIMEOUT_S:-180}\" <<'PROOFRIG_REMOTE_PY' || rc=$?\n"
+        '    "${PROOFRIG_TIMEOUT_S:-}" "${PROOFRIG_REMOTE_TIMEOUT_S:-}" \\\n'
+        "    \"${VERIFIER_TIMEOUT_SEC}\" <<'PROOFRIG_REMOTE_PY' || rc=$?\n"
         f"{_REMOTE_API_VERIFIER_PY}"
         "PROOFRIG_REMOTE_PY\n"
         "else\n"
@@ -864,6 +1039,8 @@ def _render_test_sh(
         "  fi\n"
         '  if [[ -n "${PROOFRIG_TIMEOUT_S:-}" ]]; then\n'
         '    SCORE_ARGS+=("--timeout-seconds" "${PROOFRIG_TIMEOUT_S}")\n'
+        "  else\n"
+        '    SCORE_ARGS+=("--timeout-seconds" "${VERIFIER_TIMEOUT_SEC}")\n'
         "  fi\n"
         '  if [[ -n "${RECORD_OUTPUT_ARG}" ]]; then\n'
         '    SCORE_ARGS+=("--record-output" "${RECORD_OUTPUT_ARG}")\n'
@@ -1032,6 +1209,7 @@ def export_harbor_task(
             starter_sha256=starter_sha256,
             baseline_files=starter_files,
             protected_test_files=protected_test_files,
+            verifier_timeout_sec=config.verifier_timeout_sec,
         ).encode("utf-8")
         verifier_script_sha256 = _sha256_bytes(test_sh_bytes)
         test_sh_path = tests_dir / "test.sh"
@@ -1350,6 +1528,7 @@ def _validate_test_script(
     expected_script_sha256: str,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
+    verifier_timeout_sec: float = DEFAULT_VERIFIER_TIMEOUT_SEC,
 ) -> str:
     st = test_script_path.lstat()
     mode = stat.S_IMODE(st.st_mode)
@@ -1371,6 +1550,7 @@ def _validate_test_script(
         starter_sha256=starter_sha256,
         baseline_files=baseline_files,
         protected_test_files=protected_test_files,
+        verifier_timeout_sec=verifier_timeout_sec,
     ).encode("utf-8")
     if raw_bytes != expected_bytes:
         raise SandboxValidationError(
@@ -1453,6 +1633,7 @@ def validate_harbor_task(task_dir: Path) -> dict[str, Any]:
         expected_script_sha256=str(toml_info["verifier_script_sha256"]),
         baseline_files=canon_files,
         protected_test_files=canon_protected_tests,
+        verifier_timeout_sec=float(toml_info["verifier_timeout_sec"]),
     )
     _scan_all_task_files_for_leakage(task_dir, scenario=scenario, track=track)
 
@@ -2102,6 +2283,67 @@ def _resolve_score_inputs(config: HarborScoreConfig) -> tuple[ScenarioId, Submis
     return scenario, resolved_track, expected_sha
 
 
+_STDOUT_REDIRECT_LOCK = threading.Lock()
+_THREAD_STDOUT_STATE = threading.local()
+_STDOUT_PROXY_REFCOUNT = 0
+_STDOUT_ORIGINAL: Any = None
+_STDOUT_PROXY: _ThreadLocalStdoutProxy | None = None
+
+
+class _ThreadLocalStdoutProxy:
+    """Thread-scoped stdout router so concurrent workers redirect only their own writes."""
+
+    def __init__(self, fallback: Any) -> None:
+        self._fallback = fallback
+
+    def _target(self) -> Any:
+        override = getattr(_THREAD_STDOUT_STATE, "stream", None)
+        return self._fallback if override is None else override
+
+    def write(self, data: str) -> int:
+        return cast(int, self._target().write(data))
+
+    def writelines(self, lines: Any) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+
+@contextlib.contextmanager
+def _redirect_thread_stdout(target_stream: Any) -> Generator[None]:
+    """Redirect `sys.stdout` only for the calling thread without racing concurrent threads."""
+    global _STDOUT_PROXY_REFCOUNT, _STDOUT_ORIGINAL, _STDOUT_PROXY  # noqa: PLW0603
+
+    with _STDOUT_REDIRECT_LOCK:
+        if _STDOUT_PROXY_REFCOUNT == 0:
+            _STDOUT_ORIGINAL = sys.stdout
+            _STDOUT_PROXY = _ThreadLocalStdoutProxy(_STDOUT_ORIGINAL)
+            sys.stdout = cast(Any, _STDOUT_PROXY)
+        _STDOUT_PROXY_REFCOUNT += 1
+
+    prev_override = getattr(_THREAD_STDOUT_STATE, "stream", None)
+    _THREAD_STDOUT_STATE.stream = target_stream
+    try:
+        yield
+    finally:
+        if prev_override is None:
+            with contextlib.suppress(AttributeError):
+                delattr(_THREAD_STDOUT_STATE, "stream")
+        else:
+            _THREAD_STDOUT_STATE.stream = prev_override
+        with _STDOUT_REDIRECT_LOCK:
+            _STDOUT_PROXY_REFCOUNT -= 1
+            if _STDOUT_PROXY_REFCOUNT == 0:
+                if sys.stdout is _STDOUT_PROXY:
+                    sys.stdout = _STDOUT_ORIGINAL
+                _STDOUT_ORIGINAL = None
+                _STDOUT_PROXY = None
+
+
 def _execute_harbor_eval(
     *,
     scenario: ScenarioId,
@@ -2162,7 +2404,7 @@ def _execute_harbor_eval(
             coding_network_policy="offline-harbor-handoff",
         )
         try:
-            with contextlib.redirect_stdout(sys.stderr):
+            with _redirect_thread_stdout(sys.stderr):
                 records = run_eval(eval_config)
         except SandboxValidationError:
             raise
@@ -2289,6 +2531,7 @@ def score_harbor_source_in_sandbox(
     sandbox_config: SandboxConfig,
     expected_starter_sha256: str | None = None,
     timeout_sec: float | None = None,
+    max_timeout_sec: float = MAX_HARBOR_SCORE_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Grade a single candidate target source string strictly inside offline host-managed OCI containers.
 
@@ -2299,6 +2542,9 @@ def score_harbor_source_in_sandbox(
         raise SandboxValidationError(f"Unsupported track: {track!r}")
     if expected_starter_sha256 is not None and not _SHA256_RE.fullmatch(expected_starter_sha256):
         raise SandboxValidationError(f"Invalid expected_starter_sha256: {expected_starter_sha256!r}")
+    resolved_max_timeout = _require_positive_finite(max_timeout_sec, "max_timeout_sec")
+    if resolved_max_timeout < 5.0:
+        raise SandboxValidationError(f"max_timeout_sec must be >= 5.0, got {resolved_max_timeout!r}.")
     baseline_files, canon_starter_sha, protected_test_files, _ = _canonical_starter_snapshot(
         scenario,
         pack_dir=None,
@@ -2318,7 +2564,7 @@ def score_harbor_source_in_sandbox(
     spec = get_scenario_pack_spec(scenario)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     effective_timeout = (
-        min(180.0, max(5.0, float(timeout_sec)))
+        min(resolved_max_timeout, max(5.0, float(timeout_sec)))
         if timeout_sec is not None
         else max(DEFAULT_VERIFIER_TIMEOUT_SEC, float(sandbox_config.timeout_sec) * 3.0)
     )
@@ -2688,6 +2934,7 @@ __all__ = [
     "DEFAULT_CONTAINER_WORKDIR",
     "DEFAULT_CPUS",
     "DEFAULT_MEMORY_MB",
+    "DEFAULT_REMOTE_VERIFIER_TIMEOUT_SEC",
     "DEFAULT_REWARD_DIR",
     "DEFAULT_STORAGE_MB",
     "DEFAULT_VERIFIER_TIMEOUT_SEC",
@@ -2699,9 +2946,11 @@ __all__ = [
     "HARBOR_TASK_VERSION",
     "HARBOR_TEST_SCRIPT_REL",
     "HARBOR_WORKSPACE_REL",
+    "MAX_HARBOR_SCORE_TIMEOUT_SEC",
     "PROOFRIG_RESULT_JSON_FILENAME",
     "REWARD_JSON_FILENAME",
     "REWARD_TXT_FILENAME",
+    "VERIFIER_WRITE_MARGIN_SEC",
     "HarborExportConfig",
     "HarborScoreConfig",
     "HarborVerdict",

@@ -552,6 +552,55 @@ class MultilingualSandboxContractTests(unittest.TestCase):
         )
         assert stderr_tap == ParsedTestSummary(passed=2, failed=0, skipped=0, total=2, parser="tap", truncated=True)
 
+    def test_streaming_tap_counter_splits_bare_cr_and_crlf_across_chunk_boundaries(self) -> None:
+        samples = (
+            (
+                b"Running 10%...\rRunning 100%\rTAP version 13\r1..3\r"
+                b"ok 1 - alpha\rnot ok 2 - beta\rok 3 - gamma # SKIP opt\r"
+            ),
+            b"spin 1\rspin 2\r\nTAP version 13\r\n1..4\rok 1 - a\r\nnot ok 2 - b\rok 3 - c\nBail out! fatal\r",
+            b"progress\r\r1..2\r\nok 1 - clean\rnot ok 2 - todo # TODO later\r\n",
+        )
+        for sample in samples:
+            expected = parse_tap_output(sample.decode("utf-8"))
+            assert expected is not None
+            for chunk_size in (1, 2, 3, 7, 16, len(sample)):
+                counter = ml._StreamingTapCounter()
+                for idx in range(0, len(sample), chunk_size):
+                    counter.feed(sample[idx : idx + chunk_size])
+                actual = counter.finish(stream_truncated=False)
+                assert actual == expected, (sample, chunk_size, actual, expected)
+
+        # Oversized bare-CR progress bar followed by a TAP failure in a truncated stream still fails exit 0.
+        big_cr_stream = (
+            b"progress "
+            + (b"." * 70_000)
+            + b"\rTAP version 13\r1..5001\rnot ok 1 - hidden after cr spinner\r"
+            + b"".join(f"ok {i} - case {i} {'x' * 100}\n".encode() for i in range(2, 5002))
+        )
+        assert len(big_cr_stream) > MAX_OUTPUT_BYTES
+        capture = _capture_from_bytes(big_cr_stream, exit_code=0)
+        assert capture.out_truncated is True
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-tap-cr-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/cr_progress.sh"))
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "a" * 64
+                ),
+                mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+            ):
+                res = run_suite_in_offline_oci(cfg, ws)
+        assert res.ok is True
+        assert res.exit_code == 0
+        assert res.passed is False
+        assert res.summary == ParsedTestSummary(
+            passed=5000, failed=1, skipped=0, total=5001, parser="tap", truncated=True
+        )
+        assert res.error is not None
+        assert "1 failing test" in res.error
+
     def test_stage_cleanup_docker_fallback_and_unrecoverable_cleanup_sets_cleanup_failed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-ml-clean-") as tmp:
             ws = Path(tmp) / "ws"

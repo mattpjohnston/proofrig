@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -70,6 +71,7 @@ from engine.sandbox.isolated_verifier import (
 )
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
+    SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
     SandboxError,
     SandboxValidationError,
@@ -2053,6 +2055,10 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
 
     def test_pr03_track_a_hostile_bypass_timeout_and_umask_077(self) -> None:
         _, runtime_bin = detect_runtime()
+        run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID")
+        if not run_id:
+            run_id = f"pr03-test-{secrets.token_hex(6)}"
+            self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
 
         # 1. Hostile fix probing engine/origin/UDS/network, copying/hardlinking/symlinking/FIFOing, and faking crash.
         hostile_res = grade_submission_isolated(
@@ -2117,13 +2123,21 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         assert umask_res.report["fault_injection_bypassed"] is False
 
         ps = subprocess.run(
-            [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
             capture_output=True,
             text=True,
             timeout=10.0,
             check=True,
         )
-        assert not any(n.startswith("proofrig-iso-pr03-") for n in ps.stdout.splitlines()), ps.stdout
+        assert not ps.stdout.strip(), ps.stdout
 
 
 if __name__ == "__main__":

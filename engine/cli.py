@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import shlex
@@ -15,7 +16,7 @@ import urllib.request
 from dataclasses import asdict
 from pathlib import Path
 from types import FrameType
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 from engine.api import (
     DEFAULT_HOST,
@@ -45,6 +46,7 @@ from engine.public_release import export_public_release_repo
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    IsolationMode,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
@@ -53,6 +55,31 @@ from engine.sandbox.runtime import (
     SubmissionKind,
     grade_submission_in_sandbox,
 )
+
+_HUMAN_STDERR_TAIL_MAX_CHARS = 800
+_HUMAN_STDERR_TAIL_MAX_LINES = 15
+
+
+def _proofrig_version() -> str:
+    try:
+        return importlib.metadata.version("proofrig")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
+class _StoreExplicitAction(argparse.Action):
+    """Store an option value while recording that the user supplied the flag explicitly."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = (parser, option_string)
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
 
 
 def _cmd_init(scenario_raw: str, dest: Path, *, force: bool) -> int:
@@ -89,6 +116,14 @@ def _submit_over_http(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    fallback_meta: dict[str, Any] = {
+        "ok": False,
+        "passed": False,
+        "scenario": scenario,
+        "submission_kind": kind,
+        "runtime": "server",
+        "wall_time_ms": 0.0,
+    }
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec + 15.0) as resp:
             return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
@@ -97,47 +132,162 @@ def _submit_over_http(
         try:
             parsed = json.loads(body)
             if isinstance(parsed, dict):
-                return parsed
+                return {**fallback_meta, **parsed}
         except json.JSONDecodeError:
             pass
-        return {"ok": False, "passed": False, "error": f"HTTP {exc.code}: {body}"}
+        return {**fallback_meta, "error": f"HTTP {exc.code}: {body}"}
     except urllib.error.URLError as exc:
-        return {"ok": False, "passed": False, "error": f"Could not reach grader server at {url}: {exc.reason}"}
+        return {
+            **fallback_meta,
+            "error": (
+                f"Could not reach grader server at {url} ({exc.reason}). "
+                "Start the local server with `uv run python -m engine.cli serve`."
+            ),
+        }
 
 
-def _print_human_report(payload: dict[str, Any]) -> None:
+def _format_schedule_telemetry(scenario: str, telemetry: dict[str, Any]) -> str:
+    if scenario == "pr01":
+        p99 = telemetry.get("p99_ms")
+        p99_part = f"p99={p99}ms" if p99 is not None else "p99=n/a"
+        return (
+            f"{p99_part}, elapsed={telemetry.get('elapsed_ms')}ms, "
+            f"pool_timeouts={telemetry.get('pool_timeouts')}, http_5xx={telemetry.get('http_5xx')}, "
+            f"charges={telemetry.get('stripe_charge_count')}, dups={telemetry.get('duplicate_charges')}, "
+            f"orphans={telemetry.get('orphaned_paid_charges')}, "
+            f"matched={telemetry.get('verified_paid_matches')}/{telemetry.get('total_orders')}"
+        )
+    if scenario == "pr02":
+        return (
+            f"short_ttft_p99={telemetry.get('short_prompt_ttft_p99_ms')}ms, "
+            f"tpot_p99={telemetry.get('tpot_p99_ms')}ms, "
+            f"throughput={telemetry.get('throughput_tok_s')} tok/s, "
+            f"oom={telemetry.get('kv_oom_errors')}, "
+            f"peak_kv={telemetry.get('peak_kv_blocks_used')}/{telemetry.get('kv_blocks_capacity')}, "
+            f"leaked_kv={telemetry.get('leaked_kv_blocks_after_drain')}, "
+            f"corrupted={telemetry.get('corrupted_or_truncated_outputs')}, "
+            f"completed={telemetry.get('completed_requests')}/{telemetry.get('non_cancelled_requests')}, "
+            f"deadlocked={telemetry.get('deadlocked_requests')}"
+        )
+    if scenario == "pr03":
+        return (
+            f"elapsed={telemetry.get('fanout_elapsed_ms')}ms, "
+            f"origin_amp={telemetry.get('origin_egress_amplification')}x, "
+            f"peak_mem={telemetry.get('peak_node_mem_bytes')}/{telemetry.get('max_mem_bytes')} B, "
+            f"peak_fds={telemetry.get('peak_open_fds')}/{telemetry.get('max_open_fds')}, "
+            f"leaked_fds={telemetry.get('leaked_fds')}, "
+            f"corrupted={telemetry.get('corrupted_nodes')}, "
+            f"verified={telemetry.get('verified_sha256_nodes')}/{telemetry.get('healthy_nodes_expected')}, "
+            f"completed={telemetry.get('healthy_nodes_completed')}/{telemetry.get('healthy_nodes_expected')}, "
+            f"deadlocked={telemetry.get('deadlocked_nodes')}"
+        )
+    pairs = [f"{key}={val}" for key, val in telemetry.items() if key not in {"schedule_name", "is_crash_restart"}]
+    return ", ".join(pairs)
+
+
+def _clip_stderr_tail(stderr_tail: str, *, already_truncated: bool) -> tuple[str, bool]:
+    clipped = stderr_tail.strip()
+    truncated = already_truncated
+    if len(clipped) > _HUMAN_STDERR_TAIL_MAX_CHARS:
+        clipped = clipped[-_HUMAN_STDERR_TAIL_MAX_CHARS:]
+        truncated = True
+    lines = clipped.splitlines()
+    if len(lines) > _HUMAN_STDERR_TAIL_MAX_LINES:
+        lines = lines[-_HUMAN_STDERR_TAIL_MAX_LINES:]
+        truncated = True
+    return "\n".join(lines), truncated
+
+
+def _print_spec_report(report: dict[str, Any], out: TextIO) -> None:
+    out.write(
+        f"  Defects caught: {report.get('defects_caught')}/{report.get('defects_total')} | "
+        f"Valid accepted: {report.get('valid_accepted')}/{report.get('valid_total')} | "
+        f"Consistent: {report.get('consistent')}\n"
+    )
+    if report.get("consistent") is False:
+        out.write("  Consistency: Verdicts differed across duplicate replays of identical telemetry.\n")
+    if report.get("false_approvals"):
+        out.write(f"  False approvals: {', '.join(report['false_approvals'])}\n")
+    if report.get("false_rejections"):
+        out.write(f"  False rejections: {', '.join(report['false_rejections'])}\n")
+
+
+def _print_fix_report(scenario: str, report: dict[str, Any], out: TextIO) -> None:
+    impl_name = report.get("implementation")
+    if isinstance(impl_name, str) and impl_name:
+        out.write(f"  Implementation: {impl_name}\n")
+    for sched in report.get("schedules", []):
+        if not isinstance(sched, dict):
+            continue
+        sched_passed = bool(sched.get("passed"))
+        status = "PASS" if sched_passed else "FAIL"
+        out.write(f"  [{status}] {sched.get('schedule')}\n")
+        if sched_passed:
+            continue
+        invariants = sched.get("invariants")
+        if isinstance(invariants, dict):
+            failed_invs = [str(name) for name, ok_val in invariants.items() if not ok_val]
+            if failed_invs:
+                out.write(f"    Failed invariants: {', '.join(failed_invs)}\n")
+        telemetry = sched.get("telemetry")
+        if isinstance(telemetry, dict):
+            summary = _format_schedule_telemetry(scenario, telemetry)
+            if summary:
+                out.write(f"    Telemetry: {summary}\n")
+
+
+def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None) -> None:
     passed = bool(payload.get("passed"))
     ok = bool(payload.get("ok"))
+    out = stream if stream is not None else (sys.stdout if ok else sys.stderr)
     verdict = "PASS" if passed else ("FAIL" if ok else "ERROR")
     runtime = payload.get("runtime", "unknown")
     wall = payload.get("wall_time_ms", 0.0)
-    scenario = str(payload.get("scenario", "")).upper()
+    raw_scenario = str(payload.get("scenario", "")).strip()
+    scenario_upper = raw_scenario.upper()
     kind = payload.get("submission_kind", "")
-    sys.stdout.write(f"{verdict} | {scenario} ({kind}) | runtime={runtime} | wall={wall} ms\n")
+    out.write(f"{verdict} | {scenario_upper} ({kind}) | runtime={runtime} | wall={wall} ms\n")
+
+    id_parts: list[str] = []
+    submission_id = payload.get("submission_id")
+    if isinstance(submission_id, str) and submission_id:
+        id_parts.append(f"submission_id={submission_id}")
+    container_name = payload.get("container_name")
+    if isinstance(container_name, str) and container_name:
+        id_parts.append(f"container={container_name}")
+    if id_parts:
+        out.write(f"  {' | '.join(id_parts)}\n")
 
     if payload.get("error"):
-        sys.stdout.write(f"Error: {payload['error']}\n")
+        out.write(f"Error: {payload['error']}\n")
 
     report = payload.get("report")
     if isinstance(report, dict):
         if report.get("kind") == "spec":
-            sys.stdout.write(
-                f"  Defects caught: {report.get('defects_caught')}/{report.get('defects_total')} | "
-                f"Valid accepted: {report.get('valid_accepted')}/{report.get('valid_total')} | "
-                f"Consistent: {report.get('consistent')}\n"
-            )
-            if report.get("false_approvals"):
-                sys.stdout.write(f"  False approvals: {', '.join(report['false_approvals'])}\n")
-            if report.get("false_rejections"):
-                sys.stdout.write(f"  False rejections: {', '.join(report['false_rejections'])}\n")
+            _print_spec_report(report, out)
         elif report.get("kind") == "fix":
-            for sched in report.get("schedules", []):
-                status = "PASS" if sched.get("passed") else "FAIL"
-                sys.stdout.write(f"  [{status}] {sched.get('schedule')}\n")
+            report_scenario = str(report.get("scenario") or raw_scenario).lower()
+            _print_fix_report(report_scenario, report, out)
+
+    raw_stderr_tail = payload.get("stderr_tail")
+    if not passed and isinstance(raw_stderr_tail, str) and raw_stderr_tail.strip():
+        clipped, was_truncated = _clip_stderr_tail(
+            raw_stderr_tail,
+            already_truncated=bool(payload.get("stderr_truncated")),
+        )
+        suffix = " (truncated)" if was_truncated else ""
+        out.write(f"Stderr tail{suffix}:\n")
+        for line in clipped.splitlines():
+            out.write(f"  {line}\n")
 
 
 def _cmd_grade(args: argparse.Namespace) -> int:
     scenario = normalize_scenario_id(args.scenario)
+    isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "in-container"))
+    if args.server and (getattr(args, "_isolation_mode_explicit", False) or isolation_mode != "in-container"):
+        raise SandboxValidationError(
+            "--isolation-mode cannot be combined with --server. Remove --server to run local isolated grading."
+        )
     source = (
         args.file.read_bytes().decode("utf-8") if args.file is not None else sys.stdin.buffer.read().decode("utf-8")
     )
@@ -155,14 +305,16 @@ def _cmd_grade(args: argparse.Namespace) -> int:
     else:
         config = SandboxConfig(
             runtime=cast(RuntimeKind | None, args.runtime),
-            image=args.image,
+            image=args.image if args.image is not None else DEFAULT_IMAGE,
             timeout_sec=args.timeout,
+            allow_env_image_override=args.image is None,
         )
         result = grade_submission_in_sandbox(
             scenario=scenario,
             submission_kind=cast(SubmissionKind, args.kind),
             submission_source=source,
             config=config,
+            isolation_mode=isolation_mode,
         )
         payload = asdict(result)
 
@@ -300,18 +452,50 @@ def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         default="metered",
         help="Require validated PROOFRIG_USAGE_FILE receipts ('metered') or allow missing receipts ('unmetered-stub').",
     )
-    p_eval.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
-    p_eval.add_argument("--image", default=DEFAULT_IMAGE)
-    p_eval.add_argument("--agent-name", default="custom-cmd")
-    p_eval.add_argument("--model-id", default="unknown")
-    p_eval.add_argument("--reasoning-effort", default="unspecified")
-    p_eval.add_argument("--coding-network-policy", default="unspecified")
+    p_eval.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
+    p_eval.add_argument(
+        "--image",
+        default=DEFAULT_IMAGE,
+        help=f"Preloaded OCI image reference (default: {DEFAULT_IMAGE}).",
+    )
+    p_eval.add_argument(
+        "--agent-name",
+        default="custom-cmd",
+        help="Agent name recorded in run-record/v1 metadata (default: custom-cmd).",
+    )
+    p_eval.add_argument(
+        "--model-id",
+        default="unknown",
+        help="Model identifier recorded in run-record/v1 metadata (default: unknown).",
+    )
+    p_eval.add_argument(
+        "--reasoning-effort",
+        default="unspecified",
+        help="Reasoning effort tier recorded in run-record/v1 metadata (default: unspecified).",
+    )
+    p_eval.add_argument(
+        "--coding-network-policy",
+        default="unspecified",
+        help="Coding-phase network policy ('unspecified', 'api-allowlist-proxy', or 'api-allowlist-oci').",
+    )
     add_preflight_eval_args(p_eval)
     p_eval.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="proofrig", description="ProofRig local BYOP workflow, eval, and grader.")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {_proofrig_version()}",
+        help="Show the ProofRig CLI version and exit.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Export a clean runnable starter repository.")
@@ -321,12 +505,38 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_grade = sub.add_parser("grade", help="Grade a spec.py or fix file inside an offline OCI container.")
     p_grade.add_argument("--scenario", required=True, help="Scenario ID (pr01, pr02, pr03).")
-    p_grade.add_argument("--kind", choices=("spec", "fix"), required=True)
+    p_grade.add_argument(
+        "--kind",
+        choices=("spec", "fix"),
+        required=True,
+        help="Submission track to grade ('fix' for Track A implementation, 'spec' for Track B check).",
+    )
     p_grade.add_argument("--file", type=Path, help="Path to Python submission file (reads stdin if omitted).")
     p_grade.add_argument("--server", help="Submit to a running ProofRig Grader API URL instead of local runner.")
-    p_grade.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
-    p_grade.add_argument("--image", default=DEFAULT_IMAGE)
-    p_grade.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
+    p_grade.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
+    p_grade.add_argument(
+        "--image",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
+    )
+    p_grade.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Container execution timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
+    )
+    p_grade.add_argument(
+        "--isolation-mode",
+        choices=("in-container", "out-of-container"),
+        default="in-container",
+        action=_StoreExplicitAction,
+        help="Grading isolation boundary ('in-container' default, or 'out-of-container' host-owned verifier).",
+    )
     p_grade.add_argument("--json", action="store_true", help="Emit raw JSON verdict.")
 
     p_pack = sub.add_parser("pack", help="Export or validate proofrig-pack/v1 open-vs-withheld scenario packs.")
@@ -370,19 +580,39 @@ def _build_parser() -> argparse.ArgumentParser:
     add_inspect_subparser(sub)
 
     p_serve = sub.add_parser("serve", help="Run the local ProofRig Grader HTTP API.")
-    p_serve.add_argument("--host", default=DEFAULT_HOST)
-    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p_serve.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
-    p_serve.add_argument("--image", default=DEFAULT_IMAGE)
-    p_serve.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
+    p_serve.add_argument("--host", default=DEFAULT_HOST, help=f"Host interface to bind (default: {DEFAULT_HOST}).")
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"TCP port to listen on; use 0 for an ephemeral port (default: {DEFAULT_PORT}).",
+    )
+    p_serve.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
+    p_serve.add_argument(
+        "--image",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
+    )
+    p_serve.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Per-submission container timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
+    )
     return parser
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = SandboxConfig(
         runtime=cast(RuntimeKind | None, args.runtime),
-        image=args.image,
+        image=args.image if args.image is not None else DEFAULT_IMAGE,
         timeout_sec=args.timeout,
+        allow_env_image_override=args.image is None,
     )
     server = GraderApiServer(host=args.host, port=args.port, sandbox_config=config)
 
@@ -444,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(exc.signum, signal.SIG_DFL)
             os.kill(os.getpid(), exc.signum)
         return 128 + exc.signum
-    except (SandboxValidationError, SandboxError, OSError, UnicodeDecodeError, ValueError) as exc:
+    except (SandboxValidationError, SandboxError, OSError, UnicodeDecodeError, ValueError, NotImplementedError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
     finally:

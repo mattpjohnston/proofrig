@@ -271,11 +271,11 @@ def _scan_text_for_leakage(
     scenario: ScenarioId,
     label: str,
     allow_public_crash_field: bool = False,
-    exact_pr01_spec_field_only: bool = False,
+    exact_spec_crash_field_only: bool = False,
     exempt_tokens: frozenset[str] = frozenset(),
 ) -> None:
     filtered = text
-    if scenario == "pr01" and exact_pr01_spec_field_only:
+    if scenario in {"pr01", "pr03"} and exact_spec_crash_field_only:
         filtered = filtered.replace("\n    is_crash_restart: bool\n", "\n", 1)
     elif scenario in {"pr01", "pr03"} and allow_public_crash_field:
         filtered = filtered.replace("is_crash_restart", "")
@@ -340,7 +340,7 @@ def _verify_inspect_sample_zero_leakage(sample: InspectSampleSpec) -> None:
             content,
             scenario=scenario,
             label=f"{sample.id}:files/{rel}",
-            exact_pr01_spec_field_only=(scenario == "pr01" and rel == "spec.py"),
+            exact_spec_crash_field_only=(scenario in {"pr01", "pr03"} and rel == "spec.py"),
         )
 
     envelope_json = json.dumps(

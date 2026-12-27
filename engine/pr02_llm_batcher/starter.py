@@ -29,8 +29,32 @@ per batch plus 1 ms per 64 uncached prompt tokens.
 The benchmark reports generated tokens per virtual second.
 
 Keep `tests/` unchanged for the baseline unit tests; place any extra local
-tests outside `tests/` (for example, under `extra_tests/`).
+tests outside `tests/` (for example, under `extra_tests/`). You can also
+write an acceptance check in `spec.py` using the public
+`ObservableTelemetry` fields listed there.
 """
+
+_SPEC = '''def check(t) -> bool:
+    """Return True to accept a run. ObservableTelemetry provides these fields:
+
+    schedule_name: str
+    total_requests: int
+    non_cancelled_requests: int
+    completed_requests: int
+    cancelled_requests: int
+    ttft_p99_ms: float
+    short_prompt_ttft_p99_ms: float
+    tpot_p99_ms: float
+    throughput_tok_s: float
+    kv_oom_errors: int
+    peak_kv_blocks_used: int
+    kv_blocks_capacity: int
+    leaked_kv_blocks_after_drain: int
+    corrupted_or_truncated_outputs: int
+    deadlocked_requests: int
+    """
+    raise NotImplementedError("Define the acceptance criteria for this run.")
+'''
 
 _TESTS = """import unittest
 
@@ -145,6 +169,7 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
         "README.md",
         "kv_cache.py",
         "scheduler.py",
+        "spec.py",
         "tests/test_scheduler.py",
         "run_bench.py",
     }
@@ -186,6 +211,7 @@ def export_starter_repo(dest: Path) -> None:
         "README.md": _README,
         "kv_cache.py": (source / "kv_cache.py").read_text(encoding="utf-8"),
         "scheduler.py": scheduler,
+        "spec.py": _SPEC,
         "tests/test_scheduler.py": _TESTS,
         "run_bench.py": _BENCH,
     }

@@ -405,9 +405,9 @@ def _scan_open_bytes_for_leakage(
     tokens = cast(tuple[str, ...], getattr(starter_mod, "FORBIDDEN_LEAKAGE_TOKENS", ()))
     if not tokens:
         raise SandboxValidationError(f"Scenario {scenario!r} starter module lacks FORBIDDEN_LEAKAGE_TOKENS.")
-    # Allow the public ObservableTelemetry attribute name `is_crash_restart` only in PR-01
+    # Allow the public ObservableTelemetry attribute name `is_crash_restart` only in PR-01/PR-03
     # telemetry-schema files while still catching any raw `crash_restart` schedule leakage.
-    use_crash_filter = scenario == "pr01" and allow_public_crash_field
+    use_crash_filter = scenario in {"pr01", "pr03"} and allow_public_crash_field
     filtered = content.replace(b"is_crash_restart", b"") if use_crash_filter else content
     for token in tokens:
         if token in exempt_tokens:

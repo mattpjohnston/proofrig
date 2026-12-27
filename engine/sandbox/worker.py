@@ -178,12 +178,14 @@ def _grade_pr01(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     schedule_results: list[dict[str, Any]] = []
     all_passed = True
     for run in runs:
-        sched_ok = bool(pr01_grader.spec_complete_durable(run.telemetry))
+        checks = pr01_grader.invariants(run.telemetry)
+        sched_ok = all(checks.values())
         all_passed = all_passed and sched_ok
         schedule_results.append(
             {
                 "schedule": run.telemetry.schedule_name,
                 "passed": sched_ok,
+                "invariants": checks,
                 "telemetry": asdict(run.telemetry),
             }
         )
@@ -343,12 +345,14 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     all_passed = True
     for sched in schedules:
         run = pr03_grader.run_schedule(candidate_cls, sched)
-        sched_ok = bool(pr03_grader.spec_complete_fanout(run.telemetry))
+        checks = pr03_grader.invariants(run.telemetry)
+        sched_ok = all(checks.values())
         all_passed = all_passed and sched_ok
         schedule_results.append(
             {
                 "schedule": run.telemetry.schedule_name,
                 "passed": sched_ok,
+                "invariants": checks,
                 "telemetry": asdict(run.telemetry),
             }
         )

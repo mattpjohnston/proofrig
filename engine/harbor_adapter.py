@@ -1570,7 +1570,7 @@ def _scan_all_task_files_for_leakage(task_dir: Path, *, scenario: ScenarioId, tr
             allow_crash = scenario in {"pr01", "pr03"} and track == "spec"
             exempt = _PUBLIC_SPEC_INSTRUCTION_EXEMPT_TOKENS if track == "spec" else frozenset()
         elif rel_posix.startswith(f"{HARBOR_WORKSPACE_REL}/"):
-            allow_crash = scenario == "pr01" and rel_posix == f"{HARBOR_WORKSPACE_REL}/spec.py"
+            allow_crash = scenario in {"pr01", "pr03"} and rel_posix == f"{HARBOR_WORKSPACE_REL}/spec.py"
             exempt = frozenset()
         else:
             allow_crash = False
@@ -2747,11 +2747,36 @@ def _add_harbor_action_subparsers(harbor_sub: argparse._SubParsersAction[argpars
         default=DEFAULT_IMAGE,
         help=f"Pinned Python 3.14 OCI base image (default: {DEFAULT_IMAGE}).",
     )
-    p_export.add_argument("--agent-timeout", type=float, default=DEFAULT_AGENT_TIMEOUT_SEC)
-    p_export.add_argument("--verifier-timeout", type=float, default=DEFAULT_VERIFIER_TIMEOUT_SEC)
-    p_export.add_argument("--cpus", type=int, default=DEFAULT_CPUS)
-    p_export.add_argument("--memory-mb", type=int, default=DEFAULT_MEMORY_MB)
-    p_export.add_argument("--storage-mb", type=int, default=DEFAULT_STORAGE_MB)
+    p_export.add_argument(
+        "--agent-timeout",
+        type=float,
+        default=DEFAULT_AGENT_TIMEOUT_SEC,
+        help=f"Harbor agent phase timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_SEC:g}).",
+    )
+    p_export.add_argument(
+        "--verifier-timeout",
+        type=float,
+        default=DEFAULT_VERIFIER_TIMEOUT_SEC,
+        help=f"Harbor verifier phase timeout in seconds (default: {DEFAULT_VERIFIER_TIMEOUT_SEC:g}).",
+    )
+    p_export.add_argument(
+        "--cpus",
+        type=int,
+        default=DEFAULT_CPUS,
+        help=f"CPU limit recorded in task.toml environment (default: {DEFAULT_CPUS}).",
+    )
+    p_export.add_argument(
+        "--memory-mb",
+        type=int,
+        default=DEFAULT_MEMORY_MB,
+        help=f"Memory limit in MiB recorded in task.toml environment (default: {DEFAULT_MEMORY_MB}).",
+    )
+    p_export.add_argument(
+        "--storage-mb",
+        type=int,
+        default=DEFAULT_STORAGE_MB,
+        help=f"Storage limit in MiB recorded in task.toml environment (default: {DEFAULT_STORAGE_MB}).",
+    )
     p_export.add_argument("--force", action="store_true", help="Overwrite an existing non-empty directory.")
     p_export.add_argument("--json", action="store_true", help="Emit ASCII JSON output.")
 
@@ -2783,7 +2808,12 @@ def _add_harbor_action_subparsers(harbor_sub: argparse._SubParsersAction[argpars
         default=None,
         help="Offline OCI container ('sandbox', default) or isolated local subprocess ('local').",
     )
-    p_score.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
+    p_score.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
     p_score.add_argument("--image", default=None, help=f"Preloaded OCI image reference (default: {DEFAULT_IMAGE}).")
     p_score.add_argument(
         "--timeout-seconds",
@@ -2801,8 +2831,16 @@ def _add_harbor_action_subparsers(harbor_sub: argparse._SubParsersAction[argpars
         default=None,
         help="Optional JSONL file path to append validated run-record/v1 records.",
     )
-    p_score.add_argument("--agent-name", default="harbor-candidate")
-    p_score.add_argument("--model-id", default="unknown")
+    p_score.add_argument(
+        "--agent-name",
+        default="harbor-candidate",
+        help="Agent name recorded in run-record/v1 metadata (default: harbor-candidate).",
+    )
+    p_score.add_argument(
+        "--model-id",
+        default="unknown",
+        help="Model identifier recorded in run-record/v1 metadata (default: unknown).",
+    )
     p_score.add_argument("--json", action="store_true", help="Emit ASCII JSON output.")
 
 

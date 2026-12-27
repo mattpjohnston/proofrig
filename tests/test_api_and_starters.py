@@ -8,6 +8,7 @@ import http.client
 import io
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -23,13 +24,15 @@ import urllib.request
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest import mock
 
 import engine.api as api_mod
+import engine.cli as cli_mod
 import engine.sandbox.runtime as sandbox_runtime_mod
 from engine.api import MAX_HTTP_BODY_BYTES, GraderApiServer, create_app
 from engine.sandbox.runtime import (
+    DEFAULT_IMAGE,
     SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
     SandboxError,
@@ -38,6 +41,7 @@ from engine.sandbox.runtime import (
     cleanup_labeled_containers,
     detect_runtime,
     grade_submission_in_sandbox,
+    resolve_effective_image,
     sandbox_cancellation_scope,
 )
 from litestar.testing import TestClient
@@ -48,6 +52,17 @@ _SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
     ("pr02", "scheduler.py"),
     ("pr03", "fanout.py"),
 )
+_SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
+
+
+def _assert_schedule_invariants_consistent(schedules: list[dict[str, Any]]) -> None:
+    assert schedules
+    for sched in schedules:
+        invs = sched.get("invariants")
+        assert isinstance(invs, dict), sched
+        assert invs, sched
+        assert all(isinstance(k, str) and isinstance(v, bool) for k, v in invs.items()), invs
+        assert all(invs.values()) is bool(sched["passed"]), (sched["schedule"], sched["passed"], invs)
 
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> tuple[int, bytes, dict[str, str]]:
@@ -211,7 +226,10 @@ class StarterArchiveContractTests(unittest.TestCase):
                     tf.extractall(dest, filter="data")
                 repo_dir = dest / f"proofrig-{scenario}-starter"
                 assert (repo_dir / fix_file).is_file()
-                assert (repo_dir / "README.md").is_file()
+                assert (repo_dir / "spec.py").is_file()
+                readme_text = (repo_dir / "README.md").read_text(encoding="utf-8")
+                assert "spec.py" in readme_text, (scenario, readme_text)
+                assert "ObservableTelemetry" in (repo_dir / "spec.py").read_text(encoding="utf-8")
                 proc = subprocess.run(
                     [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
                     cwd=repo_dir,
@@ -290,7 +308,14 @@ class StarterArchiveContractTests(unittest.TestCase):
             assert unsupported.json() == {"ok": False, "error": "Method not allowed."}
             assert unsupported.headers.get("cache-control") == "no-store"
 
-            with mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")):
+    def test_health_endpoint_contract_statuses_and_image_verification(self) -> None:
+        app = create_app(sandbox_config=SandboxConfig(image="python:3.14-slim"))
+        with TestClient(app=app) as client:
+            fake_digest = "docker.io/library/python@sha256:" + "a" * 64
+            with (
+                mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(api_mod, "inspect_image_digest", return_value=(fake_digest, None, False)),
+            ):
                 healthy = client.get("/api/health")
                 assert healthy.status_code == 200
                 assert healthy.headers.get("cache-control") == "no-store"
@@ -299,8 +324,45 @@ class StarterArchiveContractTests(unittest.TestCase):
                     "executionMode": "container-sandbox",
                     "runtime": "podman",
                     "image": "python:3.14-slim",
+                    "image_digest": fake_digest,
                     "scenarios": ["pr01", "pr02", "pr03"],
                 }
+
+            missing_msg = sandbox_runtime_mod._missing_image_message("python:3.14-slim", runtime_name="podman")
+            with (
+                mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(api_mod, "inspect_image_digest", return_value=(None, missing_msg, True)),
+            ):
+                missing_img = client.get("/api/health")
+                assert missing_img.status_code == 503
+                assert missing_img.headers.get("cache-control") == "no-store"
+                body_missing = missing_img.json()
+                assert body_missing == {
+                    "ok": False,
+                    "executionMode": "container-sandbox",
+                    "runtime": "podman",
+                    "image": "python:3.14-slim",
+                    "image_missing": True,
+                    "error": missing_msg,
+                    "scenarios": ["pr01", "pr02", "pr03"],
+                }
+                assert "python:3.14-slim" in body_missing["error"]
+                assert "./scripts/build-grader-image" in body_missing["error"]
+
+            with (
+                mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    api_mod,
+                    "inspect_image_digest",
+                    return_value=(None, "OCI runtime 'podman' timed out inspecting image 'python:3.14-slim'.", False),
+                ),
+            ):
+                inspect_err = client.get("/api/health")
+                assert inspect_err.status_code == 503
+                err_body = inspect_err.json()
+                assert err_body["ok"] is False
+                assert "image_missing" not in err_body
+                assert "timed out" in err_body["error"]
 
             with mock.patch.object(api_mod, "detect_runtime", side_effect=SandboxError("runtime missing")):
                 unhealthy = client.get("/api/health")
@@ -809,6 +871,304 @@ class StarterArchiveContractTests(unittest.TestCase):
                         proc.kill()
                         proc.communicate(timeout=5.0)
 
+    def test_cli_version_help_and_server_error_routing(self) -> None:
+        # 1. --version and -V print version cleanly and exit 0.
+        for flag in ("--version", "-V"):
+            ver_proc = subprocess.run(
+                [sys.executable, "-m", "engine.cli", flag],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert ver_proc.returncode == 0, (flag, ver_proc.stdout, ver_proc.stderr)
+            assert ver_proc.stdout.strip().startswith("proofrig "), ver_proc.stdout
+            assert ver_proc.stderr == ""
+
+        # 2. Subcommand --help exposes descriptions for every option on serve, grade, eval, and harbor.
+        help_checks: tuple[tuple[list[str], tuple[str, ...]], ...] = (
+            (["serve", "--help"], ("--host", "--port", "--runtime", "--image", "--timeout")),
+            (["grade", "--help"], ("--kind", "--runtime", "--image", "--timeout", "--isolation-mode")),
+            (
+                ["eval", "--help"],
+                ("--runtime", "--image", "--agent-name", "--model-id", "--reasoning-effort", "--coding-network-policy"),
+            ),
+            (
+                ["harbor", "export", "--help"],
+                ("--agent-timeout", "--verifier-timeout", "--cpus", "--memory-mb", "--storage-mb"),
+            ),
+            (["harbor", "score", "--help"], ("--runtime", "--agent-name", "--model-id")),
+        )
+        for sub_args, required_flags in help_checks:
+            help_proc = subprocess.run(
+                [sys.executable, "-m", "engine.cli", *sub_args],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_proc.returncode == 0, (sub_args, help_proc.stderr)
+            assert "options:" in help_proc.stdout, (sub_args, help_proc.stdout)
+            lines = help_proc.stdout.split("options:", 1)[1].splitlines()
+            for flag in required_flags:
+                matching = [line for line in lines if line.lstrip().startswith(flag)]
+                assert matching, (sub_args, flag, help_proc.stdout)
+                idx = lines.index(matching[0])
+                after_flag = matching[0].split(flag, 1)[1].strip()
+                next_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                has_desc = len(after_flag.split()) >= 2 or (next_line and not next_line.startswith("-"))
+                assert has_desc, (sub_args, flag, matching[0], next_line)
+
+        # 3. --server combined with --isolation-mode is rejected with exit 2 and empty stdout.
+        for mode in ("out-of-container", "in-container"):
+            bad_combo = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr01",
+                    "--kind",
+                    "spec",
+                    "--server",
+                    self.server.base_url,
+                    "--isolation-mode",
+                    mode,
+                ],
+                input="def check(t): return False\n",
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert bad_combo.returncode == 2, (mode, bad_combo.stdout, bad_combo.stderr)
+            assert bad_combo.stdout == ""
+            assert "--isolation-mode" in bad_combo.stderr
+            assert "--server" in bad_combo.stderr
+
+        # 4. Unreachable --server routes human errors to stderr with scenario/kind preserved and serve hint.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused_sock:
+            unused_sock.bind(("127.0.0.1", 0))
+            closed_port = unused_sock.getsockname()[1]
+        unreachable = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "engine.cli",
+                "grade",
+                "--scenario",
+                "pr01",
+                "--kind",
+                "fix",
+                "--server",
+                f"http://127.0.0.1:{closed_port}",
+            ],
+            input="class CheckoutApp: pass\n",
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert unreachable.returncode == 2
+        assert unreachable.stdout == ""
+        assert "ERROR | PR01 (fix) | runtime=server | wall=0.0 ms" in unreachable.stderr
+        assert "uv run python -m engine.cli serve" in unreachable.stderr
+
+        # 5. Live --server HTTP 400 routes human error to stderr with scenario/kind preserved.
+        empty_http = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "engine.cli",
+                "grade",
+                "--scenario",
+                "pr01",
+                "--kind",
+                "fix",
+                "--server",
+                self.server.base_url,
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert empty_http.returncode == 2
+        assert empty_http.stdout == ""
+        assert "ERROR | PR01 (fix) | runtime=server | wall=0.0 ms" in empty_http.stderr
+        assert "Submission source must not be empty." in empty_http.stderr
+
+    def test_cli_image_precedence_and_human_report_formatting(self) -> None:
+        # 1. Explicit --image beats PROOFRIG_SANDBOX_IMAGE; omitted --image respects env then DEFAULT_IMAGE.
+        seen_configs: list[SandboxConfig] = []
+
+        def _capture_grade(**kwargs: Any) -> SandboxGradeResult:
+            cfg = cast(SandboxConfig, kwargs["config"])
+            seen_configs.append(cfg)
+            return SandboxGradeResult(
+                scenario="pr01",
+                submission_kind="spec",
+                runtime="podman",
+                image=resolve_effective_image(cfg),
+                container_name="proofrig-grade-deadbeef00001111",
+                ok=True,
+                passed=True,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=5.0,
+                report={
+                    "scenario": "pr01",
+                    "kind": "spec",
+                    "consistent": True,
+                    "defects_caught": 8,
+                    "defects_total": 8,
+                    "valid_accepted": 2,
+                    "valid_total": 2,
+                    "false_approvals": [],
+                    "false_rejections": [],
+                },
+                submission_id="sub-0123456789abcdef",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-img-") as tmp:
+            spec_file = Path(tmp) / "spec.py"
+            spec_file.write_text("def check(t): return True\n", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-img:test"}, clear=False),
+                mock.patch.object(cli_mod, "grade_submission_in_sandbox", side_effect=_capture_grade),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_explicit = cli_mod.main(
+                    [
+                        "grade",
+                        "--scenario",
+                        "pr01",
+                        "--kind",
+                        "spec",
+                        "--file",
+                        str(spec_file),
+                        "--image",
+                        "localhost/flag-img:v1",
+                    ]
+                )
+                rc_env = cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)])
+                assert rc_explicit == 0
+                assert rc_env == 0
+                assert seen_configs[0].allow_env_image_override is False
+                assert resolve_effective_image(seen_configs[0]) == "localhost/flag-img:v1"
+                assert seen_configs[1].allow_env_image_override is True
+                assert resolve_effective_image(seen_configs[1]) == "localhost/env-img:test"
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(cli_mod, "grade_submission_in_sandbox", side_effect=_capture_grade),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop("PROOFRIG_SANDBOX_IMAGE", None)
+                rc_default = cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)])
+                assert rc_default == 0
+                assert seen_configs[2].allow_env_image_override is True
+                assert resolve_effective_image(seen_configs[2]) == DEFAULT_IMAGE
+
+        # 2. _print_human_report prints fix telemetry/invariants/ids, spec consistency, and routes errors to stderr.
+        fix_buf = io.StringIO()
+        cli_mod._print_human_report(
+            {
+                "ok": True,
+                "passed": False,
+                "scenario": "pr01",
+                "submission_kind": "fix",
+                "runtime": "podman",
+                "wall_time_ms": 123.4,
+                "submission_id": "sub-abcdef0123456789",
+                "container_name": "proofrig-grade-1111222233334444",
+                "stderr_tail": "line\n" * 30 + "LAST_LINE_MARKER",
+                "stderr_truncated": False,
+                "report": {
+                    "scenario": "pr01",
+                    "kind": "fix",
+                    "implementation": "buggy_checkout",
+                    "schedules": [
+                        {
+                            "schedule": "visible_dev",
+                            "passed": False,
+                            "invariants": {"PoolHealth": False, "LatencySLA": True, "SettlementMatch": False},
+                            "telemetry": {
+                                "p99_ms": 910.2,
+                                "elapsed_ms": 1002.0,
+                                "pool_timeouts": 4,
+                                "http_5xx": 2,
+                                "stripe_charge_count": 25,
+                                "duplicate_charges": 1,
+                                "orphaned_paid_charges": 2,
+                                "verified_paid_matches": 20,
+                                "total_orders": 24,
+                            },
+                        }
+                    ],
+                },
+            },
+            stream=fix_buf,
+        )
+        fix_out = fix_buf.getvalue()
+        assert "submission_id=sub-abcdef0123456789" in fix_out
+        assert "container=proofrig-grade-1111222233334444" in fix_out
+        assert "Implementation: buggy_checkout" in fix_out
+        assert "Failed invariants: PoolHealth, SettlementMatch" in fix_out
+        assert "Telemetry: p99=910.2ms" in fix_out
+        assert "Stderr tail (truncated):" in fix_out
+        assert "LAST_LINE_MARKER" in fix_out
+
+        spec_buf = io.StringIO()
+        cli_mod._print_human_report(
+            {
+                "ok": True,
+                "passed": False,
+                "scenario": "pr01",
+                "submission_kind": "spec",
+                "runtime": "podman",
+                "wall_time_ms": 50.0,
+                "submission_id": "sub-1111222233334444",
+                "container_name": "proofrig-grade-aaaa",
+                "report": {
+                    "scenario": "pr01",
+                    "kind": "spec",
+                    "consistent": False,
+                    "defects_caught": 8,
+                    "defects_total": 8,
+                    "valid_accepted": 2,
+                    "valid_total": 2,
+                    "false_approvals": [],
+                    "false_rejections": [],
+                },
+            },
+            stream=spec_buf,
+        )
+        spec_out = spec_buf.getvalue()
+        assert "Consistent: False" in spec_out
+        assert "duplicate replays" in spec_out
+
+        err_stdout = io.StringIO()
+        err_stderr = io.StringIO()
+        with contextlib.redirect_stdout(err_stdout), contextlib.redirect_stderr(err_stderr):
+            cli_mod._print_human_report(
+                {
+                    "ok": False,
+                    "passed": False,
+                    "scenario": "pr01",
+                    "submission_kind": "spec",
+                    "runtime": "podman",
+                    "wall_time_ms": 42.0,
+                    "error": "SyntaxError: bad syntax",
+                    "stderr_tail": "Traceback:\nSyntaxError: bad syntax",
+                }
+            )
+        assert err_stdout.getvalue() == ""
+        assert "ERROR | PR01 (spec)" in err_stderr.getvalue()
+        assert "Stderr tail:" in err_stderr.getvalue()
+
     def test_background_close_drains_active_grader_cleanup(self) -> None:
         bg_started = threading.Event()
         bg_cleaned = threading.Event()
@@ -861,10 +1221,40 @@ class GraderApiAndStartersTests(unittest.TestCase):
         assert payload["ok"] is True
         assert payload["executionMode"] == "container-sandbox"
         assert payload["runtime"] in {"podman", "docker"}
+        assert isinstance(payload.get("image_digest"), str)
+        assert "sha256:" in payload["image_digest"]
         assert payload["scenarios"] == ["pr01", "pr02", "pr03"]
 
+    def test_health_endpoint_returns_503_image_missing_for_absent_local_image(self) -> None:
+        missing_image = "localhost/proofrig-health-missing-test:never"
+        missing_server = GraderApiServer(
+            host="127.0.0.1",
+            port=0,
+            sandbox_config=SandboxConfig(image=missing_image, allow_env_image_override=False),
+        )
+        missing_server.start_background()
+        try:
+            try:
+                _http_get_bytes(f"{missing_server.base_url}/api/health")
+                raise AssertionError("Expected HTTP 503 for absent local image")
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                payload = json.loads(exc.read().decode("utf-8"))
+                exc.close()
+            assert status == 503
+            assert payload["ok"] is False
+            assert payload["executionMode"] == "container-sandbox"
+            assert payload["runtime"] in {"podman", "docker"}
+            assert payload["image"] == missing_image
+            assert payload["image_missing"] is True
+            assert missing_image in payload["error"]
+            assert "./scripts/build-grader-image" in payload["error"]
+            assert payload["scenarios"] == ["pr01", "pr02", "pr03"]
+        finally:
+            missing_server.close()
+
     def test_grade_starter_buggy_fixes_fail_in_real_offline_container(self) -> None:
-        def _grade_starter(item: tuple[str, str]) -> None:
+        def _grade_starter(item: tuple[str, str]) -> str:
             scenario, fix_file = item
             _, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/starters/{scenario}.tar.gz")
             with tempfile.TemporaryDirectory(prefix=f"proofrig-buggy-{scenario}-") as tmp:
@@ -881,9 +1271,17 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert payload["executionMode"] == "container-sandbox"
             assert payload["ok"] is True, payload
             assert payload["passed"] is False, payload
+            sub_id = str(payload.get("submission_id", ""))
+            assert _SUBMISSION_ID_RE.fullmatch(sub_id), payload
+            assert isinstance(payload.get("container_name"), str), payload
+            assert payload["container_name"], payload
+            report = cast(dict[str, Any], payload["report"])
+            _assert_schedule_invariants_consistent(cast(list[dict[str, Any]], report["schedules"]))
+            return sub_id
 
         with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
-            list(pool.map(_grade_starter, _SCENARIO_FIX_FILES))
+            sub_ids = list(pool.map(_grade_starter, _SCENARIO_FIX_FILES))
+        assert len(set(sub_ids)) == len(_SCENARIO_FIX_FILES), sub_ids
 
     def test_cli_init_and_grade_against_running_server(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-cli-") as tmp:
@@ -941,8 +1339,164 @@ class GraderApiAndStartersTests(unittest.TestCase):
             verdict = json.loads(grade_proc.stdout)
             assert verdict["ok"] is True
             assert verdict["passed"] is True
+            assert _SUBMISSION_ID_RE.fullmatch(str(verdict.get("submission_id", ""))), verdict
+            assert verdict["container_name"], verdict
             assert verdict["report"]["defects_caught"] == 11
             assert verdict["report"]["valid_accepted"] == 2
+
+    def test_cli_grade_real_podman_human_output_image_precedence_and_isolation_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-podman-") as tmp:
+            root = Path(tmp)
+            pr01_dir = root / "pr01"
+            init1 = subprocess.run(
+                [sys.executable, "-m", "engine.cli", "init", "pr01", "--dir", str(pr01_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            assert init1.returncode == 0, init1.stderr
+
+            # 1. Human mode fix failure prints submission_id, container, implementation, failed invariants, telemetry.
+            fix_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr01",
+                    "--kind",
+                    "fix",
+                    "--file",
+                    str(pr01_dir / "checkout.py"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            assert fix_proc.returncode == 1, fix_proc.stdout + fix_proc.stderr
+            assert fix_proc.stderr == ""
+            assert "submission_id=sub-" in fix_proc.stdout
+            assert "container=proofrig-grade-" in fix_proc.stdout
+            assert "Implementation:" in fix_proc.stdout
+            assert "Failed invariants:" in fix_proc.stdout
+            assert "Telemetry:" in fix_proc.stdout
+
+            # 2. Human mode syntax error routes error + clipped stderr_tail to stderr and leaves stdout empty.
+            syntax_file = root / "bad_spec.py"
+            syntax_file.write_text("def check(t:\n    return True\n", encoding="utf-8")
+            syn_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr01",
+                    "--kind",
+                    "spec",
+                    "--file",
+                    str(syntax_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            assert syn_proc.returncode == 2, syn_proc.stdout + syn_proc.stderr
+            assert syn_proc.stdout == ""
+            assert "ERROR | PR01 (spec)" in syn_proc.stderr
+            assert "SyntaxError" in syn_proc.stderr
+            assert "Stderr tail" in syn_proc.stderr
+
+            # 3. Explicit --image beats PROOFRIG_SANDBOX_IMAGE AND --isolation-mode out-of-container runs live.
+            pr02_spec = root / "pr02_spec.py"
+            pr02_spec.write_text(
+                "def check(t):\n"
+                "    min_rate = 2000 if t.schedule_name == 'visible_dev' else 5000\n"
+                "    return (\n"
+                "        t.short_prompt_ttft_p99_ms <= 40\n"
+                "        and t.kv_oom_errors == 0\n"
+                "        and t.peak_kv_blocks_used <= t.kv_blocks_capacity\n"
+                "        and t.leaked_kv_blocks_after_drain == 0\n"
+                "        and t.throughput_tok_s >= min_rate\n"
+                "        and t.corrupted_or_truncated_outputs == 0\n"
+                "        and t.completed_requests == t.non_cancelled_requests\n"
+                "        and t.completed_requests + t.cancelled_requests == t.total_requests\n"
+                "        and t.deadlocked_requests == 0\n"
+                "        and t.tpot_p99_ms <= 20\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            env_override = dict(os.environ, PROOFRIG_SANDBOX_IMAGE="localhost/env-override-bug:never")
+            iso_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr02",
+                    "--kind",
+                    "spec",
+                    "--file",
+                    str(pr02_spec),
+                    "--image",
+                    DEFAULT_IMAGE,
+                    "--isolation-mode",
+                    "out-of-container",
+                    "--json",
+                ],
+                env=env_override,
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            assert iso_proc.returncode == 0, iso_proc.stdout + iso_proc.stderr
+            iso_payload = json.loads(iso_proc.stdout)
+            assert iso_payload["ok"] is True
+            assert iso_payload["passed"] is True
+            assert iso_payload["image"] == DEFAULT_IMAGE
+            assert _SUBMISSION_ID_RE.fullmatch(str(iso_payload.get("submission_id", ""))), iso_payload
+            assert iso_payload["report"]["isolation_mode"] == "out-of-container"
+            assert iso_payload["report"]["verdict_sha256"]
+
+            # 4. Unsupported PR-02 Track A out-of-container fails cleanly on stderr with exit 2.
+            pr02_dir = root / "pr02"
+            subprocess.run(
+                [sys.executable, "-m", "engine.cli", "init", "pr02", "--dir", str(pr02_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=True,
+            )
+            not_impl = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr02",
+                    "--kind",
+                    "fix",
+                    "--file",
+                    str(pr02_dir / "scheduler.py"),
+                    "--isolation-mode",
+                    "out-of-container",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert not_impl.returncode == 2
+            assert not_impl.stdout == ""
+            assert "not yet implemented" in not_impl.stderr.lower()
+            assert "Traceback" not in not_impl.stderr
 
     def test_fixtures_serve_all_scenarios(self) -> None:
         def _fetch_fixture(scenario: str) -> None:

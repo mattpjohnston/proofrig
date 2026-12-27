@@ -38,15 +38,19 @@ from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
     MAX_SUBMISSION_BYTES,
+    RuntimeKind,
     SandboxConfig,
     SandboxError,
     SandboxGradeResult,
     SandboxValidationError,
     ScenarioId,
     SubmissionKind,
+    _missing_image_message,
     available_scenarios,
     detect_runtime,
     grade_submission_in_sandbox,
+    inspect_image_digest,
+    resolve_effective_image,
     sandbox_cancellation_scope,
 )
 
@@ -433,8 +437,16 @@ def _get_api_state(request: Request[Any, Any, Any]) -> _ApiState:
 @get("/api/health")
 async def _get_health(request: Request[Any, Any, Any]) -> Response[bytes]:
     api_state = _get_api_state(request)
+    scenarios = list(available_scenarios())
     try:
-        runtime_name, _ = await asyncio.to_thread(detect_runtime, api_state.sandbox_config.runtime)
+        runtime_name, runtime_bin = await asyncio.to_thread(detect_runtime, api_state.sandbox_config.runtime)
+        image = resolve_effective_image(api_state.sandbox_config)
+        digest, err_msg, image_missing = await asyncio.to_thread(
+            inspect_image_digest,
+            image,
+            cast(RuntimeKind, runtime_name),
+            runtime_bin=runtime_bin,
+        )
     except (SandboxError, SandboxValidationError) as exc:
         return _json_response(
             request,
@@ -443,7 +455,34 @@ async def _get_health(request: Request[Any, Any, Any]) -> Response[bytes]:
                 "ok": False,
                 "executionMode": "container-sandbox",
                 "error": str(exc),
-                "scenarios": list(available_scenarios()),
+                "scenarios": scenarios,
+            },
+        )
+    if image_missing:
+        return _json_response(
+            request,
+            503,
+            {
+                "ok": False,
+                "executionMode": "container-sandbox",
+                "runtime": runtime_name,
+                "image": image,
+                "image_missing": True,
+                "error": err_msg or _missing_image_message(image, runtime_name=runtime_name),
+                "scenarios": scenarios,
+            },
+        )
+    if digest is None:
+        return _json_response(
+            request,
+            503,
+            {
+                "ok": False,
+                "executionMode": "container-sandbox",
+                "runtime": runtime_name,
+                "image": image,
+                "error": err_msg or f"OCI runtime {runtime_name!r} failed to inspect image {image!r}.",
+                "scenarios": scenarios,
             },
         )
     return _json_response(
@@ -453,8 +492,9 @@ async def _get_health(request: Request[Any, Any, Any]) -> Response[bytes]:
             "ok": True,
             "executionMode": "container-sandbox",
             "runtime": runtime_name,
-            "image": api_state.sandbox_config.image,
-            "scenarios": list(available_scenarios()),
+            "image": image,
+            "image_digest": digest,
+            "scenarios": scenarios,
         },
     )
 
@@ -916,17 +956,37 @@ class GraderApiServer:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local ProofRig offline container grader HTTP API.")
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--runtime", choices=("auto", "podman", "docker"), default=None)
-    parser.add_argument("--image", default=DEFAULT_IMAGE)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Host interface to bind (default: {DEFAULT_HOST}).")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"TCP port to listen on; use 0 for an ephemeral port (default: {DEFAULT_PORT}).",
+    )
+    parser.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary to use ('auto', 'podman', or 'docker').",
+    )
+    parser.add_argument(
+        "--image",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Per-submission container timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
+    )
     args = parser.parse_args(argv)
 
     config = SandboxConfig(
         runtime=args.runtime,
-        image=args.image,
+        image=args.image if args.image is not None else DEFAULT_IMAGE,
         timeout_sec=args.timeout,
+        allow_env_image_override=args.image is None,
     )
     try:
         server = GraderApiServer(host=args.host, port=args.port, sandbox_config=config)

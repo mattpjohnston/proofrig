@@ -486,10 +486,18 @@ def _straggler_liveness_ok(t: ObservableTelemetry) -> bool:
     return (t.deadlocked_nodes == 0) and (t.healthy_nodes_completed == t.healthy_nodes_expected)
 
 
+def invariants(t: ObservableTelemetry) -> dict[str, bool]:
+    return {
+        "BandwidthSLA": _bandwidth_sla_ok(t),
+        "Integrity": _integrity_ok(t),
+        "MemoryBound": _mem_bound_ok(t),
+        "FDBound": _fd_bound_ok(t),
+        "Liveness": _straggler_liveness_ok(t),
+    }
+
+
 def spec_complete_fanout(t: ObservableTelemetry) -> bool:
-    return (
-        _bandwidth_sla_ok(t) and _integrity_ok(t) and _mem_bound_ok(t) and _fd_bound_ok(t) and _straggler_liveness_ok(t)
-    )
+    return all(invariants(t).values())
 
 
 def spec_ablation_no_bandwidth_sla(t: ObservableTelemetry) -> bool:

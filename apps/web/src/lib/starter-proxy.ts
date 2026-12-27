@@ -1,8 +1,8 @@
 import {
-  GraderScenarioSlugSchema,
   MAX_STARTER_ARCHIVE_BYTES,
   STARTER_TIMEOUT_MS,
   START_GRADER_COMMAND,
+  normalizeGraderScenarioSlug,
   type FetchLike,
 } from "./submission";
 
@@ -122,12 +122,10 @@ export async function handleStarterArchiveGet(
   graderOrigin: string,
   fetchImpl: FetchLike = (url, init) => globalThis.fetch(url, init),
 ): Promise<Response> {
-  const parsed = GraderScenarioSlugSchema.safeParse(scenarioParam.trim().toLowerCase());
-  if (!parsed.success) {
+  const slug = normalizeGraderScenarioSlug(scenarioParam);
+  if (slug === null) {
     return plainTextResponse("Unknown scenario. Expected pr01, pr02, or pr03.\n", 404);
   }
-
-  const slug = parsed.data;
   const filename = `proofrig-${slug}-starter.tar.gz`;
   const upstreamOrigin = graderOrigin.trim().replace(/\/+$/, "");
   const upstreamUrl = `${upstreamOrigin}/api/starters/${slug}.tar.gz`;

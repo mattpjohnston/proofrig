@@ -220,7 +220,7 @@ test("phone review keeps evidence and keyboard controls usable through replay", 
   await expect(line).toHaveAttribute("aria-pressed", "true");
   await page.getByText("Recorded probes and traces", { exact: true }).first().click();
   await page.getByRole("tab", { name: "sqlite_pool_stats" }).press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "stripe ledger" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "stripe_ledger" })).toHaveAttribute("aria-selected", "true");
   await page.getByText("Explore the timing chart").click();
   const scrub = page.getByRole("slider", { name: /Scrub cursor/ });
   await scrub.press("Home");
@@ -246,7 +246,7 @@ test("PR-01 shows capture before timeout and identifies the delayed response", a
   await page.getByText("Recorded probes and traces", { exact: true }).first().click();
   await page.getByRole("button", { name: /Stripe read timeout/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("Stripe had already captured the payment");
-  await page.getByRole("tab", { name: "stripe ledger" }).click();
+  await page.getByRole("tab", { name: "stripe_ledger" }).click();
   await page.getByRole("button", { name: /2 captured charges/ }).click();
   await expect(page.getByRole("tabpanel")).toContainText("before the 100 ms timeout");
   await page.getByText("Explore the timing chart").click();
@@ -334,6 +334,14 @@ test.describe("without JavaScript", () => {
     const starter = page.getByRole("link", { name: /Starter project/ });
     await expect(starter).toHaveAttribute("href", "/api/starter/pr02");
     await expect(starter).toHaveAttribute("download", "proofrig-pr02-starter.tar.gz");
+    await expect(page.getByText("SCRIPTS OFF", { exact: true })).toBeVisible();
+    await expect(page.getByText("CHECKING", { exact: true })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Evidence (.json)" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Load starter" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Load passing example" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Refresh" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Run local grader" })).toBeDisabled();
+    await expect(page.getByLabel("Or load a Python file (.py)")).toBeDisabled();
   });
 });
 
@@ -431,10 +439,215 @@ test("the preview sends starter downloads to the grader named by PROOFRIG_GRADER
     const response = await request.get("/api/starter/pr01");
     expect(response.status()).toBe(200);
     expect(await response.body()).toEqual(archive);
-    expect(paths).toEqual(["/api/starters/pr01.tar.gz"]);
+    const upperHyphen = await request.get("/api/starter/PR-01");
+    expect(upperHyphen.status()).toBe(200);
+    expect(await upperHyphen.body()).toEqual(archive);
+    expect(paths).toEqual(["/api/starters/pr01.tar.gz", "/api/starters/pr01.tar.gz"]);
   } finally {
     await new Promise((resolve) => {
       grader.close(resolve);
     });
   }
+});
+
+test("cue polarity, IncidentSequence buttons, and ReplayMatrix units follow the visual contract", async ({ page }) => {
+  await page.goto("/?scenario=PR-02&step=evidence");
+  await page.getByText("Explore the timing chart").click();
+  const scrub = page.getByRole("slider", { name: /Scrub cursor/ });
+  await scrub.press("Home");
+  await scrub.press("ArrowRight");
+  const passBadge = page.locator(".cursor-note .badge");
+  await expect(passBadge).toHaveText("PASS");
+  await expect(passBadge).toHaveClass(/badge-ok/);
+  await expect(passBadge).not.toHaveClass(/badge-fail/);
+  await expect(page.locator(".chart-event-cue-ok")).toHaveText("PASS");
+
+  await page.goto("/?scenario=PR-01&step=evidence");
+  const nextBtn = page.getByRole("button", { name: "Next" });
+  await expect(nextBtn).toHaveClass(/\bbtn\b/);
+  await expect(nextBtn).toHaveClass(/\bbtn-compact\b/);
+  const infoBadge = page.locator(".seq-steps .badge").first();
+  await expect(infoBadge).toHaveText("INFO");
+  await expect(infoBadge).toHaveClass(/badge-neutral/);
+
+  await page.goto("/?scenario=PR-01&step=checks");
+  await page.getByRole("radio", { name: /Trace payments across restarts/ }).check();
+  await page.getByRole("button", { name: "Run recorded replay" }).click();
+  await expect(page.locator(".score dd").first()).toHaveClass(/\bmono\b/);
+  const scoreVariant = await page
+    .locator(".score dd")
+    .first()
+    .evaluate((el) => getComputedStyle(el).fontVariantNumeric);
+  expect(scoreVariant).toBe("tabular-nums");
+  await page.getByText("All recorded results").click();
+  const m6CrashRow = page
+    .getByRole("row")
+    .filter({ hasText: "M6_fake_paid_uncharged" })
+    .or(page.locator("tbody tr"))
+    .filter({ hasText: "crash_restart" });
+  await expect(m6CrashRow.first()).toContainText("ms");
+  const m6Idx = await page.locator("tbody tr").evaluateAll((rows) => {
+    const start = rows.findIndex((row) => row.textContent?.includes("M6_fake_paid_uncharged"));
+    return start >= 0 ? (rows[start + 2]?.textContent ?? "") : "";
+  });
+  expect(m6Idx).toContain("crash_restart");
+  expect(m6Idx).toContain("tot 72.8 ms");
+  expect(m6Idx).toContain("RUN FAIL");
+  expect(m6Idx).not.toContain("RUN OK");
+
+  await page.goto("/?scenario=PR-02&step=checks");
+  await page.getByRole("radio", { name: /Follow the whole reply/ }).check();
+  await page.getByRole("button", { name: "Run recorded replay" }).click();
+  await page.getByText("All recorded results").click();
+  await expect(page.locator("thead")).toContainText(">= floor");
+  await expect(page.locator("thead")).not.toContainText("min_throughput_tok_s");
+  await expect(page.locator("tbody")).toContainText("tok/s");
+});
+
+test("BYOP renders missing OCI image status, submission identity, nondeterministic consistency failure, crash fallback, and Track B CLI commands", async ({
+  page,
+}) => {
+  await page.route("**/_serverFn/**", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await route.fulfill({
+        json: {
+          result: {
+            online: false,
+            imageMissing: true,
+            runtime: "podman",
+            image: "docker.io/library/proofrig-missing:never",
+            error:
+              "Preloaded OCI image 'docker.io/library/proofrig-missing:never' is missing locally. Run ./scripts/build-grader-image.",
+            startCommand: "uv run python -m engine.cli serve",
+            graderOrigin: "http://127.0.0.1:8787",
+          },
+        },
+      });
+      return;
+    }
+    const postData = route.request().postData() ?? "";
+    if (postData.includes('"fix"')) {
+      await route.fulfill({
+        json: {
+          result: {
+            online: true,
+            ok: true,
+            passed: false,
+            timedOut: false,
+            submissionId: "sub-fix1234567890ab",
+            containerName: "proofrig-grade-fix99",
+            runtime: "podman",
+            image: "docker.io/library/python:3.14-slim",
+            wallTimeMs: 410.5,
+            scenario: "pr01",
+            submissionKind: "fix",
+            report: {
+              scenario: "pr01",
+              kind: "fix",
+              implementation: "CheckoutApp",
+              schedules: [
+                {
+                  schedule: "crash_restart",
+                  passed: false,
+                  invariants: { exact_charge_match: false },
+                  telemetry: {
+                    p99_ms: null,
+                    elapsed_ms: 219.9,
+                    pool_timeouts: 0,
+                    http_5xx: 3,
+                    duplicate_charges: 0,
+                    orphaned_paid_charges: 3,
+                    verified_paid_matches: 0,
+                    total_orders: 3,
+                  },
+                },
+              ],
+            },
+            error: null,
+            stderrTail: "",
+            stderrTruncated: false,
+          } satisfies ContainerGradeResponse,
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        result: {
+          online: true,
+          ok: true,
+          passed: false,
+          timedOut: false,
+          submissionId: "sub-spec1234567890a",
+          containerName: "proofrig-grade-spec42",
+          runtime: "podman",
+          image: "docker.io/library/python:3.14-slim",
+          wallTimeMs: 512.0,
+          scenario: "pr01",
+          submissionKind: "spec",
+          report: {
+            scenario: "pr01",
+            kind: "spec",
+            consistent: false,
+            defects_caught: 8,
+            defects_total: 8,
+            valid_accepted: 2,
+            valid_total: 2,
+            false_approvals: [],
+            false_rejections: [],
+          },
+          error: null,
+          stderrTail: "",
+          stderrTruncated: false,
+        } satisfies ContainerGradeResponse,
+      },
+    });
+  });
+
+  await page.goto("/?scenario=PR-01&view=byop");
+  await expect(page.getByText("IMAGE MISSING", { exact: true })).toBeVisible();
+  await expect(page.getByText(/build-grader-image/)).toBeVisible();
+  await expect(page.getByText("ONLINE", { exact: true })).toHaveCount(0);
+
+  await page.getByText("Work with a coding agent").click();
+  await expect(page.locator(".cli-pre")).toContainText("--kind spec --file proofrig-pr01/spec.py");
+
+  await page.getByRole("button", { name: "Run local grader" }).click();
+  const statusPanel = page.getByRole("status", { name: "Local grader result" });
+  await expect(statusPanel).toContainText("sub-spec1234567890a");
+  await expect(statusPanel).toContainText("proofrig-grade-spec42");
+  await expect(statusPanel).toContainText("python:3.14-slim");
+  await expect(statusPanel).not.toContainText("docker.io/library/python:3.14-slim");
+  await expect(statusPanel).toContainText("NONDETERMINISTIC");
+  await expect(statusPanel).toContainText("Consistent");
+
+  await page.getByRole("radio", { name: /Service fix/ }).check();
+  await expect(page.locator(".cli-pre")).toContainText("--kind fix --file proofrig-pr01/checkout.py");
+  await page
+    .getByLabel("Python service fix (checkout.py)")
+    .fill("class CheckoutApp:\n    def checkout(self, order_id, amount_cents):\n        return 503, {}\n");
+  await page.getByRole("button", { name: "Run local grader" }).click();
+  await expect(statusPanel).toContainText("sub-fix1234567890ab");
+  await expect(statusPanel).toContainText("tot 219.9 ms");
+  await expect(statusPanel).toContainText("Failed: exact_charge_match");
+  const schedAlign = await statusPanel.locator("tbody th.sched-cell").evaluate((el) => getComputedStyle(el).textAlign);
+  expect(schedAlign).toBe("start");
+});
+
+test("unknown routes render a branded 404 page and invalid scenario queries fall back cleanly without scenario=null", async ({
+  page,
+}) => {
+  const notFoundResp = await page.goto("/does-not-exist");
+  expect(notFoundResp?.status()).toBe(404);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Page not found");
+  await expect(page.getByRole("link", { name: "ProofRig case introduction" })).toBeVisible();
+  await page.getByRole("link", { name: "Back to patch review" }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Would you ship this patch?");
+
+  await page.goto("/?scenario=INVALID");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Would you ship this patch?");
+  await expect(page.getByRole("figure")).toContainText("PR-01");
+  expect(page.url()).not.toContain("scenario=null");
+  expect(page.url()).not.toContain("scenario=INVALID");
 });

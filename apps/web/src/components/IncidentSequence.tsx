@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import type { ProbeDefinition, ProbeTraceRow, ScenarioFixture } from "../data/schema";
+import { badgeClassForCue } from "../lib/cues";
 
 interface IncidentSequenceProps {
   readonly scenario: ScenarioFixture;
@@ -55,13 +56,76 @@ export function describeBoundary(
       }),
     };
   }
+  if (scenarioId === "PR-02") {
+    return {
+      leftLabel: "Scheduler & active batch",
+      rightLabel: "Shared KV block pool (512 blocks)",
+      exchanges: probe.traceRows.map((row, idx) => {
+        if (probe.id === "kv_block_occupancy" && idx === 0) {
+          return {
+            row,
+            crossesBoundary: true,
+            boundaryNote: "Crosses to KV pool binding without decode headroom or eviction.",
+          };
+        }
+        if (probe.id === "kv_block_occupancy" && idx === 1) {
+          return {
+            row,
+            crossesBoundary: true,
+            boundaryNote: "Holds queued waves behind active batch drain before reusing prefix blocks.",
+          };
+        }
+        return {
+          row,
+          crossesBoundary: row.severity !== "ok",
+          boundaryNote:
+            row.severity === "ok"
+              ? "Stays inside KV block capacity and latency bounds."
+              : `Crosses KV pool or latency bound (${row.actor}, ${row.status}).`,
+        };
+      }),
+    };
+  }
+  if (scenarioId === "PR-03") {
+    return {
+      leftLabel: "Origin server & worker transfer loop",
+      rightLabel: "Cluster egress & node resource limits",
+      exchanges: probe.traceRows.map((row, idx) => {
+        if (probe.id === "origin_nic_egress" && idx === 0) {
+          return {
+            row,
+            crossesBoundary: true,
+            boundaryNote: "Crosses the 2.5x origin egress ceiling with zero peer-to-peer relay.",
+          };
+        }
+        if (probe.id === "origin_nic_egress" && idx === 1) {
+          return {
+            row,
+            crossesBoundary: true,
+            boundaryNote: "Exceeds the 128 KiB per-node RAM bound and leaks retry file descriptors.",
+          };
+        }
+        return {
+          row,
+          crossesBoundary: row.severity !== "ok",
+          boundaryNote:
+            row.severity === "ok"
+              ? "Stays inside cluster bandwidth, memory, and disk verification bounds."
+              : `Crosses cluster transfer or verification bound (${row.actor}, ${row.status}).`,
+        };
+      }),
+    };
+  }
   return {
     leftLabel: "Candidate service / worker",
     rightLabel: "Observed harness & invariant boundary",
     exchanges: probe.traceRows.map((row) => ({
       row,
       crossesBoundary: row.severity !== "ok",
-      boundaryNote: row.summary,
+      boundaryNote:
+        row.severity === "ok"
+          ? "Stays within the observed invariant boundary."
+          : `Crosses invariant boundary (${row.actor}, ${row.status}).`,
     })),
   };
 }
@@ -120,7 +184,12 @@ export function IncidentSequence({ scenario }: IncidentSequenceProps) {
           <p className="panel-subtitle">{probe.description}</p>
         </div>
         <div className="seq-controls" role="group" aria-label="Sequence step navigation">
-          <button type="button" className="btn-secondary mono" disabled={clampedIndex === 0} onClick={() => move(-1)}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-compact mono"
+            disabled={clampedIndex === 0}
+            onClick={() => move(-1)}
+          >
             Previous
           </button>
           <span className="mono seq-counter">
@@ -128,7 +197,7 @@ export function IncidentSequence({ scenario }: IncidentSequenceProps) {
           </span>
           <button
             type="button"
-            className="btn-secondary mono"
+            className="btn btn-secondary btn-compact mono"
             disabled={clampedIndex === exchanges.length - 1}
             onClick={() => move(1)}
           >
@@ -148,12 +217,7 @@ export function IncidentSequence({ scenario }: IncidentSequenceProps) {
       <ol className="seq-steps" aria-label="Recorded incident steps">
         {exchanges.map((item, idx) => {
           const isSelected = idx === clampedIndex;
-          const cueClass =
-            item.row.cue === "PASS"
-              ? "badge-ok"
-              : item.row.cue === "WARN" || item.row.cue === "SLOW" || item.row.cue === "INFO"
-                ? "badge-warn"
-                : "badge-fail";
+          const cueClass = badgeClassForCue(item.row.cue);
           return (
             <li key={item.row.id} className={`seq-step-item${isSelected ? " is-active" : ""}`}>
               <button

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import type { ChartSeries, ScenarioFixture } from "../data/schema";
+import { badgeClassForCue, toneForCue } from "../lib/cues";
 
 interface SliderStyle extends CSSProperties {
   "--slider-progress": string;
@@ -342,9 +343,7 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
         </div>
         <p className="cursor-note">
           {activeMarker ? (
-            <span className={`badge badge-${activeMarker.cue === "WARN" ? "warn" : "fail"} mono`}>
-              {activeMarker.cue}
-            </span>
+            <span className={`badge ${badgeClassForCue(activeMarker.cue)} mono`}>{activeMarker.cue}</span>
           ) : null}{" "}
           {activeMarker ? <strong>{activeMarker.label}. </strong> : null}
           {pointNote}
@@ -468,7 +467,12 @@ export function ReplayChart({ scenario, activeThresholdValue }: ReplayChartProps
             return (
               <g key={`m-${marker.index}`}>
                 <line x1={mx} x2={mx} y1={PAD_TOP} y2={SVG_HEIGHT - PAD_BOTTOM} className="chart-event-line" />
-                <text x={mx} y={PAD_TOP - 8} textAnchor="middle" className="chart-event-cue mono">
+                <text
+                  x={mx}
+                  y={PAD_TOP - 8}
+                  textAnchor="middle"
+                  className={`chart-event-cue chart-event-cue-${toneForCue(marker.cue)} mono`}
+                >
                   {marker.cue}
                 </text>
               </g>

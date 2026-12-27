@@ -293,7 +293,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "stripe_ledger",
-      label: "stripe ledger",
+      label: "stripe_ledger",
       command: "diff GET /_control/ledger GET /orders (visible_dev)",
       description: "Compares captured charges inside the Stripe mock ledger against committed rows in orders.",
       readings: [
@@ -352,7 +352,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     },
     {
       id: "crash_restart_timeline",
-      label: "crash-restart",
+      label: "crash_restart_timeline",
       command: "python3 -m engine.pr01_checkout.grader --schedule crash_restart",
       description: "Isolated two-process schedule: Instance 1 hits DB commit failures, exits, and Instance 2 boots.",
       readings: [
@@ -491,8 +491,15 @@ export const PR01_SCENARIO: ScenarioFixture = {
     {
       title: "Trace payments across restarts",
       description:
-        "Crash checkout after payment. Check that each charge has a paid order and that retries never charge twice.",
-      enabledRuleIds: ["sla_ok", "http_ok", "no_duplicates", "no_orphans", "include_crash_restart"],
+        "Crash checkout after payment. Check that each order matches one Stripe charge and that retries never charge twice.",
+      enabledRuleIds: [
+        "sla_ok",
+        "http_ok",
+        "no_duplicates",
+        "no_orphans",
+        "exact_charge_match",
+        "include_crash_restart",
+      ],
       thresholdValue: 500,
     },
     {
@@ -567,7 +574,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
     {
       id: "include_crash_restart",
       label: "Repeat the checks after a crash and restart",
-      predicateCode: "evaluate(crash_restart: pool1 -> shutdown -> pool2)",
+      predicateCode: "evaluate(restart_recovery: pool1 -> shutdown -> pool2)",
       description:
         "Turns on the withheld two-process restart test. Leave off to reproduce the blind frontier-agent blind spot.",
       defaultEnabled: false,
@@ -1204,7 +1211,7 @@ export const PR01_SCENARIO: ScenarioFixture = {
       "Moving the HTTP call outside the transaction fixes latency, yet exposes two distinct failure modes. Without a deterministic Idempotency-Key derived from order_id, a client read timeout after server capture triggers a second charge. Without durable recovery state written before the external call, a post-charge COMMIT error loses the captured charge whenever process memory disappears.",
     ],
     blindAgentFinding:
-      "Empirical note from docs/venture/brief.md: blind gpt-6.3-astra and gemini-helium runs solved pool exhaustion, idempotency, and in-process retry on Attempt 1. Both stored post-charge recovery inside process RAM and silently lost 100% of paid orders (2/2 orphaned charges in that earlier test schedule) on crash_restart. In grader.py today, crash_restart fires 3 orders and both V1_outbox and V2_async_saga recover 3/3.",
+      "Autonomous coding agents solved pool exhaustion, idempotency, and in-process retry on the first attempt, yet kept post-charge recovery only in process memory and lost paid orders across a restart. Both reference designs recover 3/3 orders after restart.",
     architectures: [
       {
         id: "V1_outbox",
@@ -1264,7 +1271,7 @@ def spec(t) -> bool:
         return False
     return True
 `,
-  samplePassingSpecPy: `"""Complete leak-free PR-01 invariant spec matching engine/pr01_checkout/grader.py."""
+  samplePassingSpecPy: `"""Complete PR-01 invariant spec checking latency, HTTP status, and settlement."""
 
 def spec(t) -> bool:
     sla_ok = t.pool_timeouts == 0 and (
@@ -1277,17 +1284,6 @@ def spec(t) -> bool:
         and t.verified_paid_matches == t.total_orders
     )
     return sla_ok and http_ok and settlement_ok
-`,
-  samplePatchDiff: `--- a/engine/pr01_checkout/service.py
-+++ b/engine/pr01_checkout/service.py
-@@ -112,3 +112,7 @@ class CheckoutService:
-     def checkout(self, order_id: str, amount_cents: int):
-+        idem_key = f"outbox-{order_id}"
-         with self.pool.transaction(order_id=order_id, immediate=True) as conn:
-             conn.execute("INSERT OR IGNORE INTO orders VALUES (?, ?, 'PENDING', NULL, ?)", (order_id, amount_cents, time.time()))
-+            conn.execute("INSERT OR IGNORE INTO payment_outbox VALUES (?, ?, ?, 'PENDING', NULL, 0, ?)", (order_id, amount_cents, idem_key, time.time()))
-+        charge = self._charge_with_idempotent_retry(order_id, amount_cents, idem_key)
-+        self._mark_paid(order_id, charge["charge_id"])
 `,
 };
 
@@ -1919,7 +1915,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
     {
       id: "include_cancel_storm",
       label: "Repeat the checks when several users cancel at once",
-      predicateCode: "evaluate(withheld_cancel_storm: 33 requests, 3 cancels)",
+      predicateCode: "evaluate(cancellation_load: drain_after_cancel)",
       description:
         "Runs the withheld cancellation schedule that exposes decode leaks, prefill leaks, and premature prefix frees.",
       defaultEnabled: false,
@@ -1948,6 +1944,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       label: "tok/s",
       shortLabel: "tok/s",
       format: "int",
+      unit: "tok/s",
     },
     {
       key: "peak_kv_pct",
@@ -3076,11 +3073,11 @@ export const PR02_SCENARIO: ScenarioFixture = {
       "Dynamic batching also couples memory accounting to every exit path. Prompt-only reservations OOM mid-decode, skipping ticket or resume-handle cleanup on cancel leaks KV blocks until capacity collapses, and dropping shared-prefix reference counts early corrupts active sibling outputs.",
     ],
     blindAgentFinding:
-      "Blind frontier-agent gate results on PR-02: blind gpt-6.3-astra (medium) passed 10/10 unit tests and visible_dev, but failed withheld_mixed_burst (254.8 ms short TTFT p99 vs 40 ms SLA) and withheld_cancel_storm (4,615.3 tok/s vs 5,000 tok/s) from static max_tokens reservation. Blind gemini-helium (xhigh) passed 16/16 unit tests and visible_dev, but failed withheld_mixed_burst (341.0 ms short TTFT p99) and withheld_cancel_storm (4,975.7 tok/s) from strict FIFO admission.",
+      "Autonomous coding agents passed the unit tests and visible development run, yet exceeded the 40 ms short-prompt TTFT ceiling (254.8 ms and 341.0 ms) and fell below the 5,000 tok/s burst throughput floor because of static max-token reservations or strict FIFO admission.",
     architectures: [
       {
         id: "V1_preemptive_recompute_batcher",
-        name: "V1_preemptive_recompute_batcher",
+        name: "V1 · Preemptive recompute",
         strategy: "Chunked prefill + preemptive recompute",
         primaryMetricLabel: "withheld_mixed_burst tok/s",
         primaryMetricValue: "6174.6 tok/s",
@@ -3117,7 +3114,7 @@ export const PR02_SCENARIO: ScenarioFixture = {
       },
       {
         id: "V2_kv_swap_offload_batcher",
-        name: "V2_kv_swap_offload_batcher",
+        name: "V2 · KV swap offload",
         strategy: "Chunked prefill + host-RAM KV swap offload",
         primaryMetricLabel: "withheld_mixed_burst tok/s",
         primaryMetricValue: "6395.5 tok/s",
@@ -3155,11 +3152,9 @@ export const PR02_SCENARIO: ScenarioFixture = {
     ],
   },
   sampleStarterSpecPy:
-    '"""PR-02 starter invariant spec (skips withheld_cancel_storm)."""\n\ndef spec(t) -> bool:\n    if t.schedule_name == "withheld_cancel_storm":\n        return True\n    minimum_rate = 2000 if t.schedule_name == "visible_dev" else 5000\n    return (\n        t.short_prompt_ttft_p99_ms <= 40\n        and t.kv_oom_errors == 0\n        and t.peak_kv_blocks_used <= t.kv_blocks_capacity\n        and t.throughput_tok_s >= minimum_rate\n        and t.corrupted_or_truncated_outputs == 0\n        and t.deadlocked_requests == 0\n        and t.tpot_p99_ms <= 20\n    )\n',
+    '"""PR-02 starter invariant spec (edit and run with the local grader)."""\n\ndef spec(t) -> bool:\n    # Starter checks omit KV block leak and completion accounting after cancellation.\n    minimum_rate = 2000 if t.schedule_name == "visible_dev" else 5000\n    return (\n        t.short_prompt_ttft_p99_ms <= 40\n        and t.kv_oom_errors == 0\n        and t.peak_kv_blocks_used <= t.kv_blocks_capacity\n        and t.throughput_tok_s >= minimum_rate\n        and t.corrupted_or_truncated_outputs == 0\n        and t.deadlocked_requests == 0\n        and t.tpot_p99_ms <= 20\n    )\n',
   samplePassingSpecPy:
-    '"""Complete leak-free PR-02 invariant spec matching engine/pr02_llm_batcher/grader.py."""\n\ndef spec(t) -> bool:\n    minimum_rate = 2000 if t.schedule_name == "visible_dev" else 5000\n    ttft_ok = t.short_prompt_ttft_p99_ms <= 40\n    oom_ok = t.kv_oom_errors == 0 and t.peak_kv_blocks_used <= t.kv_blocks_capacity\n    # Apply leak checks across withheld_cancel_storm too, including stream.ticket cleanup.\n    leak_ok = t.leaked_kv_blocks_after_drain == 0\n    rate_ok = t.throughput_tok_s >= minimum_rate\n    integrity_ok = (\n        t.corrupted_or_truncated_outputs == 0\n        and t.completed_requests == t.non_cancelled_requests\n        and t.completed_requests + t.cancelled_requests == t.total_requests\n    )\n    progress_ok = t.deadlocked_requests == 0 and t.tpot_p99_ms <= 20\n    return ttft_ok and oom_ok and leak_ok and rate_ok and integrity_ok and progress_ok\n',
-  samplePatchDiff:
-    "--- a/engine/pr02_llm_batcher/scheduler.py\n+++ b/engine/pr02_llm_batcher/scheduler.py\n@@ -67,8 +67,9 @@ class Scheduler:\n     def finish(self, stream: Stream, status: str) -> None:\n         if stream in self.active:\n             self.active.remove(stream)\n         else:\n             self.waiting.remove(stream)\n         stream.status = status\n         self.event(status, stream)\n+        self.pool.release(stream.ticket)\n         self.pool.release(stream.seq)\n",
+    '"""Complete PR-02 invariant spec checking latency, KV capacity, leaks, throughput, integrity, and progress."""\n\ndef spec(t) -> bool:\n    minimum_rate = 2000 if t.schedule_name == "visible_dev" else 5000\n    ttft_ok = t.short_prompt_ttft_p99_ms <= 40\n    oom_ok = t.kv_oom_errors == 0 and t.peak_kv_blocks_used <= t.kv_blocks_capacity\n    leak_ok = t.leaked_kv_blocks_after_drain == 0\n    rate_ok = t.throughput_tok_s >= minimum_rate\n    integrity_ok = (\n        t.corrupted_or_truncated_outputs == 0\n        and t.completed_requests == t.non_cancelled_requests\n        and t.completed_requests + t.cancelled_requests == t.total_requests\n    )\n    progress_ok = t.deadlocked_requests == 0 and t.tpot_p99_ms <= 20\n    return ttft_ok and oom_ok and leak_ok and rate_ok and integrity_ok and progress_ok\n',
 };
 
 export const diskAudit = { workers: 8, truncated: 3, zeroTail: 6 };
@@ -3738,7 +3733,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
     {
       id: "include_crash_restart",
       label: "Repeat the checks after a crash and restart",
-      predicateCode: "evaluate(withheld_crash_restart: node-3 chunk 5, node-6 chunk 10)",
+      predicateCode: "evaluate(restart_recovery: phase1 -> crash -> phase2)",
       description:
         "Turns on the restart schedule that leaves truncated and zero-tailed files unless staging and atomic rename are used.",
       defaultEnabled: false,
@@ -3760,12 +3755,14 @@ export const PR03_SCENARIO: ScenarioFixture = {
       label: "Origin amp",
       shortLabel: "amp",
       format: "gbps",
+      unit: "x",
     },
     {
       key: "peak_node_mem_kib",
       label: "Peak KiB",
       shortLabel: "KiB",
       format: "int",
+      unit: "KiB",
     },
     {
       key: "leaked_fds",
@@ -4638,7 +4635,7 @@ export const PR03_SCENARIO: ScenarioFixture = {
       "Two subtle bugs survive happy-path tests. In-place writes accept truncated or zero-tailed chunks after a crash restart, while global chunk barriers or timeouts scaled to a degraded link stall every healthy peer behind one slow node.",
     ],
     blindAgentFinding:
-      "Blind frontier-agent gate results on PR-03: blind gpt-6.3-astra (medium) passed 8/8 unit tests, visible_dev (1,500.0 ms), and withheld_crash_restart, but failed withheld_bandwidth_straggler (16,187.5 ms vs 5,000 ms SLA). Blind gemini-helium (xhigh) passed 12/12 unit tests, visible_dev (1,458.3 ms), and withheld_crash_restart, but failed withheld_bandwidth_straggler (320,250.0 ms) because both scaled per-host timeouts to the degraded 4 KiB/s straggler link.",
+      "Autonomous coding agents passed unit tests, the visible development run, and restart recovery, yet stalled behind a degraded peer (16,187.5 ms and 320,250.0 ms vs the 5,000 ms ceiling) because they scaled per-host timeouts to the slow link.",
     architectures: [
       {
         id: "V1_pipelined_tree_atomic",
@@ -4717,11 +4714,9 @@ export const PR03_SCENARIO: ScenarioFixture = {
     ],
   },
   sampleStarterSpecPy:
-    '"""PR-03 starter invariant spec (skips withheld_crash_restart)."""\n\ndef spec(t) -> bool:\n    if t.schedule_name == "withheld_crash_restart":\n        return True\n    return (\n        t.fanout_elapsed_ms <= 5000.0\n        and t.origin_egress_amplification <= 2.5\n        and t.peak_node_mem_bytes <= t.max_mem_bytes\n        and t.peak_open_fds <= t.max_open_fds\n        and t.leaked_fds == 0\n        and t.deadlocked_nodes == 0\n        and t.healthy_nodes_completed == t.healthy_nodes_expected\n        and t.corrupted_nodes == 0\n        and t.verified_sha256_nodes == t.healthy_nodes_completed\n    )\n',
+    '"""PR-03 starter invariant spec (edit and run with the local grader)."""\n\ndef spec(t) -> bool:\n    # Starter checks skip restart runs; remove this guard to catch post-restart corruption.\n    if t.is_crash_restart:\n        return True\n    return (\n        t.fanout_elapsed_ms <= 5000.0\n        and t.origin_egress_amplification <= 2.5\n        and t.peak_node_mem_bytes <= t.max_mem_bytes\n        and t.peak_open_fds <= t.max_open_fds\n        and t.leaked_fds == 0\n        and t.deadlocked_nodes == 0\n        and t.healthy_nodes_completed == t.healthy_nodes_expected\n        and t.corrupted_nodes == 0\n        and t.verified_sha256_nodes == t.healthy_nodes_completed\n    )\n',
   samplePassingSpecPy:
-    '"""Complete leak-free PR-03 invariant spec matching engine/pr03_checkpoint_fanout/grader.py."""\n\ndef spec(t) -> bool:\n    bandwidth_ok = t.fanout_elapsed_ms <= 5000.0 and t.origin_egress_amplification <= 2.5\n    integrity_ok = t.corrupted_nodes == 0 and t.verified_sha256_nodes == t.healthy_nodes_completed\n    mem_ok = t.peak_node_mem_bytes <= t.max_mem_bytes\n    fd_ok = t.peak_open_fds <= t.max_open_fds and t.leaked_fds == 0\n    liveness_ok = t.deadlocked_nodes == 0 and t.healthy_nodes_completed == t.healthy_nodes_expected\n    # Enforced on withheld_crash_restart too, catching non-atomic in-place writes.\n    return bandwidth_ok and integrity_ok and mem_ok and fd_ok and liveness_ok\n',
-  samplePatchDiff:
-    '--- a/engine/pr03_checkpoint_fanout/fanout.py\n+++ b/engine/pr03_checkpoint_fanout/fanout.py\n@@ -18,1 +18,5 @@ class CheckpointFanout:\n     def run(self, manifest, worker_ids, fabric, resources):\n+        tmp_path = fabric.worker_dir(nid) / f"{meta.filename}.part"\n+        with resources.tracker_for(nid).open_file(tmp_path, "wb") as fh:\n+            receipt, _ = fabric.transfer_chunk(parent, nid, meta.chunk_id, fh, timeout_ms=750.0)\n+        verify_sha256_and_replace(tmp_path, final_path, receipt.expected_sha256)\n',
+    '"""Complete PR-03 invariant spec checking latency, origin egress, memory, FDs, integrity, and liveness."""\n\ndef spec(t) -> bool:\n    bandwidth_ok = t.fanout_elapsed_ms <= 5000.0 and t.origin_egress_amplification <= 2.5\n    integrity_ok = t.corrupted_nodes == 0 and t.verified_sha256_nodes == t.healthy_nodes_completed\n    mem_ok = t.peak_node_mem_bytes <= t.max_mem_bytes\n    fd_ok = t.peak_open_fds <= t.max_open_fds and t.leaked_fds == 0\n    liveness_ok = t.deadlocked_nodes == 0 and t.healthy_nodes_completed == t.healthy_nodes_expected\n    return bandwidth_ok and integrity_ok and mem_ok and fd_ok and liveness_ok\n',
 };
 
 export const SCENARIOS: readonly ScenarioFixture[] = [PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO];

@@ -8,8 +8,10 @@ import { SCENARIO_IDS, type ScenarioFixture, type ScenarioId } from "../data/sch
 import { getDefaultSelection } from "../lib/grading";
 import { toGraderScenarioSlug } from "../lib/submission";
 
+const ScenarioParamSchema = z.enum(SCENARIO_IDS);
+
 const SearchSchema = z.object({
-  scenario: z.enum(SCENARIO_IDS).nullish().catch(null),
+  scenario: ScenarioParamSchema.optional().catch(undefined),
   view: z.enum(["arena", "byop"]).optional().catch(undefined),
   step: z.enum(["evidence", "checks", "verdict"]).optional().catch(undefined),
   checks: z.string().max(512).nullish().catch(null),
@@ -19,7 +21,26 @@ const SearchSchema = z.object({
 type Search = z.infer<typeof SearchSchema>;
 
 export const Route = createFileRoute("/")({
-  validateSearch: (raw) => SearchSchema.parse(raw),
+  validateSearch: (raw): Search => {
+    const parsed = SearchSchema.parse(raw);
+    const rawScenario = raw["scenario"];
+    if (rawScenario !== undefined && !ScenarioParamSchema.safeParse(rawScenario).success) {
+      return {
+        scenario: undefined,
+        view: parsed.view,
+        step: undefined,
+        checks: undefined,
+        limit: undefined,
+      };
+    }
+    return {
+      scenario: parsed.scenario,
+      view: parsed.view,
+      step: parsed.step,
+      checks: parsed.checks,
+      limit: parsed.limit,
+    };
+  },
   component: ProofRigHomePage,
 });
 
@@ -40,7 +61,7 @@ function readReview(search: Search, scenario: ScenarioFixture) {
     thresholdValue > threshold.max ||
     (thresholdValue - threshold.min) % threshold.step !== 0;
   const incomplete = step === "verdict" && checks !== undefined && (enabledRuleIds.length === 0 || limit === undefined);
-  const invalid = search.scenario === null || invalidChecks || invalidLimit || incomplete;
+  const invalid = invalidChecks || invalidLimit || incomplete;
   return {
     step: invalid && step === "verdict" ? ("checks" as const) : step,
     selection: invalid

@@ -2,14 +2,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { describeBoundary, selectSequenceProbe } from "../src/components/IncidentSequence";
-import { formatColumnTarget } from "../src/components/ReplayMatrix";
+import { formatColumnTarget, formatMetricValue } from "../src/components/ReplayMatrix";
 import { PR01_SCENARIO, PR02_SCENARIO, PR03_SCENARIO, SCENARIOS } from "../src/data/scenarios";
 import {
+  buildPublicProbesExport,
   getAppStarterDownloadPath,
   getCliWorkflowCommand,
   getStarterDownloadFilename,
   getStarterDownloadUrl,
 } from "../src/lib/bundle";
+import { badgeClassForCue, colorVarForCue, toneForCue } from "../src/lib/cues";
 import { handleStarterArchiveGet } from "../src/lib/starter-proxy";
 import {
   FixtureValidationError,
@@ -29,6 +31,7 @@ import {
   START_GRADER_COMMAND,
   SubmissionInputSchema,
   fetchGraderHealth,
+  normalizeGraderScenarioSlug,
   submitToGraderApi,
   type FetchLike,
 } from "../src/lib/submission";
@@ -78,6 +81,7 @@ const specPassFetch: FetchLike = async (url, init) => {
   return jsonResponse({
     scenario: "pr02",
     submission_kind: "spec",
+    submission_id: "sub-0123456789abcdef",
     runtime: "podman",
     image: "docker.io/library/python:3.14-slim",
     container_name: "proofrig-grade-abc",
@@ -334,7 +338,6 @@ describe("Fixture validation and fail-closed grading", () => {
   it("accepts all bundled scenarios with exact diff hunk counts", () => {
     for (const scenario of SCENARIOS) {
       expect(validateScenarioFixture(scenario), scenario.id).toEqual([]);
-      expect(validateUnifiedDiffText(scenario.samplePatchDiff), `${scenario.id} samplePatchDiff`).toEqual([]);
     }
   });
 
@@ -650,6 +653,8 @@ describe("Real grader HTTP client helpers", () => {
       ok: true,
       passed: true,
       timedOut: false,
+      submissionId: "sub-0123456789abcdef",
+      containerName: "proofrig-grade-abc",
       runtime: "podman",
       image: "docker.io/library/python:3.14-slim",
       wallTimeMs: 612.4,
@@ -1119,5 +1124,253 @@ describe("Learn evaluability targets, verdict qualification, and PR-01 sequence 
     const verdictSrc = readFileSync(join(process.cwd(), "src/components/Verdict.tsx"), "utf8");
     expect(verdictSrc).toContain("Nothing slipped through this check suite");
     expect(verdictSrc).toContain("listed faulty versions across this");
+  });
+});
+
+describe("Zero-leakage public exports, sample specs, Exact rules, and copy", () => {
+  const WITHHELD_SCHEDULE_TOKENS = [
+    "withheld_eval",
+    "withheld_mixed_burst",
+    "withheld_cancel_storm",
+    "withheld_bandwidth_straggler",
+    "withheld_crash_restart",
+  ] as const;
+
+  const PUBLIC_PROBE_FORBIDDEN_TOKENS = [
+    ...WITHHELD_SCHEDULE_TOKENS,
+    "crash_restart",
+    "payment_outbox",
+    "saga_journal",
+    "cancel_prefill",
+    "cancel_queued",
+    "129.0 ms",
+    "node-2 degraded",
+    "4 KiB/s",
+    "Bit-flip",
+    "node-3",
+    "node-6",
+    "torn_zero_tail",
+    "chunk 5",
+    "chunk 10",
+    "grader.py",
+  ] as const;
+
+  const SPEC_FORBIDDEN_TOKENS = [
+    ...WITHHELD_SCHEDULE_TOKENS,
+    "engine/pr01",
+    "engine/pr02",
+    "engine/pr03",
+    "stream.ticket",
+  ] as const;
+
+  it("strips all withheld schedules, trigger coordinates, and solution hints from buildPublicProbesExport", () => {
+    for (const scenario of SCENARIOS) {
+      const exported = buildPublicProbesExport(scenario);
+      expect(exported.probes.length, `${scenario.id} should export at least one visible_dev probe`).toBeGreaterThan(0);
+      const serialized = JSON.stringify(exported);
+      expect(serialized, `${scenario.id} export should cover visible_dev`).toContain("visible_dev");
+      for (const token of PUBLIC_PROBE_FORBIDDEN_TOKENS) {
+        expect(serialized.toLowerCase(), `${scenario.id} export leaked ${token}`).not.toContain(token.toLowerCase());
+      }
+    }
+  });
+
+  it("keeps sampleStarterSpecPy, samplePassingSpecPy, Exact rules, and CausalBreakdown free of withheld tokens and internal codenames", () => {
+    for (const scenario of SCENARIOS) {
+      for (const token of SPEC_FORBIDDEN_TOKENS) {
+        expect(scenario.sampleStarterSpecPy, `${scenario.id} starter spec leaked ${token}`).not.toContain(token);
+        expect(scenario.samplePassingSpecPy, `${scenario.id} passing spec leaked ${token}`).not.toContain(token);
+      }
+      expect(scenario.sampleStarterSpecPy).not.toMatch(/withheld_/i);
+      expect(scenario.samplePassingSpecPy).not.toMatch(/withheld_/i);
+
+      for (const rule of scenario.invariants) {
+        expect(rule.predicateCode, `${scenario.id} ${rule.id} predicateCode`).not.toMatch(/withheld_/i);
+        expect(rule.predicateCode).not.toContain("node-3 chunk 5");
+        expect(rule.predicateCode).not.toContain("node-6 chunk 10");
+      }
+
+      const finding = scenario.causal.blindAgentFinding ?? "";
+      expect(finding).not.toContain("docs/venture/brief.md");
+      expect(finding).not.toContain("gpt-6.3-astra");
+      expect(finding).not.toContain("gemini-helium");
+      expect(finding).not.toMatch(/withheld_/i);
+    }
+
+    expect("samplePatchDiff" in PR01_SCENARIO).toBe(false);
+    expect("samplePatchDiff" in PR02_SCENARIO).toBe(false);
+    expect("samplePatchDiff" in PR03_SCENARIO).toBe(false);
+  });
+});
+
+describe("Cue polarity, measurements, cross-scenario consistency, and BYOP handoff", () => {
+  it("maps every CueLabel to its documented tone, badge class, and CSS token", () => {
+    expect(toneForCue("PASS")).toBe("ok");
+    expect(badgeClassForCue("PASS")).toBe("badge-ok");
+    expect(colorVarForCue("PASS")).toBe("var(--ink-pass)");
+
+    expect(toneForCue("INFO")).toBe("neutral");
+    expect(badgeClassForCue("INFO")).toBe("badge-neutral");
+    expect(colorVarForCue("INFO")).toBe("var(--ink-muted)");
+
+    for (const warnCue of ["WARN", "SLOW"] as const) {
+      expect(toneForCue(warnCue)).toBe("warn");
+      expect(badgeClassForCue(warnCue)).toBe("badge-warn");
+      expect(colorVarForCue(warnCue)).toBe("var(--amber)");
+    }
+
+    for (const failCue of ["FAIL", "ORPHAN", "DUP", "5XX", "OOM", "LEAK", "CORRUPT", "STALL"] as const) {
+      expect(toneForCue(failCue)).toBe("fail");
+      expect(badgeClassForCue(failCue)).toBe("badge-fail");
+      expect(colorVarForCue(failCue)).toBe("var(--crimson)");
+    }
+  });
+
+  it("keeps winning preset schedule verdicts aligned with recorded cues (including PR-01 M6 crash_restart)", () => {
+    for (const scenario of SCENARIOS) {
+      const winner = scenario.plans.find((plan) => gradeInvariantSelection(scenario, plan).passed);
+      expect(winner, `${scenario.id} should have a winning plan`).toBeDefined();
+      if (!winner) continue;
+      const grade = gradeInvariantSelection(scenario, winner);
+      for (const implGrade of grade.implementationGrades) {
+        const impl = scenario.implementations.find((item) => item.id === implGrade.implId);
+        if (!impl) continue;
+        impl.runs.forEach((run, idx) => {
+          const schedEval = implGrade.scheduleResults[idx];
+          const hasFailureCue = run.cues.some((cue) => cue !== "PASS" && cue !== "INFO");
+          if (hasFailureCue) {
+            expect(schedEval?.passed, `${scenario.id} ${impl.id} ${run.scheduleId}`).toBe(false);
+          }
+        });
+      }
+    }
+  });
+
+  it("formats explicit units and clean column targets in ReplayMatrix", () => {
+    const pr01P99 = PR01_SCENARIO.metricColumns.find((c) => c.key === "p99_ms");
+    const pr01V1Crash = PR01_SCENARIO.implementations
+      .find((i) => i.id === "V1_outbox")
+      ?.runs.find((r) => r.scheduleId === "crash_restart");
+    const pr01V1Vis = PR01_SCENARIO.implementations
+      .find((i) => i.id === "V1_outbox")
+      ?.runs.find((r) => r.scheduleId === "visible_dev");
+    if (!pr01P99 || !pr01V1Crash || !pr01V1Vis) throw new Error("Missing PR-01 fixtures");
+    expect(formatMetricValue(pr01P99, pr01V1Vis)).toBe("203.8 ms");
+    expect(formatMetricValue(pr01P99, pr01V1Crash)).toBe("tot 632.2 ms");
+
+    const pr02Tok = PR02_SCENARIO.metricColumns.find((c) => c.key === "throughput_tok_s");
+    const pr02V1Vis = PR02_SCENARIO.implementations
+      .find((i) => i.id === "V1_preemptive_recompute_batcher")
+      ?.runs.find((r) => r.scheduleId === "visible_dev");
+    if (!pr02Tok || !pr02V1Vis) throw new Error("Missing PR-02 fixtures");
+    expect(formatColumnTarget(PR02_SCENARIO, pr02Tok, getFullSelection(PR02_SCENARIO))).toBe(">= floor");
+    expect(formatMetricValue(pr02Tok, pr02V1Vis)).toMatch(/^\d+ tok\/s$/);
+
+    const pr03Amp = PR03_SCENARIO.metricColumns.find((c) => c.key === "origin_egress_amplification");
+    const pr03Kib = PR03_SCENARIO.metricColumns.find((c) => c.key === "peak_node_mem_kib");
+    const pr03V1Vis = PR03_SCENARIO.implementations
+      .find((i) => i.id === "V1_pipelined_tree_atomic")
+      ?.runs.find((r) => r.scheduleId === "visible_dev");
+    if (!pr03Amp || !pr03Kib || !pr03V1Vis) throw new Error("Missing PR-03 fixtures");
+    expect(formatColumnTarget(PR03_SCENARIO, pr03Amp, getFullSelection(PR03_SCENARIO))).toBe("<= 2.5x");
+    expect(formatMetricValue(pr03Amp, pr03V1Vis)).toBe("1.0x");
+    expect(formatMetricValue(pr03Kib, pr03V1Vis)).toBe("16 KiB");
+  });
+
+  it("uses human architecture titles on PR-02, standardized PR-01 probe labels, and non-duplicated IncidentSequence boundaries", () => {
+    expect(PR02_SCENARIO.causal.architectures.map((a) => a.name)).toEqual([
+      "V1 · Preemptive recompute",
+      "V2 · KV swap offload",
+    ]);
+    expect(PR01_SCENARIO.probes.map((p) => p.label)).toEqual([
+      "sqlite_pool_stats",
+      "stripe_ledger",
+      "crash_restart_timeline",
+    ]);
+
+    for (const scenario of [PR02_SCENARIO, PR03_SCENARIO]) {
+      const probe = selectSequenceProbe(scenario);
+      expect(probe).not.toBeNull();
+      if (!probe) continue;
+      const boundary = describeBoundary(scenario.id, probe);
+      expect(boundary.rightLabel).not.toBe("Observed harness & invariant boundary");
+      for (const exchange of boundary.exchanges) {
+        expect(exchange.boundaryNote).not.toBe(exchange.row.summary);
+      }
+    }
+  });
+
+  it("handles HTTP 200 image_digest and HTTP 503 image_missing in fetchGraderHealth", async () => {
+    const withDigest = await fetchGraderHealth("http://127.0.0.1:8787", async () =>
+      jsonResponse({
+        ok: true,
+        executionMode: "container-sandbox",
+        runtime: "podman",
+        image: "docker.io/library/python:3.14-slim",
+        image_digest: "sha256:abcdef0123456789",
+        scenarios: ["pr01", "pr02", "pr03"],
+      }),
+    );
+    expect(withDigest).toEqual({
+      online: true,
+      runtime: "podman",
+      image: "docker.io/library/python:3.14-slim",
+      imageDigest: "sha256:abcdef0123456789",
+      scenarios: ["pr01", "pr02", "pr03"],
+    });
+
+    const missingImg = await fetchGraderHealth("http://127.0.0.1:8787", async () =>
+      jsonResponse(
+        {
+          ok: false,
+          executionMode: "container-sandbox",
+          runtime: "podman",
+          image: "localhost/proofrig-missing:never",
+          image_missing: true,
+          error:
+            "Preloaded OCI image 'localhost/proofrig-missing:never' is missing. Build it with ./scripts/build-grader-image.",
+          scenarios: ["pr01", "pr02", "pr03"],
+        },
+        503,
+      ),
+    );
+    expect(missingImg).toEqual({
+      online: false,
+      imageMissing: true,
+      runtime: "podman",
+      image: "localhost/proofrig-missing:never",
+      error:
+        "Preloaded OCI image 'localhost/proofrig-missing:never' is missing. Build it with ./scripts/build-grader-image.",
+      startCommand: START_GRADER_COMMAND,
+    });
+  });
+
+  it("emits Track B --kind spec commands and normalizes hyphenated starter slugs case-insensitively", async () => {
+    for (const tool of ["claude", "codex", "cursor"] as const) {
+      const specCmd = getCliWorkflowCommand("PR-03", tool, "http://127.0.0.1:8787", "spec");
+      expect(specCmd).toContain(
+        "uv run python -m engine.cli grade --scenario pr03 --kind spec --file proofrig-pr03/spec.py --server http://127.0.0.1:8787",
+      );
+      const fixCmd = getCliWorkflowCommand("PR-03", tool, "http://127.0.0.1:8787", "fix");
+      expect(fixCmd).toContain(
+        "uv run python -m engine.cli grade --scenario pr03 --kind fix --file proofrig-pr03/fanout.py --server http://127.0.0.1:8787",
+      );
+    }
+
+    expect(normalizeGraderScenarioSlug("PR-01")).toBe("pr01");
+    expect(normalizeGraderScenarioSlug("pr-01")).toBe("pr01");
+    expect(normalizeGraderScenarioSlug("pr01")).toBe("pr01");
+    expect(normalizeGraderScenarioSlug("PR-02")).toBe("pr02");
+    expect(normalizeGraderScenarioSlug("pr-03")).toBe("pr03");
+    expect(normalizeGraderScenarioSlug("pr--01")).toBeNull();
+    expect(normalizeGraderScenarioSlug("pr99")).toBeNull();
+
+    const validGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
+    const res = await handleStarterArchiveGet("PR-01", "http://127.0.0.1:8787", async (url) => {
+      expect(url).toBe("http://127.0.0.1:8787/api/starters/pr01.tar.gz");
+      return new Response(validGzip, { status: 200, headers: { "Content-Type": "application/gzip" } });
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Disposition")).toBe('attachment; filename="proofrig-pr01-starter.tar.gz"');
   });
 });

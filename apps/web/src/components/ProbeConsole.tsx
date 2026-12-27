@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import type { ScenarioFixture } from "../data/schema";
+import { badgeClassForCue } from "../lib/cues";
 
 interface ProbeConsoleProps {
   readonly scenario: ScenarioFixture;
@@ -105,7 +106,7 @@ export function ProbeConsole({ scenario }: ProbeConsoleProps) {
                   {reading.value}
                   {reading.unit ? <span className="reading-unit"> {reading.unit}</span> : null}
                 </span>
-                <span className={`badge badge-${reading.severity} mono`}>{reading.cue}</span>
+                <span className={`badge ${badgeClassForCue(reading.cue)} mono`}>{reading.cue}</span>
               </dd>
             </div>
           ))}
@@ -125,7 +126,7 @@ export function ProbeConsole({ scenario }: ProbeConsoleProps) {
                   <span className="trace-time mono">t={row.timeMs} ms</span>
                   <span className="trace-actor mono">{row.actor}</span>
                   <span className="trace-event">{row.event}</span>
-                  <span className={`badge badge-${row.severity} mono`}>{row.cue}</span>
+                  <span className={`badge ${badgeClassForCue(row.cue)} mono`}>{row.cue}</span>
                 </button>
                 {isOpen ? (
                   <div className="trace-evidence tray">

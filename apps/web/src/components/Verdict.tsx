@@ -89,13 +89,13 @@ export function Verdict({ scenario, selection, grade }: VerdictProps) {
         <dl className="score">
           <div>
             <dt>Faulty versions caught</dt>
-            <dd>
+            <dd className="mono">
               {grade.defectsCaught} / {grade.defectsTotal}
             </dd>
           </div>
           <div>
             <dt>Safe fixes accepted</dt>
-            <dd>
+            <dd className="mono">
               {grade.validAccepted} / {grade.validTotal}
             </dd>
           </div>

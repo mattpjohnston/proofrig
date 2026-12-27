@@ -33,7 +33,7 @@ What `launch` enforces:
 - Refuses any non-empty `--run-dir` or non-directory path.
 - Refuses a missing or stale web production build under `apps/web/.cloudflare/output/v1/`.
 - Checks that the API and web ports (both ephemeral by default) are free and distinct, and points the web preview at this run's grader with `PROOFRIG_GRADER_URL`.
-- Writes `$RUN_DIR/state.json` atomically before spawning and updates it with PIDs, PGIDs, session IDs, `/proc/<pid>/stat` start ticks, build SHA-256, and a unique `PROOFRIG_SANDBOX_RUN_ID` before waiting for readiness.
+- Writes `$RUN_DIR/state.json` atomically before spawning and updates it with PIDs, PGIDs, session IDs, `/proc/<pid>/stat` start ticks, build SHA-256, `engine/` file SHA-256 hashes, and a unique `PROOFRIG_SANDBOX_RUN_ID` before waiting for readiness.
 - Waits until `GET /api/health` on the Grader API returns HTTP `200` with `"ok": true`, `GET /` on the web preview returns HTTP `200` containing `ProofRig` and `Would you ship`, both listening sockets are owned by this run's process groups via `/proc/net/tcp{,6}` and `/proc/<pid>/fd`, and `GET /api/starter/pr01` through the web preview returns a valid gzip archive.
 - Stops only the processes and labeled containers it started if startup fails or receives `SIGINT` or `SIGTERM`.
 
@@ -50,6 +50,7 @@ Run this read-only check before driving features and whenever anything looks wro
 `doctor` writes nothing to disk and exits `0` only when every required check passes:
 
 - `build_fresh` and `build_sha_matches` confirm `apps/web/.cloudflare/output/v1/workers/default/bundle/index.js` is newer than web source files and matches the launched SHA-256.
+- `engine_hashes_match` confirms every non-bytecode file under `engine/` still matches the SHA-256 hashes recorded at `launch` so edits to the Python grader cannot go unnoticed while an older process is still running.
 - `api_alive`, `api_port_owned`, and `api_health_ok` confirm the Grader API process started by this run owns its port and reports `"ok": true` across `["pr01", "pr02", "pr03"]`.
 - `web_alive`, `web_port_owned`, and `web_root_ok` confirm the web preview process started by this run owns its port and serves HTTP `200` HTML for ProofRig.
 - `web_starter_proxy_ok` confirms `GET /api/starter/pr01` on the web preview returns HTTP `200` `application/gzip` bytes with gzip header `1f 8b`.
@@ -60,7 +61,7 @@ Read the feature map in [`features/README.md`](./features/README.md) first, then
 
 - **Interactive web browser journeys (`browser`):** drives headless Chromium via the repo's existing `@playwright/test` installation (`apps/web/node_modules/@playwright/test`). Uses accessible roles, labels, and visible text (`click-link`, `click-button`, `check-radio`, `fill-label`, `assert-status`, `download-link`) and fails on any browser `pageerror`.
 - **Existing Playwright E2E suite (`pw`):** runs `apps/web/node_modules/.bin/playwright test` against the run's launched web preview (`PROOFRIG_WEB_EXTERNAL_SERVER=1`, `PROOFRIG_WEB_PORT=<web_port>`), keeping test output inside `$RUN_DIR/scratch/pw-output`.
-- **Main CLI (`cli`):** runs `.venv/bin/python -m engine.cli <args>` (plus `--starter-tests` for `python3 -m unittest discover -s tests -v` in exported starter directories) with `PROOFRIG_SANDBOX_RUN_ID` isolation and assertions on exit code, JSON stdout, text output, and emitted JSONL files.
+- **Main CLI and Wave-2 runners (`cli`):** runs `.venv/bin/python -m engine.cli <args>` (plus `--starter-tests` for exported starter unit tests, `--analyze-release1` for `scripts/analyze_release1.py`, `--smoke-multilingual` for `scripts/smoke-multilingual-oci`, and `--isolated-grade` for out-of-container `engine.sandbox.isolated_verifier`) with `PROOFRIG_SANDBOX_RUN_ID` isolation and assertions on exit code, JSON/JSONL stdout, text output, and emitted scratch files.
 - **HTTP endpoints (`api`):** sends requests to the run's Grader API or web preview, checking HTTP status, JSON fields, byte parity, and gzip tar archive contents and zero-leakage tokens.
 - **Scratch fixtures (`prep`):** creates synthetic Python files or copies scratch directories strictly under `$RUN_DIR/scratch/`.
 

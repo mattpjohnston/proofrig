@@ -414,6 +414,10 @@ test("safe fix cards label reference outcomes when the plan rejects both fixes",
 
 test("the preview sends starter downloads to the grader named by PROOFRIG_GRADER_URL", async ({ request }) => {
   test.skip(process.env["PROOFRIG_WEB_EXTERNAL_SERVER"] === "1", "the external server chooses its own grader");
+  expect(graderPort).toBeDefined();
+  if (graderPort === undefined) {
+    throw new Error("Expected ephemeral graderPort when running managed preview server");
+  }
   const archive = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
   const paths: (string | undefined)[] = [];
   const grader = createServer((req, res) => {

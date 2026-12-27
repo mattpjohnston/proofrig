@@ -27,6 +27,9 @@ _JSONC_TOKEN_RE = re.compile(
 _TRAILING_COMMA_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|,\s*(?=[}\]])',
 )
+_JS_OBJECT_KEY_RE = re.compile(
+    r'("(?:\\.|[^"\\])*")|([\{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*:)',
+)
 _FORBIDDEN_ARCHIVE_PREFIXES = ("tests/", "apps/", "docs/", "scenarios/", "packaging/", "scripts/", "tools/")
 
 
@@ -43,7 +46,10 @@ def _parse_cloudflare_config_ts(path: Path) -> dict[str, Any]:
     if match is None:
         raise AssertionError(f"Could not parse export default object in {path}")
     body = _strip_jsonc(match.group(1))
-    json_ready = re.sub(r"(?m)^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', body)
+    json_ready = _JS_OBJECT_KEY_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else f'{m.group(2)}"{m.group(3)}"{m.group(4)}',
+        body,
+    )
     parsed = json.loads(json_ready)
     if not isinstance(parsed, dict):
         raise AssertionError("cloudflare.config.ts root export must be a mapping")
@@ -166,6 +172,55 @@ class DistributionContractTests(unittest.TestCase):
             font_path = fonts_dir / font_name
             assert font_path.is_file(), f"Missing self-hosted font asset: {font_path}"
             assert font_path.stat().st_size > 0, f"Empty self-hosted font asset: {font_path}"
+
+    def test_parse_cloudflare_config_ts_handles_single_line_nested_settings(self) -> None:
+        sample = """\
+import type { CloudflareConfig } from "cf/config";
+
+// Single-line nested objects, trailing commas, and string colons/commas.
+export default {
+  worker: {
+    name: "proofrig-web-local",
+    compatibilityDate: "2026-12-16",
+    compatibilityFlags: ["nodejs_compat"],
+    entrypoint: "@tanstack/react-start/server-entry",
+    env: {
+      PROOFRIG_GRADER_URL: { type: "secret" }, "QUOTED_KEY": { type: "plain", value: "http://127.0.0.1:8787, fake: 1" }
+    },
+    observability: { enabled: false, headSamplingRate: 1, }, /* inline comment */
+    routes: [{ pattern: "https://example.invalid/*", zoneName: "example.invalid" }],
+  },
+} satisfies CloudflareConfig;
+"""
+        compact_one_line = (
+            'import type { CloudflareConfig } from "cf/config";\n'
+            'export default {worker:{name:"compact",observability:{enabled:true},'
+            'env:{API:{type:"secret"}}}} satisfies CloudflareConfig;\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="proofrig-cf-cfg-") as tmp:
+            cfg_a = Path(tmp) / "cloudflare.config.ts"
+            cfg_a.write_text(sample, encoding="utf-8")
+            parsed_a = _parse_cloudflare_config_ts(cfg_a)
+            assert parsed_a["worker"]["env"]["PROOFRIG_GRADER_URL"] == {"type": "secret"}
+            assert parsed_a["worker"]["env"]["QUOTED_KEY"] == {
+                "type": "plain",
+                "value": "http://127.0.0.1:8787, fake: 1",
+            }
+            assert parsed_a["worker"]["observability"] == {"enabled": False, "headSamplingRate": 1}
+            assert parsed_a["worker"]["routes"] == [
+                {"pattern": "https://example.invalid/*", "zoneName": "example.invalid"}
+            ]
+
+            cfg_b = Path(tmp) / "compact.config.ts"
+            cfg_b.write_text(compact_one_line, encoding="utf-8")
+            parsed_b = _parse_cloudflare_config_ts(cfg_b)
+            assert parsed_b == {
+                "worker": {
+                    "name": "compact",
+                    "observability": {"enabled": True},
+                    "env": {"API": {"type": "secret"}},
+                }
+            }
 
     def test_release_workflow_permissions_triggers_and_gates(self) -> None:
         workflow_path = REPO_ROOT / ".github" / "workflows" / "release.yml"

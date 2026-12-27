@@ -185,7 +185,7 @@ def check_partial_restore() -> None:
 def check_serving_edges() -> None:
     check_partial_restore()
     aged = Offload(KvBlockPool(12))
-    aged.now = aged.max_bypass_ms
+    aged.pool.advance_idle(aged.max_bypass_ms)
     aged.batch_size = 1
     aged.run((request(0, 128, 1), request(1, 32, 1, at=10)))
     assert [seq for _, kind, seq in aged.events if kind == "admit"] == [0, 1]

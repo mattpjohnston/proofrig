@@ -1,6 +1,6 @@
 # Out-of-container isolated verifier and multilingual OCI smoke
 
-ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) executes untrusted Track B `spec.py` submissions (all scenarios) and Track A PR-01 `checkout.py` submissions inside offline OCI containers while keeping reference/mutant grading, fault schedules, Stripe mock, SQLite audits, and SHA-256 provenance seals strictly on the host. The multilingual runner (`engine.sandbox.multilingual` / `scripts/smoke-multilingual-oci`) runs non-Python language suites (Go and POSIX/TAP) inside `--network=none --pull=never` OCI containers with resolved image digests.
+ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) executes untrusted Track B `spec.py` submissions and Track A `fix` submissions across all three scenarios (`pr01`, `pr02`, and `pr03`) inside offline OCI containers while keeping reference/mutant grading, fault schedules, Stripe mock, SQLite audits, KV block pool and virtual clock state, checkpoint origin chunks, and SHA-256 provenance seals strictly on the host. The multilingual runner (`engine.sandbox.multilingual` / `scripts/smoke-multilingual-oci`) runs non-Python language suites (Go and POSIX/TAP) inside `--network=none --pull=never` OCI containers with resolved image digests.
 
 ## Sub-features
 
@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- Out-of-container Track A (`fix`) grading is currently implemented for `pr01`; `pr02` and `pr03` Track A isolated protocols fail closed with `NotImplementedError` rather than falling back to in-container grading.
+- Out-of-container Track A (`fix`) and Track B (`spec`) grading are implemented for all three scenarios (`pr01`, `pr02`, and `pr03`) over host `spc_t` UDS relays. Default CLI, API, and eval runs remain on `in-container` mode unless `isolation_mode="out-of-container"` is selected explicitly.
 - `scripts/smoke-multilingual-oci` requires a local `go` toolchain on `PATH` to compile the static Linux Go test binary before running it inside `docker.io/library/python:3.14-slim`.

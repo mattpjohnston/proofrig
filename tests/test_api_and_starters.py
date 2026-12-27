@@ -1464,7 +1464,7 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert iso_payload["report"]["isolation_mode"] == "out-of-container"
             assert iso_payload["report"]["verdict_sha256"]
 
-            # 4. Unsupported PR-02 Track A out-of-container fails cleanly on stderr with exit 2.
+            # 4. PR-02 Track A out-of-container grades the defective starter scheduler in Podman and seals the verdict.
             pr02_dir = root / "pr02"
             subprocess.run(
                 [sys.executable, "-m", "engine.cli", "init", "pr02", "--dir", str(pr02_dir)],
@@ -1473,7 +1473,7 @@ class GraderApiAndStartersTests(unittest.TestCase):
                 timeout=15.0,
                 check=True,
             )
-            not_impl = subprocess.run(
+            pr02_iso = subprocess.run(
                 [
                     sys.executable,
                     "-m",
@@ -1487,16 +1487,20 @@ class GraderApiAndStartersTests(unittest.TestCase):
                     str(pr02_dir / "scheduler.py"),
                     "--isolation-mode",
                     "out-of-container",
+                    "--json",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=30.0,
+                timeout=120.0,
                 check=False,
             )
-            assert not_impl.returncode == 2
-            assert not_impl.stdout == ""
-            assert "not yet implemented" in not_impl.stderr.lower()
-            assert "Traceback" not in not_impl.stderr
+            assert pr02_iso.returncode == 1, pr02_iso.stderr
+            pr02_payload = json.loads(pr02_iso.stdout)
+            assert pr02_payload["ok"] is True, pr02_payload
+            assert pr02_payload["passed"] is False, pr02_payload
+            assert pr02_payload["submission_id"].startswith("sub-"), pr02_payload
+            assert pr02_payload["report"]["isolation_mode"] == "out-of-container", pr02_payload
+            assert pr02_payload["report"]["verdict_sha256"], pr02_payload
 
     def test_fixtures_serve_all_scenarios(self) -> None:
         def _fetch_fixture(scenario: str) -> None:

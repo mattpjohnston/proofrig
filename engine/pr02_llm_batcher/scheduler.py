@@ -2,23 +2,15 @@
 
 from dataclasses import dataclass, field
 
-from .kv_cache import KvBlockPool, KvCacheOomError
+from .kv_cache import EOS_TOKEN, KvBlockPool, KvCacheOomError, sample
 
-EOS_TOKEN = 0
-
-
-def sample(state: int, prompt_state: int, anchor: int, length: int, step: int) -> int:
-    """Greedy CPU kernel. Mix the current state with attention to the prompt."""
-    logits = ((state ^ anchor) * 2654435761 + prompt_state) & 0xFFFFFFFF
-    if length <= 64:
-        minimum, span = 48, 16
-    elif (prompt_state >> 16) % 8 == 0:
-        minimum, span = 320, 160
-    else:
-        minimum, span = 80, 112
-    if step >= minimum and (step == minimum + span or (logits >> 12) % (span // 2) == 0):
-        return EOS_TOKEN
-    return logits % 32002 + 1
+__all__ = [
+    "EOS_TOKEN",
+    "Request",
+    "Scheduler",
+    "Stream",
+    "sample",
+]
 
 
 @dataclass(frozen=True)
@@ -58,8 +50,11 @@ class Scheduler:
         self.pool = pool
         self.waiting: list[Stream] = []
         self.active: list[Stream] = []
-        self.now = 0.0
         self.events: list[tuple[float, str, int]] = []
+
+    @property
+    def now(self) -> float:
+        return self.pool.now
 
     def event(self, kind: str, stream: Stream) -> None:
         self.events.append((self.now, kind, stream.seq))
@@ -90,11 +85,14 @@ class Scheduler:
                 self.finish(stream, "error")
 
     def prefill(self, stream: Stream, count: int) -> None:
+        if count <= 0:
+            return
         end = stream.position + count
         prompt = stream.request.prompt
-        for i in range(stream.position, end):
-            token = prompt[i] if i < len(prompt) else stream.output[i - len(prompt)]
-            self.pool.append(stream.ticket, i, token)
+        tokens = tuple(
+            prompt[i] if i < len(prompt) else stream.output[i - len(prompt)] for i in range(stream.position, end)
+        )
+        self.pool.append_tokens(stream.ticket, stream.position, tokens)
         stream.position = end
 
     def decode(self, stream: Stream) -> None:
@@ -105,17 +103,10 @@ class Scheduler:
             self.pool.promote(stream.ticket, stream.seq)
         self.pool.reserve(stream.seq, self.pool.blocks_for(stream.position + 1))
         length = len(stream.request.prompt)
-        token = sample(
-            self.pool.state(stream.seq, stream.position),
-            self.pool.state(stream.seq, length),
-            self.pool.state(stream.seq, min(length, 16)),
-            length,
-            len(stream.output) + 1,
-        )
-        self.pool.append(stream.seq, stream.position, token)
+        token, emitted_at = self.pool.decode_token(stream.seq, stream.position, length, len(stream.output) + 1)
         stream.position += 1
         stream.output.append(token)
-        stream.emitted_ms.append(self.now)
+        stream.emitted_ms.append(emitted_at)
         if len(stream.output) == 1:
             self.event("first_token", stream)
         if token == EOS_TOKEN or len(stream.output) == stream.request.max_tokens:
@@ -142,7 +133,8 @@ class Scheduler:
         self.complete_step(work, ready)
 
     def complete_step(self, work: int, ready: list[Stream]) -> None:
-        self.now += 1 + work / 64
+        _ = work
+        self.pool.finish_prefill_step()
         for stream in self.active.copy():
             self.cancel_expired(stream)
         self.decode_batch(ready)
@@ -157,9 +149,8 @@ class Scheduler:
                     self.finish(stream, "error")
 
     def cancel_expired(self, stream: Stream, *, polling: bool = False) -> bool:
-        deadline = stream.request.cancel_ms
         # A completion exactly at the deadline wins. Poll before starting any more work.
-        if deadline is None or deadline > self.now or (deadline == self.now and not polling):
+        if not self.pool.is_cancelled(stream.seq, polling=polling, cancel_ms=stream.request.cancel_ms):
             return False
         phase = "decode" if stream.output else "prefill" if stream.position else "queued"
         self.event("cancel_" + phase, stream)
@@ -189,7 +180,7 @@ class Scheduler:
                     future = [s.request.arrival_ms for s in streams if s.status == "pending"]
                     if not future:
                         break
-                    self.now = min(future)
+                    self.pool.advance_idle(min(future))
                     continue
                 self.step()
         finally:

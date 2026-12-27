@@ -1,6 +1,6 @@
 """Serving policies under test."""
 
-from .kv_cache import KvBlockPool, KvCacheOomError
+from .kv_cache import KvBlockPool, KvCacheOomError, Owner
 from .scheduler import Request, Scheduler, Stream
 
 
@@ -82,34 +82,30 @@ class Recompute(PressureAware):
 class HostSwapPool:
     def __init__(self, capacity: int):
         self.capacity = capacity
-        self.saved: dict[int, list[list[int]]] = {}
+        self.saved: dict[int, tuple[int, int]] = {}
 
     def used(self) -> int:
-        return sum(map(len, self.saved.values()))
+        return sum(count for _, count in self.saved.values())
 
     def save(self, stream: Stream, pool: KvBlockPool) -> int | None:
         if not stream.position:
             return 0
-        blocks = pool.blocks(stream.seq) or pool.blocks(stream.ticket)
+        owner: Owner = stream.seq if pool.allocated(stream.seq) else stream.ticket
         count = pool.blocks_for(stream.position)
         if self.used() + count > self.capacity:
             return None
-        self.saved[stream.seq] = [block.values.copy() for block in blocks[:count]]
+        handle = pool.copy_out_pages(owner, count)
+        self.saved[stream.seq] = (handle, count)
         return count
 
     def restore(self, stream: Stream, pool: KvBlockPool) -> int:
-        values = self.saved.pop(stream.seq)
-        transferred = 0
-        blocks = pool.blocks(stream.ticket)
-        for i, data in enumerate(values):
-            block = blocks[i]
-            # A peer may have advanced farther into this shared block since eviction.
-            filled = min(pool.block_size, stream.position - i * pool.block_size)
-            if not block.ready and filled > 0:
-                block.values[:filled] = data[:filled]
-                block.ready = filled == pool.block_size
-                transferred += 1
-        return transferred
+        handle, _ = self.saved.pop(stream.seq)
+        return pool.copy_in_pages(stream.ticket, handle, stream.position)
+
+    def discard(self, seq: int, pool: KvBlockPool) -> None:
+        entry = self.saved.pop(seq, None)
+        if entry is not None:
+            pool.discard_copied_pages(entry[0])
 
 
 class Offload(Recompute):
@@ -122,27 +118,22 @@ class Offload(Recompute):
         assert self.host.used() == 0
         return streams
 
-    def transfer(self, pages: int) -> None:
-        # 128 KiB of KV per token over a 24 GiB/s link, plus 20 us setup.
-        self.now += 0.02 + 1000 * pages * self.pool.block_size * 128 / (24 * 1024 * 1024)
-
     def evict(self, victim: Stream) -> None:
         saved = self.host.save(victim, self.pool)
         if saved is None:
             super().evict(victim)
             return
         if saved:
-            self.transfer(saved)
             self.event("swap_out", victim)
 
     def start(self, stream: Stream, pages: int) -> None:
         super().start(stream, pages)
         if stream.seq in self.host.saved:
-            self.transfer(self.host.restore(stream, self.pool))
+            self.host.restore(stream, self.pool)
             self.event("swap_in", stream)
 
     def finish(self, stream: Stream, status: str) -> None:
-        self.host.saved.pop(stream.seq, None)
+        self.host.discard(stream.seq, self.pool)
         super().finish(stream, status)
 
 
@@ -205,7 +196,7 @@ class MicroBatch(Recompute):
     def decode_batch(self, ready: list[Stream]) -> None:
         for offset in range(0, len(ready), 2):
             if offset:
-                self.now += 1
+                self.pool.advance_batch()
             super().decode_batch(ready[offset : offset + 2])
 
 

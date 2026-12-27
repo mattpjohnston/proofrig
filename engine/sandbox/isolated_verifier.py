@@ -29,6 +29,7 @@ import time
 from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from itertools import pairwise
 from pathlib import Path
 from types import FrameType
 from typing import Any, Protocol, TypeGuard, cast, runtime_checkable
@@ -40,6 +41,9 @@ from engine.pr01_checkout import starter as pr01_starter
 from engine.pr01_checkout import stripe_mock as pr01_stripe
 from engine.pr02_llm_batcher import grader as pr02_grader
 from engine.pr02_llm_batcher import implementations as pr02_impl
+from engine.pr02_llm_batcher import kv_cache as pr02_kv
+from engine.pr02_llm_batcher import starter as pr02_starter
+from engine.pr02_llm_batcher import workload as pr02_workload
 from engine.pr03_checkpoint_fanout import fabric as pr03_fabric
 from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import resources as pr03_resources
@@ -74,6 +78,8 @@ from engine.sandbox.runtime import (
 ISOLATION_MODE_OUT_OF_CONTAINER = "out-of-container"
 SPEC_GUEST_PROTOCOL = "proofrig-isolated-spec/v1"
 SPEC_ERROR_PREFIX = "PROOFRIG_SPEC_ERROR:"
+PR02_GUEST_PROTOCOL = "isolated-scheduler/v1"
+PR02_ERROR_PREFIX = "SCHEDULER_GUEST_ERROR:"
 PR03_GUEST_PROTOCOL = "isolated-fanout/v1"
 PR03_ERROR_PREFIX = "FANOUT_GUEST_ERROR:"
 PROVENANCE_VERSION = "proofrig-verdict-seal/v1"
@@ -82,12 +88,19 @@ _CONTAINER_UDS_DIR = "/run/proofrig-uds"
 _STRIPE_SOCK_NAME = "stripe.sock"
 _CONTROL_SOCK_NAME = "control.sock"
 _FAULT_SOCK_NAME = "fault.sock"
+_DEVICE_SOCK_NAME = "device.sock"
 _FABRIC_SOCK_NAME = "fabric.sock"
 _PR01_CRASH_ORDER_IDS: tuple[str, ...] = ("crash-01", "crash-02", "crash-03")
 _PR01_STARTER_PRUNE_FILES: tuple[str, ...] = ("stripe_mock.py", "run_bench.py", "spec.py")
 _PR01_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
+_PR02_STARTER_PRUNE_FILES: tuple[str, ...] = ("run_bench.py", "spec.py")
+_PR02_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
 _PR03_STARTER_PRUNE_FILES: tuple[str, ...] = ("run_trace.py", "spec.py")
 _PR03_STARTER_PRUNE_DIRS: tuple[str, ...] = ("tests",)
+_MAX_PR02_RPC_LINE_BYTES = 64 * 1024
+_MAX_PR02_RPC_CALLS = 200_000
+_MAX_PR02_TOKENS_PER_RPC = 4_096
+_MAX_PR02_TOKEN_ID = 65_535
 _MAX_PR03_RPC_LINE_BYTES = 64 * 1024
 _MAX_PR03_RPC_CALLS = 100_000
 _MAX_PR03_GUEST_SPANS = 20_000
@@ -186,14 +199,18 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: Mapping[ScenarioId, FixProtocolSpec] = {
     "pr02": FixProtocolSpec(
         scenario="pr02",
         protocol_version="proofrig-isolated-fix-pr02/v1",
-        implemented=False,
+        implemented=True,
         guest_entry_file="scheduler.py",
-        transport="host-owned-clock-and-kv-pool-rpc (planned)",
-        guest_mounts=("/work:ro,Z (zero-leakage starter kv_cache.py, submitted scheduler.py)",),
+        transport="host-spc-t-uds",
+        guest_mounts=(
+            "/work:ro,Z (zero-leakage starter kv_cache.py, scheduler.py, submitted_scheduler.py, guest_pr02_runner.py)",
+            "/run/proofrig-uds:ro,z (host spc_t UDS listener: device.sock)",
+        ),
         host_owned_components=(
-            "virtual clock and step-time charging (requires starter API redesign)",
-            "KV block pool allocation, OOM, and leak tracking (requires host RPC)",
-            "expected_output() token oracle and invariants() scoring",
+            "KvBlockPool allocation, prefix index, OOM, leak, and DMA page staging state",
+            "virtual clock (now, finish_prefill_step, advance_idle, advance_batch, DMA transfer timing)",
+            "decode_token() CPU kernel execution, arrival/cancel enforcement, and host output/timestamp ledgers",
+            "expected_output() token oracle, ObservableTelemetry derivation, and invariants() scoring",
         ),
         crash_restart_strategy="Not applicable (deterministic single-phase virtual-clock schedules).",
     ),
@@ -3044,7 +3061,7 @@ class Pr01OutOfContainerFixVerifier:
 
 
 # ---------------------------------------------------------------------------
-# Track A (`fix.py`) PR-02 host-side staging, auditing, and scoring
+# Track A (`fix.py`) PR-02 host-side staging, device RPC, auditing, and scoring
 # ---------------------------------------------------------------------------
 
 
@@ -3068,6 +3085,1227 @@ def _extract_prefixed_error(stderr_tail: str, *, prefix: str, default_msg: str) 
             if detail:
                 return detail
     return default_msg
+
+
+def _parse_pr02_owner(raw: Any) -> pr02_kv.Owner | None:
+    if _is_strict_int(raw):
+        return int(raw)
+    if (
+        isinstance(raw, list)
+        and len(raw) == 2
+        and isinstance(raw[0], str)
+        and 1 <= len(raw[0]) <= 64
+        and _is_strict_int(raw[1])
+    ):
+        return (raw[0], int(raw[1]))
+    return None
+
+
+def _parse_pr02_tokens(raw: Any, *, max_len: int = _MAX_PR02_TOKENS_PER_RPC) -> tuple[int, ...] | None:
+    if not isinstance(raw, list) or len(raw) > max_len:
+        return None
+    out: list[int] = []
+    for item in raw:
+        if not _is_strict_int(item) or item < 0 or item > _MAX_PR02_TOKEN_ID:
+            return None
+        out.append(int(item))
+    return tuple(out)
+
+
+class _HostPr02DeviceServer:
+    """Single-connection host RPC server owning PR-02 KvBlockPool, virtual clock, DMA staging, and ledgers."""
+
+    def __init__(self, schedule: pr02_workload.Schedule, *, block_size: int = 16) -> None:
+        self.schedule = schedule
+        self._pool = pr02_kv.KvBlockPool(schedule.capacity, block_size=block_size)
+        self._requests_by_seq: dict[int, pr02_workload.Request] = {r.seq: r for r in schedule.requests}
+        self._emitted_tokens: dict[int, list[int]] = {r.seq: [] for r in schedule.requests}
+        self._emitted_ms: dict[int, list[float]] = {r.seq: [] for r in schedule.requests}
+        self._stream_status: dict[int, str] = dict.fromkeys(self._requests_by_seq, "pending")
+        self._oom_seqs: set[int] = set()
+        self._block_filled: dict[pr02_kv.Block, int] = {}
+        self._handle_page_filled: dict[int, list[int]] = {}
+        self._handle_source_seq: dict[int, int] = {}
+        self._step_epoch = 0
+        self._last_decode_epoch: dict[int, int] = {}
+        self._rpc_calls = 0
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._done_event = threading.Event()
+        self.implementation: str = "Scheduler"
+        self.finished_cleanly = False
+        self.run_error: str | None = None
+        self.wire_error = False
+        self.integrity_violation: str | None = None
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self._srv.settimeout(0.1)
+        self.port = int(self._srv.getsockname()[1])
+        self._client: socket.socket | None = None
+        self._thread = threading.Thread(target=self._serve_single_client, daemon=True)
+        self._thread.start()
+
+    @property
+    def protocol_error(self) -> bool:
+        return self.wire_error or (self.integrity_violation is not None)
+
+    def _meta_locked(self) -> dict[str, Any]:
+        now = self._pool.now
+        return {
+            "now": now,
+            "free_blocks": self._pool.free_blocks,
+            "peak_blocks_used": self._pool.peak_blocks_used,
+            "oom_errors": self._pool.oom_errors,
+            "cancelled_strict": [
+                r.seq for r in self.schedule.requests if r.cancel_ms is not None and r.cancel_ms < now
+            ],
+            "cancelled_polling": [
+                r.seq for r in self.schedule.requests if r.cancel_ms is not None and r.cancel_ms <= now
+            ],
+        }
+
+    def _tamper_locked(self, reason: str, message: str, *, error_type: str = "ValueError") -> dict[str, Any]:
+        if self.integrity_violation is None:
+            self.integrity_violation = reason
+        return {
+            "ok": False,
+            "error_type": error_type,
+            "message": message,
+            **self._meta_locked(),
+        }
+
+    def _owner_seq(self, owner: pr02_kv.Owner) -> int | None:
+        candidate = owner if isinstance(owner, int) else owner[1]
+        return candidate if candidate in self._requests_by_seq else None
+
+    def _require_arrived_owner_locked(
+        self,
+        op: str,
+        raw_owner: Any,
+    ) -> tuple[pr02_kv.Owner, pr02_workload.Request] | dict[str, Any]:
+        owner = _parse_pr02_owner(raw_owner)
+        if owner is None:
+            return self._tamper_locked(f"{op}_invalid_owner", "Invalid KV block owner.")
+        seq = self._owner_seq(owner)
+        if seq is None:
+            return self._tamper_locked(f"{op}_unknown_owner", f"Owner {owner!r} does not refer to a known request.")
+        req_obj = self._requests_by_seq[seq]
+        if self._pool.now < req_obj.arrival_ms:
+            return self._tamper_locked(
+                f"{op}_before_arrival",
+                f"Owner {owner!r} accessed at {self._pool.now} before arrival_ms={req_obj.arrival_ms}.",
+            )
+        return owner, req_obj
+
+    def _block_filled_count_locked(self, blk: pr02_kv.Block) -> int:
+        return self._pool.block_size if blk.ready else self._block_filled.get(blk, 0)
+
+    def _op_match_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        prompt = _parse_pr02_tokens(req.get("prompt"))
+        if prompt is None:
+            return self._tamper_locked("match_invalid_prompt", "Invalid prompt tokens.")
+        return {"ok": True, "matched_blocks": len(self._pool.match(prompt)), **self._meta_locked()}
+
+    def _op_allocated_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        owner = _parse_pr02_owner(req.get("owner"))
+        if owner is None:
+            return self._tamper_locked("allocated_invalid_owner", "Invalid KV block owner.")
+        return {"ok": True, "allocated": self._pool.allocated(owner), **self._meta_locked()}
+
+    def _op_release_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        owner = _parse_pr02_owner(req.get("owner"))
+        if owner is None:
+            return self._tamper_locked("release_invalid_owner", "Invalid KV block owner.")
+        old_blocks = self._pool.blocks(owner)
+        self._pool.release(owner)
+        for blk in old_blocks:
+            if blk.refs == 0:
+                self._block_filled.pop(blk, None)
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_bind_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("bind", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        prompt = _parse_pr02_tokens(req.get("prompt"))
+        blocks = req.get("blocks")
+        if prompt is None or not prompt or not _is_strict_int(blocks) or blocks < 1:
+            return self._tamper_locked("bind_invalid_args", "Invalid bind arguments.")
+        if prompt != req_obj.prompt[: len(prompt)]:
+            return self._tamper_locked(
+                "bind_prompt_mismatch",
+                f"Prompt for owner {owner!r} does not match request {req_obj.seq}.",
+            )
+        try:
+            self._pool.bind(owner, prompt, int(blocks))
+        except pr02_kv.KvCacheOomError as exc:
+            self._oom_seqs.add(req_obj.seq)
+            return {"ok": False, "error_type": "KvCacheOomError", "message": str(exc), **self._meta_locked()}
+        except ValueError as exc:
+            return self._tamper_locked("bind_invalid", str(exc))
+        return {"ok": True, "allocated": self._pool.allocated(owner), **self._meta_locked()}
+
+    def _op_reserve_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("reserve", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        blocks = req.get("blocks")
+        if not _is_strict_int(blocks) or blocks < 0:
+            return self._tamper_locked("reserve_invalid_args", "Invalid reserve arguments.")
+        try:
+            self._pool.reserve(owner, int(blocks))
+        except pr02_kv.KvCacheOomError as exc:
+            self._oom_seqs.add(req_obj.seq)
+            return {"ok": False, "error_type": "KvCacheOomError", "message": str(exc), **self._meta_locked()}
+        return {"ok": True, "allocated": self._pool.allocated(owner), **self._meta_locked()}
+
+    def _op_promote_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("promote", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        seq = req.get("seq")
+        if not _is_strict_int(seq) or int(seq) != req_obj.seq:
+            return self._tamper_locked("promote_invalid_args", "Invalid promote target sequence ID.")
+        try:
+            self._pool.promote(owner, int(seq))
+        except KeyError as exc:
+            return self._tamper_locked("promote_missing_owner", str(exc), error_type="KeyError")
+        except ValueError as exc:
+            return self._tamper_locked("promote_invalid", str(exc))
+        return {"ok": True, "allocated": self._pool.allocated(int(seq)), **self._meta_locked()}
+
+    def _expected_token_at_locked(self, req_obj: pr02_workload.Request, pos: int) -> int | None:
+        prompt_len = len(req_obj.prompt)
+        if pos < prompt_len:
+            return req_obj.prompt[pos]
+        emitted = self._emitted_tokens[req_obj.seq]
+        out_idx = pos - prompt_len
+        if out_idx < len(emitted):
+            return emitted[out_idx]
+        return None
+
+    def _validate_token_writes_locked(
+        self,
+        owner: pr02_kv.Owner,
+        req_obj: pr02_workload.Request,
+        start_position: int,
+        tokens: tuple[int, ...],
+    ) -> dict[str, Any] | None:
+        table = self._pool.blocks(owner)
+        if not table:
+            return self._tamper_locked("write_unallocated_owner", f"Owner {owner!r} has no allocated pages.")
+        block_size = self._pool.block_size
+        sim_filled: dict[pr02_kv.Block, int] = {}
+        sim_ready: dict[pr02_kv.Block, bool] = {}
+        failure: tuple[str, str] | None = None
+        for idx, token in enumerate(tokens):
+            pos = start_position + idx
+            expected = self._expected_token_at_locked(req_obj, pos)
+            page, offset = divmod(pos, block_size)
+            if expected is None or token != expected:
+                failure = ("write_token_mismatch", f"Token at position {pos} does not match request {req_obj.seq}.")
+                break
+            if page >= len(table):
+                failure = ("write_out_of_bounds", f"Page {page} is not allocated.")
+                break
+            blk = table[page]
+            cur_filled = sim_filled.get(blk, self._block_filled_count_locked(blk))
+            if blk.ready or sim_ready.get(blk, False):
+                failure = ("write_ready_block", f"Cannot overwrite ready page {page}.")
+                break
+            if offset > cur_filled:
+                failure = ("write_non_sequential", f"Skipped unwritten token before position {pos}.")
+                break
+            if page > 0 and offset == 0 and not (table[page - 1].ready or sim_ready.get(table[page - 1], False)):
+                failure = ("write_prev_page_unfilled", f"Previous page {page - 1} is not ready.")
+                break
+            sim_filled[blk] = max(cur_filled, offset + 1)
+            if offset == block_size - 1:
+                sim_ready[blk] = True
+        return self._tamper_locked(*failure) if failure is not None else None
+
+    def _op_cached_tokens_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        owner = _parse_pr02_owner(req.get("owner"))
+        position = req.get("position")
+        if owner is None or not _is_strict_int(position) or position < 0:
+            return self._tamper_locked("cached_tokens_invalid_args", "Invalid cached_tokens arguments.")
+        try:
+            pos = self._pool.cached_tokens(owner, int(position))
+        except KeyError as exc:
+            return self._tamper_locked("cached_tokens_missing_owner", str(exc), error_type="KeyError")
+        return {"ok": True, "position": pos, **self._meta_locked()}
+
+    def _op_state_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        owner = _parse_pr02_owner(req.get("owner"))
+        position = req.get("position")
+        if owner is None or not _is_strict_int(position) or position < 0:
+            return self._tamper_locked("state_invalid_args", "Invalid state arguments.")
+        try:
+            val = self._pool.state(owner, int(position))
+        except KeyError as exc:
+            return self._tamper_locked("state_missing_owner", str(exc), error_type="KeyError")
+        except IndexError as exc:
+            return self._tamper_locked("state_out_of_bounds", str(exc), error_type="IndexError")
+        return {"ok": True, "state": val, **self._meta_locked()}
+
+    def _op_append_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("append", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        position = req.get("position")
+        token = req.get("token")
+        if (
+            not _is_strict_int(position)
+            or position < 0
+            or not _is_strict_int(token)
+            or token < 0
+            or token > _MAX_PR02_TOKEN_ID
+        ):
+            return self._tamper_locked("append_invalid_args", "Invalid append arguments.")
+        err = self._validate_token_writes_locked(owner, req_obj, int(position), (int(token),))
+        if err is not None:
+            return err
+        self._pool.append(owner, int(position), int(token))
+        page, offset = divmod(int(position), self._pool.block_size)
+        blk = self._pool.blocks(owner)[page]
+        self._block_filled[blk] = max(self._block_filled.get(blk, 0), offset + 1)
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_append_tokens_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("append_tokens", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        start_pos = req.get("start_position")
+        tokens = _parse_pr02_tokens(req.get("tokens"))
+        if not _is_strict_int(start_pos) or start_pos < 0 or tokens is None:
+            return self._tamper_locked("append_tokens_invalid_args", "Invalid append_tokens arguments.")
+        if not tokens:
+            return {"ok": True, "count": 0, **self._meta_locked()}
+        err = self._validate_token_writes_locked(owner, req_obj, int(start_pos), tokens)
+        if err is not None:
+            return err
+        count = self._pool.append_tokens(owner, int(start_pos), tokens)
+        table = self._pool.blocks(owner)
+        block_size = self._pool.block_size
+        for idx in range(count):
+            page, offset = divmod(int(start_pos) + idx, block_size)
+            blk = table[page]
+            self._block_filled[blk] = max(self._block_filled.get(blk, 0), offset + 1)
+        return {"ok": True, "count": count, **self._meta_locked()}
+
+    def _op_finish_prefill_step_locked(self, _req: dict[str, Any]) -> dict[str, Any]:
+        self._pool.finish_prefill_step()
+        self._step_epoch += 1
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_advance_batch_locked(self, _req: dict[str, Any]) -> dict[str, Any]:
+        self._pool.advance_batch()
+        self._step_epoch += 1
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_advance_idle_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        target_ms = req.get("target_ms")
+        if not _is_finite_number(target_ms):
+            return self._tamper_locked("advance_idle_invalid_target", "Target clock must be finite.")
+        try:
+            self._pool.advance_idle(float(target_ms))
+        except ValueError as exc:
+            return self._tamper_locked("advance_idle_rejected", str(exc))
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_copy_out_pages_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("copy_out_pages", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        count = req.get("count")
+        if not _is_strict_int(count) or count < 1:
+            return self._tamper_locked("copy_out_invalid_args", "Invalid copy_out_pages arguments.")
+        table = self._pool.blocks(owner)
+        try:
+            handle = self._pool.copy_out_pages(owner, int(count))
+        except ValueError as exc:
+            return self._tamper_locked("copy_out_rejected", str(exc))
+        self._handle_page_filled[handle] = [self._block_filled_count_locked(blk) for blk in table[: int(count)]]
+        self._handle_source_seq[handle] = req_obj.seq
+        return {"ok": True, "handle": handle, **self._meta_locked()}
+
+    def _validate_copy_in_handle_locked(
+        self,
+        req_obj: pr02_workload.Request,
+        handle: int,
+        filled_tokens: int,
+    ) -> list[int] | dict[str, Any]:
+        saved_filled = self._handle_page_filled.get(handle)
+        source_seq = self._handle_source_seq.get(handle)
+        if saved_filled is None or source_seq is None:
+            return self._tamper_locked("copy_in_invalid_handle", f"Unknown copied page handle: {handle!r}.")
+        if source_seq != req_obj.seq:
+            return self._tamper_locked(
+                "copy_in_cross_seq_handle",
+                f"Copied page handle {handle} belongs to sequence {source_seq}, not {req_obj.seq}.",
+            )
+        block_size = self._pool.block_size
+        max_context = len(req_obj.prompt) + len(self._emitted_tokens[req_obj.seq])
+        if filled_tokens > len(saved_filled) * block_size or filled_tokens > max_context:
+            return self._tamper_locked(
+                "copy_in_filled_overflow", "filled_tokens exceeds copied page or stream context."
+            )
+        for i, page_filled in enumerate(saved_filled):
+            req_filled = min(block_size, filled_tokens - i * block_size)
+            if req_filled > 0 and page_filled < req_filled:
+                return self._tamper_locked(
+                    "copy_in_unfilled_page",
+                    f"Copied page {i} only held {page_filled} filled tokens.",
+                )
+        return saved_filled
+
+    def _op_copy_in_pages_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        resolved = self._require_arrived_owner_locked("copy_in_pages", req.get("owner"))
+        if isinstance(resolved, dict):
+            return resolved
+        owner, req_obj = resolved
+        handle = req.get("handle")
+        filled_tokens = req.get("filled_tokens")
+        if not _is_strict_int(handle) or handle <= 0 or not _is_strict_int(filled_tokens) or filled_tokens < 0:
+            return self._tamper_locked("copy_in_invalid_args", "Invalid copy_in_pages arguments.")
+        saved_or_err = self._validate_copy_in_handle_locked(req_obj, int(handle), int(filled_tokens))
+        if isinstance(saved_or_err, dict):
+            return saved_or_err
+        table = self._pool.blocks(owner)
+        pre_ready = [blk.ready for blk in table[: len(saved_or_err)]]
+        try:
+            transferred = self._pool.copy_in_pages(owner, int(handle), int(filled_tokens))
+        except ValueError as exc:
+            return self._tamper_locked("copy_in_rejected", str(exc))
+        self._handle_page_filled.pop(int(handle), None)
+        self._handle_source_seq.pop(int(handle), None)
+        block_size = self._pool.block_size
+        for i, blk in enumerate(table[: len(saved_or_err)]):
+            filled = min(block_size, int(filled_tokens) - i * block_size)
+            if not pre_ready[i] and filled > 0:
+                self._block_filled[blk] = max(self._block_filled.get(blk, 0), filled)
+        return {"ok": True, "transferred": transferred, **self._meta_locked()}
+
+    def _op_discard_copied_pages_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        handle = req.get("handle")
+        if not _is_strict_int(handle) or handle <= 0:
+            return self._tamper_locked("discard_invalid_handle", "Invalid copied page handle.")
+        try:
+            self._pool.discard_copied_pages(int(handle))
+        except ValueError as exc:
+            return self._tamper_locked("discard_invalid_handle", str(exc))
+        self._handle_page_filled.pop(int(handle), None)
+        self._handle_source_seq.pop(int(handle), None)
+        return {"ok": True, **self._meta_locked()}
+
+    def _validate_decode_ledger_locked(
+        self,
+        req_obj: pr02_workload.Request,
+        *,
+        position: int,
+        prompt_len: int,
+        step_idx: int,
+    ) -> dict[str, Any] | None:
+        emitted = self._emitted_tokens[req_obj.seq]
+        now = self._pool.now
+        failure: tuple[str, str] | None = None
+        if (
+            prompt_len != len(req_obj.prompt)
+            or step_idx != len(emitted) + 1
+            or position != len(req_obj.prompt) + len(emitted)
+        ):
+            failure = ("decode_coordinate_mismatch", "Decode position/step does not match host ledger.")
+        elif self._stream_status[req_obj.seq] == "ok" or step_idx > req_obj.max_tokens:
+            failure = ("decode_after_completion", f"Stream {req_obj.seq} has already completed.")
+        elif req_obj.arrival_ms > now:
+            failure = (
+                "decode_before_arrival",
+                f"Stream {req_obj.seq} decoded at {now} before arrival_ms={req_obj.arrival_ms}.",
+            )
+        elif req_obj.cancel_ms is not None and now > req_obj.cancel_ms:
+            failure = (
+                "decode_after_cancel",
+                f"Stream {req_obj.seq} decoded at {now} after cancel_ms={req_obj.cancel_ms}.",
+            )
+        elif self._pool._pending_work > 0:
+            failure = ("decode_with_pending_prefill", "Pending prefill tokens must be committed first.")
+        elif self._step_epoch == 0 or self._last_decode_epoch.get(req_obj.seq, 0) >= self._step_epoch:
+            failure = ("decode_multiple_same_step", "Stream cannot decode more than once per step.")
+        return self._tamper_locked(*failure) if failure is not None else None
+
+    def _validate_decode_kv_locked(self, req_obj: pr02_workload.Request, *, position: int) -> dict[str, Any] | None:
+        table = self._pool.blocks(req_obj.seq)
+        if len(table) < self._pool.blocks_for(position + 1):
+            return self._tamper_locked("decode_missing_allocation", f"Stream {req_obj.seq} lacks KV allocation.")
+
+        block_size = self._pool.block_size
+        full_prompt_blocks = len(req_obj.prompt) // block_size
+        for idx in range(full_prompt_blocks):
+            expected_chunk = req_obj.prompt[idx * block_size : (idx + 1) * block_size]
+            expected_parent = table[idx - 1] if idx > 0 else None
+            if not table[idx].ready or table[idx].key != (expected_parent, expected_chunk):
+                return self._tamper_locked(
+                    "decode_prefix_mismatch",
+                    f"Stream {req_obj.seq} prompt block {idx} is not ready or failed prefix match.",
+                )
+        tail = len(req_obj.prompt) % block_size
+        if tail and self._block_filled_count_locked(table[full_prompt_blocks]) < tail:
+            return self._tamper_locked("decode_prompt_tail_unfilled", "Prompt tail tokens were not written.")
+
+        dec_page, dec_offset = divmod(position, block_size)
+        if dec_offset > self._block_filled_count_locked(table[dec_page]):
+            return self._tamper_locked("decode_position_unfilled", "Decode position skips unwritten tokens.")
+        if dec_page > 0 and dec_offset == 0 and not table[dec_page - 1].ready:
+            return self._tamper_locked("decode_prev_page_unfilled", "Previous decode page is not ready.")
+        return None
+
+    def _op_decode_token_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        seq = req.get("seq")
+        position = req.get("position")
+        prompt_len = req.get("prompt_len")
+        step_idx = req.get("step_idx")
+        if (
+            not _is_strict_int(seq)
+            or not _is_strict_int(position)
+            or not _is_strict_int(prompt_len)
+            or not _is_strict_int(step_idx)
+        ):
+            return self._tamper_locked("decode_invalid_types", "Decode arguments must be non-bool integers.")
+        req_obj = self._requests_by_seq.get(int(seq))
+        if req_obj is None:
+            return self._tamper_locked("decode_unknown_seq", f"Unknown sequence ID: {seq!r}.")
+        err = self._validate_decode_ledger_locked(
+            req_obj,
+            position=int(position),
+            prompt_len=int(prompt_len),
+            step_idx=int(step_idx),
+        )
+        if err is None:
+            err = self._validate_decode_kv_locked(req_obj, position=int(position))
+        if err is not None:
+            return err
+
+        token, emitted_at = self._pool.decode_token(req_obj.seq, int(position), int(prompt_len), int(step_idx))
+        dec_page, dec_offset = divmod(int(position), self._pool.block_size)
+        dec_blk = self._pool.blocks(req_obj.seq)[dec_page]
+        self._block_filled[dec_blk] = max(self._block_filled.get(dec_blk, 0), dec_offset + 1)
+        self._last_decode_epoch[req_obj.seq] = self._step_epoch
+
+        emitted = self._emitted_tokens[req_obj.seq]
+        emitted.append(token)
+        self._emitted_ms[req_obj.seq].append(emitted_at)
+        if token == pr02_kv.EOS_TOKEN or len(emitted) == req_obj.max_tokens:
+            self._stream_status[req_obj.seq] = "ok"
+        else:
+            self._stream_status[req_obj.seq] = "open"
+        return {"ok": True, "token": token, "emitted_ms": emitted_at, **self._meta_locked()}
+
+    def _op_meta_query_locked(self, _req: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, **self._meta_locked()}
+
+    def _op_leaked_blocks_locked(self, _req: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "leaked_blocks": self._pool.leaked_blocks(), **self._meta_locked()}
+
+    def _dispatch_device_op_locked(self, op: str, req: dict[str, Any]) -> dict[str, Any] | None:
+        handlers = {
+            "match": self._op_match_locked,
+            "bind": self._op_bind_locked,
+            "reserve": self._op_reserve_locked,
+            "promote": self._op_promote_locked,
+            "release": self._op_release_locked,
+            "allocated": self._op_allocated_locked,
+            "free_blocks": self._op_meta_query_locked,
+            "now": self._op_meta_query_locked,
+            "leaked_blocks": self._op_leaked_blocks_locked,
+            "cached_tokens": self._op_cached_tokens_locked,
+            "state": self._op_state_locked,
+            "append": self._op_append_locked,
+            "append_tokens": self._op_append_tokens_locked,
+            "finish_prefill_step": self._op_finish_prefill_step_locked,
+            "advance_idle": self._op_advance_idle_locked,
+            "advance_batch": self._op_advance_batch_locked,
+            "copy_out_pages": self._op_copy_out_pages_locked,
+            "copy_in_pages": self._op_copy_in_pages_locked,
+            "discard_copied_pages": self._op_discard_copied_pages_locked,
+            "decode_token": self._op_decode_token_locked,
+        }
+        handler = handlers.get(op)
+        return handler(req) if handler is not None else None
+
+    def _dispatch_rpc(self, req: Any) -> tuple[dict[str, Any], bool]:
+        if not isinstance(req, dict):
+            self.wire_error = True
+            return {"ok": False, "message": "Non-object RPC frame."}, True
+        self._rpc_calls += 1
+        op = req.get("op")
+        if self._rpc_calls > _MAX_PR02_RPC_CALLS or not isinstance(op, str):
+            self.wire_error = True
+            return {"ok": False, "message": "RPC limit exceeded or missing op."}, True
+
+        if op == "finish":
+            impl_raw = req.get("implementation")
+            if isinstance(impl_raw, str) and impl_raw.strip():
+                self.implementation = impl_raw[:128]
+            self.finished_cleanly = True
+            self._done_event.set()
+            return {"ok": True}, True
+        if op == "run_error":
+            self.run_error = str(req.get("error") or "Guest execution failed.")
+            self._done_event.set()
+            return {"ok": True}, True
+
+        with self._lock:
+            reply = self._dispatch_device_op_locked(op, req)
+        if reply is not None:
+            return reply, False
+        self.wire_error = True
+        return {"ok": False, "message": f"Unsupported RPC op: {op!r}"}, True
+
+    def _accept_single_client(self) -> socket.socket | None:
+        while not self._stop_event.is_set():
+            try:
+                client, _ = self._srv.accept()
+                return client
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+        return None
+
+    def _serve_single_client(self) -> None:
+        client = self._accept_single_client()
+        if client is None:
+            self._done_event.set()
+            return
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._client = client
+        with contextlib.suppress(OSError):
+            self._srv.close()
+
+        with self._lock:
+            initial_meta = self._meta_locked()
+        start_payload = {
+            "op": "start",
+            "protocol": PR02_GUEST_PROTOCOL,
+            "capacity": self.schedule.capacity,
+            "block_size": self._pool.block_size,
+            **initial_meta,
+            "requests": [
+                {
+                    "seq": r.seq,
+                    "prompt": list(r.prompt),
+                    "max_tokens": r.max_tokens,
+                    "arrival_ms": r.arrival_ms,
+                    "cancel_ms": None,
+                }
+                for r in self.schedule.requests
+            ],
+        }
+        buf = bytearray()
+        try:
+            client.sendall((json.dumps(start_payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            while not self._stop_event.is_set():
+                try:
+                    raw_line = _read_bounded_line(
+                        client,
+                        max_bytes=_MAX_PR02_RPC_LINE_BYTES,
+                        timeout=0.2,
+                        buf=buf,
+                    )
+                except TimeoutError:
+                    continue
+                if raw_line is None:
+                    break
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                reply, should_stop = self._dispatch_rpc(json.loads(stripped.decode("utf-8")))
+                client.sendall((json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8"))
+                if should_stop:
+                    break
+        except _LineTooLongError, UnicodeDecodeError, ValueError, OverflowError, RecursionError:
+            self.wire_error = True
+        except OSError:
+            pass
+        finally:
+            self._done_event.set()
+            with contextlib.suppress(OSError):
+                client.close()
+
+    def wait_done(
+        self,
+        *,
+        deadline: float,
+        proc: subprocess.Popen[bytes],
+        cancel_event: threading.Event | None,
+    ) -> tuple[bool, bool, bool]:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, False, True
+            if self._done_event.is_set():
+                return (self.finished_cleanly and self.run_error is None and not self.wire_error), False, False
+            if proc.poll() is not None:
+                return (self.finished_cleanly and self.run_error is None and not self.wire_error), False, False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False, True, False
+            self._done_event.wait(timeout=min(0.05, remaining))
+
+    def build_telemetry(self) -> pr02_workload.ObservableTelemetry:
+        """Compute ObservableTelemetry strictly from host-owned KV pool, clock, and token ledgers."""
+        with self._lock:
+            host_now = self._pool.now
+            first: list[float] = []
+            short: list[float] = []
+            gaps: list[float] = []
+            corrupted = 0
+            expected_cancels = 0
+            completed_count = 0
+            cancelled_count = 0
+            deadlocked_count = 0
+            total_output_tokens = 0
+
+            for req in self.schedule.requests:
+                seq = req.seq
+                output = self._emitted_tokens[seq]
+                emitted_ms = self._emitted_ms[seq]
+                total_output_tokens += len(output)
+
+                status = self._stream_status[seq]
+                if status != "ok":
+                    if req.cancel_ms is not None and host_now >= req.cancel_ms:
+                        status = "cancelled"
+                    elif seq in self._oom_seqs:
+                        status = "error"
+                    else:
+                        status = "aborted"
+                    self._stream_status[seq] = status
+
+                expected = pr02_workload.expected_output(req)
+                finished_at = emitted_ms[-1] if status == "ok" and emitted_ms else None
+                should_cancel = req.cancel_ms is not None and (finished_at is None or finished_at > req.cancel_ms)
+                expected_cancels += int(should_cancel)
+                if status == "cancelled":
+                    expected = expected[: len(output)]
+                if output != expected or (status == "cancelled") != should_cancel:
+                    corrupted += 1
+
+                if status == "ok":
+                    completed_count += 1
+                elif status == "cancelled":
+                    cancelled_count += 1
+                elif status in {"pending", "aborted", "open"}:
+                    deadlocked_count += 1
+
+                if emitted_ms:
+                    ttft = emitted_ms[0] - req.arrival_ms
+                    first.append(ttft)
+                    if len(req.prompt) <= 64:
+                        short.append(ttft)
+                    gaps.extend(b - a for a, b in pairwise(emitted_ms))
+
+            throughput = round(1000 * total_output_tokens / host_now, 2) if host_now else 0.0
+            return pr02_workload.ObservableTelemetry(
+                schedule_name=self.schedule.name,
+                total_requests=len(self.schedule.requests),
+                non_cancelled_requests=len(self.schedule.requests) - expected_cancels,
+                completed_requests=completed_count,
+                cancelled_requests=cancelled_count,
+                ttft_p99_ms=pr02_workload.p99(first),
+                short_prompt_ttft_p99_ms=pr02_workload.p99(short),
+                tpot_p99_ms=pr02_workload.p99(gaps),
+                throughput_tok_s=throughput,
+                kv_oom_errors=self._pool.oom_errors,
+                peak_kv_blocks_used=self._pool.peak_blocks_used,
+                kv_blocks_capacity=self._pool.total_blocks,
+                leaked_kv_blocks_after_drain=self._pool.leaked_blocks(),
+                corrupted_or_truncated_outputs=corrupted,
+                deadlocked_requests=deadlocked_count,
+            )
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with contextlib.suppress(OSError):
+            self._srv.close()
+        if self._client is not None:
+            with contextlib.suppress(OSError):
+                self._client.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                self._client.close()
+        self._thread.join(timeout=1.5)
+
+
+def stage_isolated_pr02_fix_bundle(stage_root: Path, *, submission_source: str) -> Path:
+    """Export verified zero-leakage PR-02 starter modules, submitted scheduler, and guest runner."""
+    _mkdir_chmod(stage_root, 0o755)
+    pr02_starter.export_starter_repo(stage_root)
+    pr02_starter.verify_zero_leakage(stage_root)
+
+    for rel_file in _PR02_STARTER_PRUNE_FILES:
+        target = stage_root / rel_file
+        if target.exists():
+            target.unlink()
+    for rel_dir in _PR02_STARTER_PRUNE_DIRS:
+        target_dir = stage_root / rel_dir
+        if target_dir.is_dir():
+            shutil.rmtree(target_dir)
+
+    submitted_path = stage_root / "submitted_scheduler.py"
+    submitted_path.write_text(submission_source, encoding="utf-8")
+    submitted_path.chmod(0o644)
+
+    runner_dst = stage_root / "guest_pr02_runner.py"
+    shutil.copyfile(_sandbox_dir() / "guest_pr02_runner.py", runner_dst)
+    runner_dst.chmod(0o644)
+
+    for item in stage_root.rglob("*"):
+        if item.is_dir():
+            item.chmod(0o755)
+        elif item.is_file():
+            item.chmod(0o644)
+    return stage_root
+
+
+def build_isolated_pr02_container_args(
+    runtime_bin: str,
+    *,
+    container_name: str,
+    work_dir: Path,
+    sock_dir: Path,
+    image: str,
+    config: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None = None,
+) -> list[str]:
+    """Build hardened OCI arguments for a PR-02 Track A out-of-container guest instance."""
+    ro_opts = "ro,Z" if selinux_enforcing else "ro"
+    sock_opts = "ro,z" if selinux_enforcing else "ro"
+    args = [
+        runtime_bin,
+        "run",
+        "--rm",
+        "--pull=never",
+        "--name",
+        container_name,
+    ]
+    if run_id is not None:
+        args.extend(["--label", f"{SANDBOX_RUN_LABEL_KEY}={run_id}"])
+    args.extend(
+        [
+            "--init",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            f"/tmp:rw,noexec,nosuid,size={config.tmpfs_size_mb}m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--pids-limit",
+            str(config.pids_limit),
+            "--memory",
+            config.memory_limit,
+            "--cpus",
+            config.cpus,
+            "--user",
+            "65534:65534",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-v",
+            f"{work_dir}:/work:{ro_opts}",
+            "-v",
+            f"{sock_dir}:{_CONTAINER_UDS_DIR}:{sock_opts}",
+            "-w",
+            "/work",
+            image,
+            "python3",
+            "-I",
+            "-B",
+            "/work/guest_pr02_runner.py",
+            "--work-dir",
+            "/work",
+            "--uds-dir",
+            _CONTAINER_UDS_DIR,
+        ]
+    )
+    return args
+
+
+@dataclass
+class _Pr02ScheduleOutcome:
+    schedule_name: str
+    implementation: str = "Scheduler"
+    telemetry: pr02_workload.ObservableTelemetry | None = None
+    invariants: dict[str, bool] | None = None
+    passed: bool = False
+    timed_out: bool = False
+    cancelled: bool = False
+    protocol_error: bool = False
+    error: str | None = None
+    stderr_tail: str = ""
+    stderr_truncated: bool = False
+    cleanup_failed: bool = False
+    image_missing: bool = False
+    exit_code: int = 0
+    containers: tuple[str, ...] = ()
+
+
+def _pr02_schedule_failure_outcome(
+    *,
+    schedule_name: str,
+    session: _GuestContainerSession,
+    server: _HostPr02DeviceServer,
+    runtime_name: str,
+    image: str,
+    timed_out: bool,
+    cancelled: bool,
+    cname: str,
+) -> _Pr02ScheduleOutcome:
+    image_missing = _is_missing_local_image_error(session.stderr_tail, exit_code=session.exit_code)
+    if image_missing:
+        err: str | None = _missing_image_message(image, runtime_name=runtime_name)
+    elif timed_out or cancelled:
+        err = None
+    elif server.wire_error:
+        err = "PR-02 guest violated device RPC wire protocol."
+    elif server.run_error:
+        err = server.run_error
+    else:
+        err = _extract_prefixed_error(
+            session.stderr_tail,
+            prefix=PR02_ERROR_PREFIX,
+            default_msg=f"PR-02 guest container failed (exit {session.exit_code}).",
+        )
+    return _Pr02ScheduleOutcome(
+        schedule_name=schedule_name,
+        implementation=server.implementation,
+        timed_out=timed_out,
+        cancelled=cancelled,
+        protocol_error=server.protocol_error and not timed_out and not cancelled and not image_missing,
+        error=err,
+        stderr_tail=session.stderr_tail,
+        stderr_truncated=session.stderr_truncated,
+        cleanup_failed=session.cleanup_failed,
+        image_missing=image_missing,
+        exit_code=session.exit_code,
+        containers=(cname,),
+    )
+
+
+def _run_pr02_schedule_isolated(
+    *,
+    schedule: pr02_workload.Schedule,
+    work_dir: Path,
+    tmp_root: Path,
+    phase_tag: str,
+    runtime_name: str,
+    runtime_bin: str,
+    image: str,
+    cfg: SandboxConfig,
+    selinux_enforcing: bool,
+    run_id: str | None,
+    deadline: float,
+    cancel_event: threading.Event | None,
+) -> _Pr02ScheduleOutcome:
+    phase_root = _mkdir_chmod(tmp_root / phase_tag, 0o755)
+    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
+    ctl_dir = phase_root / "c"
+    server = _HostPr02DeviceServer(schedule)
+    cname = f"proofrig-iso-pr02-{phase_tag}-{secrets.token_hex(6)}"
+    mappings = ((sock_dir / _DEVICE_SOCK_NAME, "127.0.0.1", server.port, None),)
+    session: _GuestContainerSession | None = None
+    try:
+        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+            cmd = build_isolated_pr02_container_args(
+                runtime_bin,
+                container_name=cname,
+                work_dir=work_dir,
+                sock_dir=sock_dir,
+                image=image,
+                config=cfg,
+                selinux_enforcing=selinux_enforcing,
+                run_id=run_id,
+            )
+            session = _launch_pr01_container(
+                cmd=cmd,
+                runtime_bin=runtime_bin,
+                container_name=cname,
+                max_output_bytes=cfg.max_output_bytes,
+            )
+            done_ok, timed_out, cancelled = server.wait_done(
+                deadline=deadline,
+                proc=session.proc,
+                cancel_event=cancel_event,
+            )
+            _finish_pr01_container(
+                session,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                cleanup_timeout_sec=cfg.cleanup_timeout_sec,
+                force_kill=timed_out or cancelled or not done_ok,
+                grace_sec=min(3.0, max(0.5, deadline - time.monotonic())),
+            )
+        if not done_ok:
+            return _pr02_schedule_failure_outcome(
+                schedule_name=schedule.name,
+                session=session,
+                server=server,
+                runtime_name=runtime_name,
+                image=image,
+                timed_out=timed_out,
+                cancelled=cancelled,
+                cname=cname,
+            )
+
+        telemetry = server.build_telemetry()
+        checks = pr02_grader.invariants(telemetry)
+        if server.protocol_error:
+            checks["ExecutionIntegrity"] = False
+        sched_passed = all(checks.values())
+        return _Pr02ScheduleOutcome(
+            schedule_name=schedule.name,
+            implementation=server.implementation,
+            telemetry=telemetry,
+            invariants=checks,
+            passed=sched_passed,
+            protocol_error=server.protocol_error,
+            stderr_tail=session.stderr_tail,
+            stderr_truncated=session.stderr_truncated,
+            cleanup_failed=session.cleanup_failed,
+            exit_code=session.exit_code,
+            containers=(cname,),
+        )
+    except BaseException:
+        if session is not None and session.proc.poll() is None:
+            _finish_pr01_container(
+                session,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                cleanup_timeout_sec=cfg.cleanup_timeout_sec,
+                force_kill=True,
+            )
+        raise
+    finally:
+        server.close()
+
+
+def _finalize_pr02_fix_result(
+    *,
+    outcomes: Sequence[_Pr02ScheduleOutcome],
+    runtime_name: str,
+    image: str,
+    image_digest: str | None,
+    submission_sha256: str,
+    group_name: str,
+    submission_id: str,
+    wall_ms: float,
+    timeout_sec: float,
+) -> SandboxGradeResult:
+    stderr_tail, stderr_truncated = _merge_named_stderr_tails([(o.stderr_tail, o.stderr_truncated) for o in outcomes])
+    cleanup_failed = any(o.cleanup_failed for o in outcomes)
+    last = outcomes[-1]
+
+    if last.cancelled or last.timed_out or last.error is not None or last.image_missing or last.telemetry is None:
+        if last.cancelled:
+            msg = "Sandbox execution cancelled due to server shutdown."
+        elif last.timed_out:
+            msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
+        else:
+            msg = last.error or _missing_image_message(image, runtime_name=runtime_name)
+        if cleanup_failed:
+            msg += f" Failed to confirm removal of container {group_name}."
+        return SandboxGradeResult(
+            scenario="pr02",
+            submission_kind="fix",
+            runtime=runtime_name,
+            image=image,
+            container_name=group_name,
+            ok=False,
+            passed=False,
+            timed_out=last.timed_out,
+            exit_code=last.exit_code,
+            wall_time_ms=wall_ms,
+            error=msg,
+            stderr_tail=stderr_tail,
+            stderr_truncated=stderr_truncated,
+            cleanup_failed=cleanup_failed,
+            image_missing=last.image_missing,
+            protocol_error=last.protocol_error,
+            submission_id=submission_id,
+        )
+
+    schedule_reports: list[dict[str, Any]] = []
+    all_passed = True
+    containers: list[str] = []
+    impl_name = "Scheduler"
+    for item in outcomes:
+        assert item.telemetry is not None
+        impl_name = item.implementation
+        all_passed = all_passed and item.passed
+        containers.extend(item.containers)
+        checks = dict(item.invariants) if item.invariants is not None else pr02_grader.invariants(item.telemetry)
+        if not item.passed and all(checks.values()):
+            checks["ExecutionIntegrity"] = False
+        schedule_reports.append(
+            {
+                "schedule": item.telemetry.schedule_name,
+                "passed": item.passed,
+                "invariants": checks,
+                "telemetry": asdict(item.telemetry),
+            }
+        )
+
+    ok = not cleanup_failed
+    passed = all_passed and ok
+    report: dict[str, Any] = {
+        "isolation_mode": ISOLATION_MODE_OUT_OF_CONTAINER,
+        "scenario": "pr02",
+        "kind": "fix",
+        "implementation": impl_name,
+        "schedules": schedule_reports,
+        "containers": containers,
+        "submission_sha256": submission_sha256,
+        "image_digest": image_digest,
+    }
+    report["verdict_sha256"] = compute_verdict_sha256(
+        scenario="pr02",
+        submission_kind="fix",
+        submission_sha256=submission_sha256,
+        image=image,
+        image_digest=image_digest,
+        passed=passed,
+        report_body=report,
+    )
+    err = f"Failed to confirm removal of container {group_name}." if cleanup_failed else None
+    return SandboxGradeResult(
+        scenario="pr02",
+        submission_kind="fix",
+        runtime=runtime_name,
+        image=image,
+        container_name=group_name,
+        ok=ok,
+        passed=passed,
+        timed_out=False,
+        exit_code=0,
+        wall_time_ms=wall_ms,
+        report=report,
+        error=err,
+        stderr_tail=stderr_tail,
+        stderr_truncated=stderr_truncated,
+        cleanup_failed=cleanup_failed,
+        submission_id=submission_id,
+    )
+
+
+def grade_pr02_fix_isolated(
+    *,
+    submission_source: str,
+    config: SandboxConfig | None = None,
+) -> SandboxGradeResult:
+    """Grade PR-02 Track A (`scheduler.py`) strictly out-of-container across all 3 schedules."""
+    cfg = config or SandboxConfig()
+    _validate_sandbox_config(cfg)
+    validated_source = _validate_submission_source(submission_source)
+    image = resolve_effective_image(cfg)
+    run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
+    cancel_event = _active_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
+
+    runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    selinux = is_selinux_enforcing()
+    submission_id = new_submission_id()
+    group_name = f"proofrig-iso-pr02-{secrets.token_hex(6)}"
+    image_digest, early_err = _resolve_pinned_image_or_error(
+        scenario="pr02",
+        submission_kind="fix",
+        runtime_name=runtime_name,
+        image=image,
+        container_name=group_name,
+        submission_id=submission_id,
+    )
+    if early_err is not None:
+        return early_err
+
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + cfg.timeout_sec
+    submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="pr2-iso-", dir="/tmp"))
+    tmp_root.chmod(0o755)
+    try:
+        work_dir = tmp_root / "w"
+        stage_isolated_pr02_fix_bundle(work_dir, submission_source=validated_source)
+
+        outcomes: list[_Pr02ScheduleOutcome] = []
+        for idx, sched in enumerate(pr02_workload.schedules()):
+            outcome = _run_pr02_schedule_isolated(
+                schedule=sched,
+                work_dir=work_dir,
+                tmp_root=tmp_root,
+                phase_tag=f"p{idx}",
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                image=image,
+                cfg=cfg,
+                selinux_enforcing=selinux,
+                run_id=run_id,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            outcomes.append(outcome)
+            if (
+                outcome.timed_out
+                or outcome.cancelled
+                or outcome.error is not None
+                or outcome.image_missing
+                or outcome.telemetry is None
+            ):
+                break
+    finally:
+        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+
+    return _finalize_pr02_fix_result(
+        outcomes=outcomes,
+        runtime_name=runtime_name,
+        image=image,
+        image_digest=image_digest,
+        submission_sha256=submission_sha256,
+        group_name=group_name,
+        submission_id=submission_id,
+        wall_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        timeout_sec=cfg.timeout_sec,
+    )
+
+
+class Pr02OutOfContainerFixVerifier:
+    """PR-02 Track A implementation of `OutOfContainerFixProtocol`."""
+
+    scenario: ScenarioId = "pr02"
+    protocol_spec: FixProtocolSpec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"]
+
+    def grade_fix(
+        self,
+        submission_source: str,
+        *,
+        config: SandboxConfig | None = None,
+    ) -> SandboxGradeResult:
+        return grade_pr02_fix_isolated(submission_source=submission_source, config=config)
 
 
 # ---------------------------------------------------------------------------
@@ -5055,11 +6293,7 @@ def grade_submission_isolated(
         if scenario == "pr01":
             return Pr01OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
         if scenario == "pr02":
-            raise NotImplementedError(
-                "Out-of-container Track A grading for 'pr02' is not yet implemented; "
-                "it requires redesigning the PR-02 starter API so the virtual clock and KV block pool "
-                "are owned by the host over RPC."
-            )
+            return Pr02OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
         if scenario == "pr03":
             return Pr03OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
     raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
@@ -5117,6 +6351,8 @@ def _serve_uds_relay_cli(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "ISOLATION_MODE_OUT_OF_CONTAINER",
     "OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS",
+    "PR02_ERROR_PREFIX",
+    "PR02_GUEST_PROTOCOL",
     "PR03_ERROR_PREFIX",
     "PR03_GUEST_PROTOCOL",
     "PROVENANCE_VERSION",
@@ -5126,16 +6362,19 @@ __all__ = [
     "GuestProtocolError",
     "OutOfContainerFixProtocol",
     "Pr01OutOfContainerFixVerifier",
+    "Pr02OutOfContainerFixVerifier",
     "Pr03OutOfContainerFixVerifier",
     "SpecObservation",
     "UdsToTcpRelay",
     "build_isolated_pr01_container_args",
+    "build_isolated_pr02_container_args",
     "build_isolated_pr03_container_args",
     "build_isolated_spec_container_args",
     "build_shuffled_spec_batch",
     "collect_spec_observations",
     "compute_verdict_sha256",
     "grade_pr01_fix_isolated",
+    "grade_pr02_fix_isolated",
     "grade_pr03_fix_isolated",
     "grade_spec_isolated",
     "grade_submission_isolated",
@@ -5143,6 +6382,7 @@ __all__ = [
     "sanitize_telemetry_dict",
     "score_spec_verdicts",
     "stage_isolated_pr01_fix_bundle",
+    "stage_isolated_pr02_fix_bundle",
     "stage_isolated_pr03_fix_bundle",
     "stage_isolated_spec_bundle",
     "verify_verdict_seal",

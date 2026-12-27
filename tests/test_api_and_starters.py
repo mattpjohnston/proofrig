@@ -364,6 +364,37 @@ class StarterArchiveContractTests(unittest.TestCase):
                 assert "image_missing" not in err_body
                 assert "timed out" in err_body["error"]
 
+            sensitive_stderr = (
+                "ERRO[0000] open /home/host-secret/.local/share/containers/storage/libpod/bolt_state.db: "
+                "permission denied"
+            )
+            with (
+                mock.patch.object(api_mod, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    sandbox_runtime_mod,
+                    "_run_oci_bounded",
+                    return_value=subprocess.CompletedProcess([], 125, stdout="", stderr=sensitive_stderr),
+                ),
+                self.assertLogs("engine.sandbox.runtime", level="WARNING") as health_logs,
+            ):
+                redacted_err = client.get("/api/health")
+            assert redacted_err.status_code == 503
+            redacted_body = redacted_err.json()
+            assert redacted_body == {
+                "ok": False,
+                "executionMode": "container-sandbox",
+                "runtime": "podman",
+                "image": "python:3.14-slim",
+                "error": (
+                    "OCI runtime 'podman' failed to inspect image 'python:3.14-slim' "
+                    "(exit code 125); check server logs for details."
+                ),
+                "scenarios": ["pr01", "pr02", "pr03"],
+            }
+            assert "/home/host-secret" not in redacted_err.text
+            assert "bolt_state.db" not in redacted_err.text
+            assert any("bolt_state.db" in record for record in health_logs.output)
+
             with mock.patch.object(api_mod, "detect_runtime", side_effect=SandboxError("runtime missing")):
                 unhealthy = client.get("/api/health")
                 assert unhealthy.status_code == 503
@@ -1249,6 +1280,8 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert payload["image_missing"] is True
             assert missing_image in payload["error"]
             assert "./scripts/build-grader-image" in payload["error"]
+            assert "podman pull" not in payload["error"]
+            assert "docker pull" not in payload["error"]
             assert payload["scenarios"] == ["pr01", "pr02", "pr03"]
         finally:
             missing_server.close()

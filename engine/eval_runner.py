@@ -72,13 +72,13 @@ from engine.sandbox.runtime import (
     _copy_clean_python_tree,
     _parse_worker_verdict,
     _repo_engine_root,
-    _validate_image,
     _validate_run_id,
     _validate_submission_source,
     detect_runtime,
     grade_submission_in_sandbox,
     inspect_image_digest,
     parse_unittest_ran_count,
+    resolve_effective_image,
     run_starter_tests_in_sandbox,
 )
 
@@ -161,6 +161,13 @@ class EvalConfig:
     allowed_api_endpoints: tuple[str, ...] = ()
     transcript_dir: Path | None = None
     allow_loopback_egress_for_tests: bool = False
+    allow_env_image_override: bool = True
+
+
+def _resolve_eval_image(config: EvalConfig) -> str:
+    return resolve_effective_image(
+        SandboxConfig(image=config.image, allow_env_image_override=config.allow_env_image_override)
+    )
 
 
 def add_preflight_eval_args(parser: argparse.ArgumentParser) -> None:
@@ -318,7 +325,7 @@ def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any
         _require_positive_finite(config.max_total_cost_usd, "max_total_cost_usd")
     _validate_preflight_eval_options(config)
     if config.grader_mode == "sandbox" or config.coding_network_policy == "api-allowlist-oci":
-        _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image))
+        _resolve_eval_image(config)
         _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
 
     if config.pack_dir is not None:
@@ -1047,7 +1054,7 @@ def _record_grade_failure_codes(
 def _resolve_runtime_provenance(config: EvalConfig) -> tuple[str, str | None, str | None, str | None, str | None]:
     if config.grader_mode == "local":
         return "local", None, None, None, None
-    effective_image = _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image))
+    effective_image = _resolve_eval_image(config)
     try:
         runtime_name, _ = detect_runtime(config.runtime)
         digest, err_msg, _ = inspect_image_digest(effective_image, cast(RuntimeKind, runtime_name))
@@ -1881,7 +1888,7 @@ def _launch_coding_agent(
         )
         return _sandbox_to_agent_result(sb_res, usage_path)
     if config.coding_network_policy == "api-allowlist-oci":
-        oci_image = prov.pinned_exec_image or _validate_image(os.environ.get("PROOFRIG_SANDBOX_IMAGE", config.image))
+        oci_image = prov.pinned_exec_image or _resolve_eval_image(config)
         sb_res = run_agent_in_coding_oci(
             argv=config.agent_argv,
             workspace=workspace,

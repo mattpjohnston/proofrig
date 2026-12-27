@@ -63,6 +63,7 @@ from engine.run_record import (
     validate_verifier_report,
 )
 from engine.sandbox import (
+    DEFAULT_IMAGE,
     SandboxConfig,
     SandboxError,
     SandboxGradeResult,
@@ -2212,7 +2213,7 @@ class PackAndEvalFastContractTests(unittest.TestCase):
             assert seen_configs[0].image == pinned_digest
             assert seen_configs[0].allow_env_image_override is False
 
-            # Daemon connection failure during inspect must preserve daemon error instead of missing-image advice.
+            # Daemon connection failure during inspect must log details server-side and return a safe error.
             with (
                 mock.patch("engine.sandbox.runtime.detect_runtime", return_value=("docker", "/usr/bin/docker")),
                 mock.patch("engine.eval_runner.detect_runtime", return_value=("docker", "/usr/bin/docker")),
@@ -2222,13 +2223,18 @@ class PackAndEvalFastContractTests(unittest.TestCase):
                         [], 1, stdout="", stderr="Cannot connect to Docker daemon"
                     ),
                 ),
+                self.assertLogs("engine.sandbox.runtime", level="WARNING") as daemon_logs,
             ):
                 _, _, _, _, daemon_err = _resolve_runtime_provenance(
                     EvalConfig(scenario="pr02", track="fix", runtime="docker", agent_argv=("stub",))
                 )
-            assert daemon_err is not None
-            assert "Cannot connect to Docker daemon" in daemon_err
+            assert daemon_err == (
+                f"OCI runtime 'docker' failed to inspect image {DEFAULT_IMAGE!r} (exit code 1); "
+                "check server logs for details."
+            )
+            assert "Cannot connect to Docker daemon" not in daemon_err
             assert "--pull=never" not in daemon_err
+            assert any("Cannot connect to Docker daemon" in line for line in daemon_logs.output)
 
             # Unavailable digest must fail closed as H3 incomplete without launching the agent.
             marker = root / "should_not_run.txt"
@@ -2254,6 +2260,226 @@ class PackAndEvalFastContractTests(unittest.TestCase):
             assert recs_missing[0]["primary_code"] == "H3"
             assert recs_missing[0]["status"] == "incomplete"
             assert not marker.exists()
+
+    def test_eval_cli_and_config_image_precedence_with_env_override(self) -> None:
+        help_proc = subprocess.run(
+            [sys.executable, "-m", "engine.cli", "eval", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert help_proc.returncode == 0, help_proc.stderr
+        normalized_help = " ".join(help_proc.stdout.split())
+        assert f"(overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE})" in normalized_help
+
+        seen_eval_configs: list[EvalConfig] = []
+        seen_inspected_images: list[str] = []
+        seen_coding_oci_images: list[str] = []
+        pinned_digest = "docker.io/library/python@sha256:" + "d" * 64
+
+        def _capture_run_eval(cfg: EvalConfig) -> list[dict[str, Any]]:
+            seen_eval_configs.append(cfg)
+            return [
+                {
+                    "run_id": "eval-pr02-spec-t1-00000001",
+                    "trial_index": 1,
+                    "status": "completed",
+                    "passed": True,
+                    "primary_code": "P0",
+                    "secondary_codes": [],
+                    "cost_known": True,
+                    "cost_usd": 0.0,
+                    "total_wall_time_ms": 1.0,
+                }
+            ]
+
+        with (
+            mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-eval:2"}, clear=False),
+            mock.patch("engine.cli.run_eval", side_effect=_capture_run_eval),
+            contextlib.redirect_stdout(mock.MagicMock()),
+        ):
+            rc_explicit = cli_main(
+                [
+                    "eval",
+                    "--scenario",
+                    "pr02",
+                    "--track",
+                    "spec",
+                    "--agent-cmd",
+                    "python3 stub.py",
+                    "--image",
+                    "localhost/flag-eval:1",
+                    "--json",
+                ]
+            )
+            rc_unset = cli_main(
+                [
+                    "eval",
+                    "--scenario",
+                    "pr02",
+                    "--track",
+                    "spec",
+                    "--agent-cmd",
+                    "python3 stub.py",
+                    "--json",
+                ]
+            )
+        assert rc_explicit == 0
+        assert rc_unset == 0
+        assert seen_eval_configs[0].image == "localhost/flag-eval:1"
+        assert seen_eval_configs[0].allow_env_image_override is False
+        assert seen_eval_configs[1].image == DEFAULT_IMAGE
+        assert seen_eval_configs[1].allow_env_image_override is True
+
+        def _fake_inspect(image: str, *_args: Any, **_kwargs: Any) -> tuple[str | None, str | None, bool]:
+            seen_inspected_images.append(image)
+            return pinned_digest, None, False
+
+        def _fake_coding_oci(**kwargs: Any) -> Any:
+            seen_coding_oci_images.append(str(kwargs["image"]))
+            return SimpleNamespace(
+                launched=True,
+                exit_code=0,
+                timed_out=False,
+                wall_time_ms=1.0,
+                stdout_tail="",
+                stderr_tail="",
+                launch_error=None,
+                egress_blocked_count=0,
+                egress_blocked_events=(),
+                coding_egress_endpoints=("https://api.openai.com:443",),
+                cleanup_failed=False,
+                image_missing=False,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-eval-img-prec-") as tmp:
+            root = Path(tmp)
+            open_pack = root / "pr02-open-pack"
+            export_open_pack("pr02", open_pack)
+            stub = _write_file_stub(
+                root / "stub_img.py",
+                "spec.py",
+                PASSING_PR02_SPEC,
+                extra_body=(
+                    "Path(os.environ['PROOFRIG_USAGE_FILE']).write_text("
+                    "json.dumps({'cost_usd': 0.01, 'turns': 1}), encoding='utf-8')"
+                ),
+            )
+            fake_grade_res = SandboxGradeResult(
+                scenario="pr02",
+                submission_kind="spec",
+                runtime="podman",
+                image=pinned_digest,
+                container_name="fake-c",
+                ok=True,
+                passed=True,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=1.0,
+                report={
+                    "scenario": "pr02",
+                    "kind": "spec",
+                    "consistent": True,
+                    "defects_caught": 11,
+                    "defects_total": 11,
+                    "valid_accepted": 2,
+                    "valid_total": 2,
+                    "false_approvals": [],
+                    "false_rejections": [],
+                },
+            )
+
+            # 1. Explicit EvalConfig(allow_env_image_override=False) beats PROOFRIG_SANDBOX_IMAGE (even if invalid).
+            with (
+                mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "--invalid-env-image"}, clear=False),
+                mock.patch("engine.eval_runner.detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch("engine.eval_runner.inspect_image_digest", side_effect=_fake_inspect),
+                mock.patch("engine.eval_runner.grade_submission_in_sandbox", return_value=fake_grade_res),
+            ):
+                recs_flag = run_eval(
+                    EvalConfig(
+                        pack_dir=open_pack,
+                        track="spec",
+                        agent_argv=tuple(shlex.split(stub)),
+                        grader_mode="sandbox",
+                        image="localhost/flag-eval:1",
+                        allow_env_image_override=False,
+                    )
+                )
+            assert recs_flag[0]["oci_image"] == "localhost/flag-eval:1"
+            assert seen_inspected_images[-1] == "localhost/flag-eval:1"
+
+            # 2. Unset --image (allow_env_image_override=True) honors PROOFRIG_SANDBOX_IMAGE.
+            with (
+                mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-eval:2"}, clear=False),
+                mock.patch("engine.eval_runner.detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch("engine.eval_runner.inspect_image_digest", side_effect=_fake_inspect),
+                mock.patch("engine.eval_runner.grade_submission_in_sandbox", return_value=fake_grade_res),
+            ):
+                recs_env = run_eval(
+                    EvalConfig(
+                        pack_dir=open_pack,
+                        track="spec",
+                        agent_argv=tuple(shlex.split(stub)),
+                        grader_mode="sandbox",
+                    )
+                )
+            assert recs_env[0]["oci_image"] == "localhost/env-eval:2"
+            assert seen_inspected_images[-1] == "localhost/env-eval:2"
+
+            # 2b. Unset --image without PROOFRIG_SANDBOX_IMAGE falls back to DEFAULT_IMAGE.
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch("engine.eval_runner.detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch("engine.eval_runner.inspect_image_digest", side_effect=_fake_inspect),
+                mock.patch("engine.eval_runner.grade_submission_in_sandbox", return_value=fake_grade_res),
+            ):
+                os.environ.pop("PROOFRIG_SANDBOX_IMAGE", None)
+                recs_default = run_eval(
+                    EvalConfig(
+                        pack_dir=open_pack,
+                        track="spec",
+                        agent_argv=tuple(shlex.split(stub)),
+                        grader_mode="sandbox",
+                    )
+                )
+            assert recs_default[0]["oci_image"] == DEFAULT_IMAGE
+            assert seen_inspected_images[-1] == DEFAULT_IMAGE
+
+            # 3. Coding OCI path with grader_mode='local' also respects allow_env_image_override.
+            transcript_dir = root / "transcripts"
+            with (
+                mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-eval:2"}, clear=False),
+                mock.patch("engine.eval_runner.run_agent_in_coding_oci", side_effect=_fake_coding_oci),
+            ):
+                run_eval(
+                    EvalConfig(
+                        pack_dir=open_pack,
+                        track="spec",
+                        agent_argv=("python3", "stub.py"),
+                        grader_mode="local",
+                        usage_mode="unmetered-stub",
+                        coding_network_policy="api-allowlist-oci",
+                        allowed_api_endpoints=("https://api.openai.com",),
+                        transcript_dir=transcript_dir,
+                        image="localhost/flag-eval:1",
+                        allow_env_image_override=False,
+                    )
+                )
+                run_eval(
+                    EvalConfig(
+                        pack_dir=open_pack,
+                        track="spec",
+                        agent_argv=("python3", "stub.py"),
+                        grader_mode="local",
+                        usage_mode="unmetered-stub",
+                        coding_network_policy="api-allowlist-oci",
+                        allowed_api_endpoints=("https://api.openai.com",),
+                        transcript_dir=transcript_dir,
+                    )
+                )
+            assert seen_coding_oci_images == ["localhost/flag-eval:1", "localhost/env-eval:2"]
 
     def test_grader_launch_oserror_preserves_metered_usage_and_emits_h3_jsonl(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-grader-oserr-") as tmp:

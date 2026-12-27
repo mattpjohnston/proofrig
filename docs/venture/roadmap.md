@@ -1,89 +1,106 @@
 # ProofRig roadmap and validation gates
 
-Canonical source for build status, sequencing, 30-day, 90-day, 6-month, and 12-month milestones, kill criteria, and budget envelope. Replaces `first-30-days.md`. Updated 26 December 2026 against reconciled `origin/main` (`10df640`, PRs `#1` through `#18`).
+Canonical source for build status, sequencing, 30-day, 90-day, 6-month, and 12-month milestones, kill criteria, and budget envelope. Replaces `first-30-days.md`. Updated 27 December 2026 against reconciled `main` (`541542b`, PRs `#1` through `#29`).
 
 ProofRig expands into a proving ground for AI software engineering without launching three businesses at once. One hardened core engine ships first, followed by Research Release #1 and qualified buyer discovery across Eval and Enterprise.
 
-## 1. Repository status reconciliation (26 December 2026)
+## 1. Repository status reconciliation (27 December 2026)
 
-| Workstream | Status | Evidence and notes |
+| Workstream | Status on `main` (`541542b`) | Evidence and notes |
 |---|---|---|
-| Scenario engines (`PR-01`, `PR-02`, `PR-03`) | Hardened and verified | `engine/pr01_checkout/`, `engine/pr02_llm_batcher/`, and `engine/pr03_checkpoint_fanout/` ship `27` defective mutants and `6` valid architectures. `PR-01..03` enforce `verify_zero_leakage()` fail-closed in `engine/api.py`, `engine/pack.py`, and `engine/cli.py`, replay duplicated shuffled telemetry without short-circuiting to compute `consistent`, and serialize `consistent` in `engine/sandbox/worker.py`. PR `#15` widened `PR-01` Stripe timeout headroom (`DEFAULT_STRIPE_TIMEOUT_SEC = 0.13`, `slow_latency_sec = 0.085`, `capture_then_timeout_delay_sec = 0.16`) and recorded 4.0-second client HTTP timeouts as synthetic HTTP 504 (`tests/test_pr01_hardening.py`). |
-| Local OCI sandbox runner and grader image | Hardened for local practice only | `engine/sandbox/runtime.py` and `worker.py` enforce `--network=none`, `--pull=never`, OCI digest lookup, and read-only starter unit-test sandboxes (`./scripts/test-sandbox`). PR `#18` adds `packaging/grader.Containerfile` (non-root Python 3.14 UID 10001, compatible with `--user 65534:65534`) and `scripts/build-grader-image`. Grader and submission still share one interpreter. **An out-of-container trusted verifier remains required in Days 31 to 90 before certified grading** ([architecture.md](architecture.md)). |
-| Local Grader HTTP API, BYOP CLI, `proofrig eval`, `run-record/v1`, and `proofrig-pack/v1` | Shipped and verified (`#5`, `#7`) | Python 3.14 and Litestar 2.25.0 Grader API (`engine/api.py`), CLI (`engine/cli.py` with `init`, `grade`, `pack`, `eval`, `oap-score`, and `serve`), `engine/pack.py`, `engine/run_record.py`, and `engine/eval_runner.py`, verified by `tests/test_api_and_starters.py` and `tests/test_eval_and_packs.py`. |
-| OAP held-out scorer (`oap.plugin.v1`) | Shipped and verified (`#16`) | `engine/oap_scorer.py`, `proofrig oap-score`, `proofrig-oap-scorer`, and `docs/OAP_INTEGRATION.md` expose `proofrig eval` and `run-record/v1` to `oap bench replay` with fail-closed tamper pre-checks and three-way `PASS` / `AMBIGUOUS` / `FAIL` verdicts (`tests/test_oap_scorer.py`, `tests/test_oap_live_cli.py`). |
-| Research Release #1 preflight engineering | Preflight engineering done (`#17`); paid runs pending founder approval | `engine/coding_sandbox.py` implements fail-closed `ApiEgressProxy` SSRF allowlisting and `api-allowlist-oci` (`--network=none` container over `:ro,z` UDS served under SELinux `runcon -t spc_t`) plus `api-allowlist-proxy`. `engine/agent_adapters.py` implements metered `MinimalCodingAgent` and `StreamJsonCliAdapter`, `Decimal`-based `BudgetLedger` pre-call turn/USD/GBP cutoffs, and SHA-256 JSONL `TranscriptWriter`. `engine/public_release.py` (`proofrig pack export-public-repo`) exports zero-leakage single-commit public repositories alongside `docs/venture/research-release-1-report-template.md` (`tests/test_release1_preflight.py`). Deterministic reproducibility analysis (`engine/release1_analysis.py` and `scripts/analyze_release1.py`) is added alongside `research-release-1-report-template.md` in this change (not yet on `10df640`). Paid runs remain gated on Section 10 items #4 (founder budget approval) and #5 (bounded live dry run) in [research-release-1.md](research-release-1.md). |
+| Scenario engines (`PR-01`, `PR-02`, `PR-03`) | Hardened and verified (`#7`, `#15`, `#23`) | `engine/pr01_checkout/`, `engine/pr02_llm_batcher/`, and `engine/pr03_checkpoint_fanout/` ship `27` defective mutants and `6` valid architectures. `PR-01..03` enforce `verify_zero_leakage()` fail-closed in `engine/api.py`, `engine/pack.py`, and `engine/cli.py`, replay duplicated shuffled telemetry without short-circuiting to compute `consistent`, and serialize `consistent` in `engine/sandbox/worker.py`. PR `#15` widened `PR-01` Stripe timeout headroom (`DEFAULT_STRIPE_TIMEOUT_SEC = 0.13`, `slow_latency_sec = 0.085`, `capture_then_timeout_delay_sec = 0.16`) and recorded 4.0-second client HTTP timeouts as synthetic HTTP 504 (`tests/test_pr01_hardening.py`). |
+| Local OCI sandbox runner, grader image, and opt-in out-of-container verifier | Shipped (`#7`, `#18`, `#21`, `#23`); Track A `pr02` and `pr03` plus default wiring remain | `engine/sandbox/runtime.py` and `worker.py` enforce `--network=none`, `--pull=never`, OCI digest lookup, read-only starter unit-test sandboxes (`./scripts/test-sandbox`), and single-submission umask testing (`#21`). PR `#18` adds `packaging/grader.Containerfile` (non-root Python 3.14 UID 10001) and `scripts/build-grader-image`. PR `#23` ships `engine/sandbox/isolated_verifier.py` (`isolation_mode="out-of-container"`, `guest_spec_runner.py`, `guest_pr01_runner.py`, `tests/test_isolated_verifier.py`) for Track B (`pr01`, `pr02`, `pr03`) and Track A (`pr01`) with host `proofrig-verdict-seal/v1` sealing. Track A `pr02` and `pr03` remain on in-container grading on `541542b` and fail closed with `NotImplementedError` on out-of-container requests. Default CLI, API, `proofrig eval`, and adapter paths still default to `in-container`. |
+| Local Grader HTTP API, BYOP CLI, `proofrig eval`, `run-record/v1`, and `proofrig-pack/v1` | Shipped and verified (`#5`, `#7`, `#24`, `#25`) | Python 3.14 and Litestar 2.25.0 Grader API (`engine/api.py`, including `POST /api/harbor-score`), CLI (`engine/cli.py` with `init`, `grade`, `pack`, `eval`, `oap-score`, `harbor`, `inspect`, and `serve`), `engine/pack.py`, `engine/run_record.py`, and `engine/eval_runner.py`, verified by `tests/test_api_and_starters.py` and `tests/test_eval_and_packs.py`. |
+| Ecosystem adapters (OAP, Harbor, UK AISI Inspect AI) | Shipped and verified (`#16`, `#24`, `#25`) | `engine/oap_scorer.py` (`proofrig oap-score`, `proofrig-oap-scorer`, `docs/OAP_INTEGRATION.md`, `#16`), `engine/harbor_adapter.py` (`proofrig harbor`, `POST /api/harbor-score`, `docs/HARBOR_INTEGRATION.md`, `#24`), and `engine/inspect_adapter.py` (`proofrig inspect`, lazy `inspect_ai` import, `docs/INSPECT_INTEGRATION.md`, `#25`). Open non-blocking Harbor follow-ups live in issue `#30`. Prime Intellect `verifiers` remains conditional for Month 4+. |
+| Research Release #1 preflight engineering and analysis CLI | Zero-cost engineering done (`#17`, `#27`); paid runs pending founder approval | `engine/coding_sandbox.py` implements fail-closed `ApiEgressProxy` SSRF allowlisting and `api-allowlist-oci` (`--network=none` container over `:ro,z` UDS served under SELinux `runcon -t spc_t`) plus `api-allowlist-proxy`. `engine/agent_adapters.py` implements metered `MinimalCodingAgent` and `StreamJsonCliAdapter`, `Decimal`-based `BudgetLedger` pre-call turn/USD/GBP cutoffs, and SHA-256 JSONL `TranscriptWriter`. `engine/public_release.py` (`proofrig pack export-public-repo`) exports zero-leakage single-commit public repositories alongside `docs/venture/research-release-1-report-template.md` (`tests/test_release1_preflight.py`). PR `#27` merged deterministic reproducibility analysis (`engine/release1_analysis.py`, `scripts/analyze_release1.py`, `tests/test_release1_analysis.py`). Paid runs remain gated on Section 10 items #4 (founder budget approval) and #5 (bounded live dry run) in [research-release-1.md](research-release-1.md). |
+| Multilingual offline OCI runner and Environment Factory scorer | Zero-cost runner and scorer shipped (`#26`); paid 20-fix run gated | `engine/sandbox/multilingual.py` runs offline OCI test suites across `python`, `rust`, `go`, `node`, and `posix` with structured parsers (`pytest`, `unittest`, `cargo`, `go`, `node`, `tap`). `scripts/smoke-multilingual-oci` verifies live offline Go and POSIX execution. `engine/factory_scoring.py` implements Sections 2, 5, and 7 of [environment-factory-validation.md](environment-factory-validation.md) (`tests/test_multilingual_sandbox.py`, `tests/test_factory_scoring.py`). Open `\r` TAP follow-up lives in issue `#30`. Paid 20-fix cohort runs remain gated on Stage A and Stage B founder approval. |
 | Distribution, packaging, and deploy checks | Shipped and verified (`#18`) | `pyproject.toml` (`uv_build` excluding non-runtime trees), `scripts/build-release` (`SOURCE_DATE_EPOCH`, `SHA256SUMS.txt`, `release-manifest.json`, `--verify-reproducible`), `scripts/build-grader-image`, `scripts/check-web-deploy` (Cloudflare Workers Build Output v1 parity, self-hosted font digests, credential-free `cf deploy --dry-run --prebuilt`), `.github/workflows/release.yml`, and `docs/DISTRIBUTION.md` (`tests/test_distribution.py`). |
-| Interactive web UI (`apps/web/`) and CI | Reconciled on `origin/main` (`10df640`) | TanStack Start, React 19, Cloudflare Workers, self-hosted Instrument Sans and Paper Mono fonts (`#1`), incident-first review replay (`#3`), parallel CI lanes (`#4`), live local grading (`#5`), Playwright cache guard and `ubuntu-slim` lightweight CI jobs (`#10`), CI hygiene checks (`gitleaks`, `vulture`, `deptry`, `pip-audit`, `knip`, `pnpm audit`, bundle-size ceilings in `#11`), and dependency updates (`#12`, `#13`). |
+| Interactive web UI, `verify-proofrig` skill, and CI | Shipped and verified (`#1` through `#14`, `#19` through `#22`, `#29`) | TanStack Start, React 19, Cloudflare Workers, self-hosted Instrument Sans and Paper Mono fonts (`#1`), incident-first review replay (`#3`), parallel CI lanes (`#4`), live local grading (`#5`), Playwright cache guard and `ubuntu-slim` lightweight CI jobs (`#10`), CI hygiene checks (`#11`), dependency updates (`#12`, `#13`), `PROOFRIG_GRADER_URL` in dev and preview (`#19`), and `Verdict` scope qualification, `ReplayMatrix` targets, and `PR-01` `IncidentSequence` (`#22`). PRs `#14`, `#20`, and `#29` merged `.agents/skills/verify-proofrig/` with fail-closed container cleanup (`#20`) and `AGENTS.md` sync rules (`#29`). Open follow-up items live in issue `#28`. |
 | Economics checks (`scripts/check`) | Pinned and verified | `chaos_check.py`, `economics.py`, and `expanded_economics.py` diff cleanly against their pinned `.txt` outputs and pass `ruff` and `ty`. |
-| Trusted out-of-container verifier | Not built yet | Hard gate in Days 31 to 90 before certified evaluations or commercial lab delivery. |
-| Harbor and UK AISI Inspect AI adapters | Not built yet | Scheduled strictly for **Days 31 to 90** (not Release #1 dependencies). |
-| Multilingual offline OCI runner | Not built yet | `engine/sandbox/runtime.py` supports Python `pr01..pr03` only. Planned for Step 3 before the 20-fix Environment Factory cohort. |
-| Prime Intellect `verifiers` adapter | Conditional (Month 4+) | Build only if paying lab or RL buyers request it. |
-| Private `PR-04+` held-out packs and Enterprise runner | Not built yet | Gated on Research Release #1 and qualified buyer discovery. |
-| Environment Factory (Tier-2 repo-native hardening) | Manual study audited; validation designed | Audited in [evidence.md](evidence.md) Section 5. Bounded 20-fix blind validation protocol lives in [environment-factory-validation.md](environment-factory-validation.md). Not built yet. |
+| Private Tier-1 `PR-04` through `PR-06` packs | Zero-cost architecture specs drafted; runnable engines not built yet | Private architecture specifications live strictly in [tier1-scenarios-pr04-pr06.md](tier1-scenarios-pr04-pr06.md) under `docs/venture/`, including independently selected non-failure-filtered `PR-05`. Building runnable engines and private `PR-07..10` remains gated on Research Release #1 and buyer discovery. |
+| Enterprise self-hosted runner, billing, SSO, hosted sandboxes, RL training packs | Not built yet | Deferred until qualified commercial demand exists. |
 | Executable engineering rules | Deferred research, not started | Post-Month-6 research opportunity only. Zero build work started. |
-| Billing, SSO, hosted sandboxes, RL training packs | Not built yet | Deferred until real paid demand exists. |
 
 ## 2. Optimal execution sequence
 
 ```text
-Step 1 (Days 1-26, £0, DONE): PR-01/02/03 hardening (#7, #15) + proofrig eval,
-                             run-record/v1, proofrig-pack/v1 (#7) + OAP scorer (#16)
-                             + Release #1 preflight isolation/adapters/repo split (#17)
-                             + uv_build/grader OCI/check-web-deploy/release CI (#18)
-Step 2 (Days 27-35, <=£520): Obtain founder budget approval, run bounded 1-trial live
-                             dry run, execute and audit 100% of Research Release #1
-                             runs, publish report and JSONL bundle, then start 25
-                             qualified buyer calls (15 Eval + 10 Enterprise)
-Step 3 (Days 36-60, <=£180): Multilingual OCI smoke test + 20-fix Environment Factory
-                             validation (internal) alongside Harbor and Inspect AI adapters
-Step 4 (Days 61-90):         Ship trusted out-of-container verifier + private Tier-1 PR-04..10
-                             + close first paid Eval or Enterprise revenue
-Step 5 (Months 4-6):         Scale winning commercial channel + conditional proofrig-eval-v1
-                             + conditional local factory subcommand if pulled
-Step 6 (Months 7-12):        Cash-flow-funded proving ground (2-4 FTEs)
-                             + vetted community pack bounties + optional deferred rules spike
+Step 1 (Days 1 to 27, £0, DONE):
+  Wave 1 (#1 through #18)
+    PR-01..03 hardening (#7, #15), proofrig eval/pack/run-record (#7),
+    OAP scorer (#16), Release #1 egress/adapters/public export (#17),
+    uv_build/grader OCI/check-web-deploy/release CI (#18)
+  Wave 2 (#14, #19 through #27, #29)
+    verify-proofrig skill (#14, #20, #29), web polish (#19, #22),
+    out-of-container verifier for Track B & PR-01 Track A (#23),
+    Harbor adapter (#24), Inspect AI adapter (#25),
+    multilingual OCI runner & Factory scorer (#26),
+    Release #1 deterministic analysis CLI (#27)
+  Wave 3 zero-cost specs
+    PR-04..06 private architecture specs & docs reconciliation
+Step 2 (Days 28 to 35, <=£520):
+  Obtain explicit founder budget approval, run bounded 1-trial live dry run,
+  execute and audit 100% of Research Release #1 runs, publish report and JSONL
+  bundle, then start 25 qualified buyer calls (15 Eval + 10 Enterprise)
+Step 3 (Days 36 to 60, <=£180):
+  Obtain Stage A and Stage B founder approval, run ecosystem-specific offline OCI
+  smoke checks on the two pre-registered external repos, execute the internal
+  20-fix Environment Factory blind validation scored by engine/factory_scoring.py
+Step 4 (Days 61 to 90):
+  Finish Track A out-of-container verifiers (PR-02, PR-03), wire out-of-container
+  mode as certified default, close follow-up issues #28 and #30, implement private
+  Tier-1 PR-04..10 with parametric seed rotation, close first paid Eval or Enterprise
+  revenue
+Step 5 (Months 4 to 6):
+  Scale winning commercial channel + conditional proofrig-eval-v1
+  + conditional local factory subcommand if pulled
+Step 6 (Months 7 to 12):
+  Cash-flow-funded proving ground (2 to 4 FTEs)
+  + vetted community pack bounties + optional deferred rules spike
 ```
 
-**Why Step 3 sits in Days 36 to 60.** Running Environment Factory validation before Steps 1 and 2 would delay Research Release #1 and force throwaway scripts before the evaluation runner stabilizes. `engine/sandbox/runtime.py` currently supports only Python `pr01..pr03`, so Step 3 begins with a minimal multilingual offline OCI smoke test for both selected external ecosystems. This experiment runs in Days 36 to 60 (internal, `$225` / `£180` hard cap at `£0.80` per USD) and does not block Harbor or Inspect adapters or the trusted out-of-container verifier. It measures Tier-2 automation yield, false-positive rate, incremental defect detection, reproducibility, and cost per accepted **public-PR** environment. Whether those numbers reduce custom engineering labour on private customer repositories or speed up Tier-1 systems authoring remains a separate hypothesis requiring direct customer and Tier-1 measurements.
+**Why Wave 2 pulled zero-cost engineering forward while paid steps remain gated.** Harbor (`#24`), Inspect AI (`#25`), the multilingual offline OCI runner and Environment Factory scorer (`#26`), the initial out-of-container verifier (`#23`), and the Release #1 analysis CLI (`#27`) all required `£0` API spend and verified cleanly on local CPU and Podman. Paid API execution remains strictly ordered. Research Release #1 runs first after explicit founder budget approval and its bounded live dry run so factory experimentation never delays flagship distribution. The 20-fix Environment Factory validation runs in Days 36 to 60 after Stage A and Stage B founder approval (`$225` / `£180` hard cap at `£0.80` per USD), starting with ecosystem-specific offline OCI smoke checks against the two pre-registered external repositories via `engine/sandbox/multilingual.py`. That validation measures Tier-2 automation yield, false-positive rate, incremental defect detection, reproducibility, and cost per accepted **public-PR** environment. Whether those numbers reduce custom engineering labour on private customer repositories or speed up Tier-1 systems authoring remains a separate hypothesis requiring direct customer and Tier-1 measurements.
 
 Do not hire ahead of revenue. `expanded_economics.py` shows a 6-FTE Bear (`£0.86M` closing RecARR) burns `-£0.12M` FCF while a 3-FTE Bear earns `+£0.15M` FCF.
 
-## 3. Step 1 core and preflight foundation (completed on `main` `10df640`)
+## 3. Completed zero-cost engineering foundation on `main` (`541542b`)
 
-All Step 1 core and zero-cost Release #1 preflight engineering items are merged and verified locally (`£0` cash). Research Release #1 paid runs and the Days 31 to 90 trusted out-of-container certified verifier remain unexecuted.
+All Step 1 Wave 1 and Wave 2 zero-cost engineering items are merged and verified locally (`£0` cash). Paid Research Release #1 runs, paid Environment Factory runs, Track A out-of-container verifiers for `pr02` and `pr03`, default certified out-of-container wiring, and open follow-up issues `#28` and `#30` remain outstanding.
 
-1. **Zero-leakage starter packs.** `PR-01`, `PR-02`, and `PR-03` implement `verify_zero_leakage()`, and `engine/api.py`, `engine/pack.py`, and `engine/cli.py` fail closed if any scenario omits it.
+1. **Zero-leakage starter packs.** `PR-01`, `PR-02`, and `PR-03` implement `verify_zero_leakage()`, and `engine/api.py`, `engine/pack.py`, `engine/cli.py`, `engine/harbor_adapter.py`, `engine/inspect_adapter.py`, and `engine/public_release.py` fail closed if any scenario leaks withheld tokens or omits the check.
 2. **Hardened scenario graders.** `PR-01`, `PR-02`, and `PR-03` replay duplicated shuffled telemetry without short-circuiting, compute `consistent`, and serialize `consistent` through `engine/sandbox/worker.py`. `PR-01` widens Stripe timeout headroom (`DEFAULT_STRIPE_TIMEOUT_SEC = 0.13`) and records client HTTP timeouts past 4.0 seconds as synthetic HTTP 504 (`#15`). `engine/sandbox/runtime.py` passes `--pull=never` with clear missing-image errors.
 3. **Pinned economics and CI hygiene.** `scripts/check` diffs `chaos_check.py`, `economics.py`, and `expanded_economics.py` against their pinned `.txt` outputs. CI runs `gitleaks`, `vulture`, `deptry`, `pip-audit`, `knip`, `pnpm audit --prod --audit-level=high`, bundle-size ceilings, strict `ruff`, `ty`, `oxlint`, and `tsc` (`#10`, `#11`).
 4. **Evaluation runner and packs (`#7`).** `proofrig eval` and `proofrig-pack/v1` separate open starter assets from withheld schedules and mutant suites, execute protected read-only starter unit tests separately from engine schedules, supply explicit Track A and Track B public contracts, and emit validated `run-record/v1` JSONL with pinned commit SHA, immutable OCI digest, starter hash, patch diff, verifier telemetry, and 17-code priority taxonomy.
 5. **OAP scorer integration (`#16`).** `engine/oap_scorer.py`, `proofrig oap-score`, and `proofrig-oap-scorer` bridge `proofrig eval` onto `oap.plugin.v1` with fail-closed diff and symlink tamper pre-checks.
-6. **Release #1 preflight controls (`#17`).** `engine/coding_sandbox.py` enforces coding-phase allowlist egress (`api-allowlist-oci` over a `:ro,z` UDS served under SELinux `runcon -t spc_t`, plus `api-allowlist-proxy`). `engine/agent_adapters.py` enforces `Decimal` pre-call turn, per-run USD, aggregate USD, and aggregate billed-GBP cutoffs with SHA-256-verified JSONL transcripts. `engine/public_release.py` exports zero-leakage single-commit public open repositories alongside `docs/venture/research-release-1-report-template.md`.
+6. **Release #1 preflight controls and analysis CLI (`#17`, `#27`).** `engine/coding_sandbox.py` enforces coding-phase allowlist egress (`api-allowlist-oci` over a `:ro,z` UDS served under SELinux `runcon -t spc_t`, plus `api-allowlist-proxy`). `engine/agent_adapters.py` enforces `Decimal` pre-call turn, per-run USD, aggregate USD, and aggregate billed-GBP cutoffs with SHA-256-verified JSONL transcripts. `engine/public_release.py` exports zero-leakage single-commit public open repositories alongside `docs/venture/research-release-1-report-template.md`, and `engine/release1_analysis.py` plus `scripts/analyze_release1.py` (`#27`) regenerate deterministic Wilson 95% CI reports and 17-code summaries from validated `run-record/v1` logs.
 7. **Reproducible distribution and deploy checks (`#18`).** `pyproject.toml` (`uv_build`), `scripts/build-release` (`SHA256SUMS.txt`, `release-manifest.json`), `packaging/grader.Containerfile`, `scripts/build-grader-image`, `scripts/check-web-deploy`, and `.github/workflows/release.yml` package the CLI, offline grader OCI image, and Cloudflare Workers build reproducibly.
+8. **End-to-end local verification skill and web polish (`#14`, `#19`, `#20`, `#21`, `#22`, `#29`).** `.agents/skills/verify-proofrig/` drives the built web preview through Playwright, the local Grader HTTP API, and `python -m engine.cli` inside offline OCI containers with fail-closed container cleanup (`#20`) and `AGENTS.md` parity rules (`#29`). Web updates honour `PROOFRIG_GRADER_URL` (`#19`) and add qualified `Verdict` scope, `ReplayMatrix` targets, and the `PR-01` `IncidentSequence` view (`#22`).
+9. **Opt-in out-of-container verifier (`#23`).** `engine/sandbox/isolated_verifier.py`, `guest_spec_runner.py`, and `guest_pr01_runner.py` deliver zero-grader guest containers and host-computed `proofrig-verdict-seal/v1` sealing for Track B (`pr01`, `pr02`, `pr03`) and Track A (`pr01`), while failing closed on unimplemented Track A `pr02` and `pr03`.
+10. **Harbor and UK AISI Inspect AI adapters (`#24`, `#25`).** `engine/harbor_adapter.py` (`proofrig harbor`, `POST /api/harbor-score`) and `engine/inspect_adapter.py` (`proofrig inspect`, lazy `inspect_ai` loading) ship validated zero-leakage exports and host-backed offline OCI scoring.
+11. **Multilingual offline OCI runner and Environment Factory scorer (`#26`).** `engine/sandbox/multilingual.py`, `scripts/smoke-multilingual-oci`, and `engine/factory_scoring.py` ship offline OCI suite execution with six language parsers and deterministic cohort validation matching [environment-factory-validation.md](environment-factory-validation.md).
 
 ## 4. Authoritative roadmap (30 days, 90 days, 6 months, 12 months)
 
 ### Next 30 days (Days 1 to 30)
 
-- Step 1 core engineering and zero-cost Release #1 preflight controls (`£0` cash, local CPU and Podman) are complete on `origin/main` (`10df640`, PRs `#1` through `#18`), and this change adds `engine/release1_analysis.py` and `scripts/analyze_release1.py` alongside `docs/venture/research-release-1-report-template.md` for deterministic report generation.
+- Wave 1 and Wave 2 zero-cost engineering (`£0` cash, local CPU and Podman) are complete on `main` (`541542b`, PRs `#1` through `#29`), and Wave 3 zero-cost specs for private `PR-04` through `PR-06` live in [tier1-scenarios-pr04-pr06.md](tier1-scenarios-pr04-pr06.md).
 - Obtain explicit founder approval for the Research Release #1 budget ceiling (`£150` lean pilot, `£450` recommended 6-config with 25% retry reserve, or `£520` full 7-config) and exact model list.
-- Inside that approved cap, execute the bounded 1-trial-per-scenario live dry run through the isolated adapters (`research-release-1.md` Section 10 item #5), then run the full approved matrix on the audited local single-container grading sandbox (disclosing non-out-of-container isolation explicitly), audit 100% of passing and failing diffs and transcripts, and publish the report plus JSONL bundle (Days 27 to 35 target, overlapping Day 30).
-- Begin qualified discovery calls (continuing into Days 31 to 90 to reach `25` cumulative calls, `15` Eval and `10` Enterprise).
+- Inside that approved cap, execute the bounded 1-trial-per-scenario live dry run through the isolated adapters ([research-release-1.md](research-release-1.md) Section 10 item #5), then run the full approved matrix on the audited local single-container grading sandbox (disclosing non-out-of-container isolation explicitly), audit 100% of passing and failing diffs and transcripts, regenerate tables with `scripts/analyze_release1.py`, and publish the report plus JSONL bundle (Days 28 to 35 target, overlapping Day 30).
+- Begin qualified discovery calls, continuing into Days 31 to 90 to reach `25` cumulative calls (`15` Eval and `10` Enterprise).
 
 ### Next 90 days (Days 31 to 90)
 
-- During **Days 36 to 60**, first verify pinned offline full-suite OCI execution in both selected external language ecosystems (since `engine/sandbox/runtime.py` is Python `pr01..pr03` only), then run the timeboxed, internal-only **20-fix Environment Factory blind validation** ([environment-factory-validation.md](environment-factory-validation.md), `$225` / `£180` post-approval API cap) alongside thin **[Harbor](https://www.harborframework.com/)** and **[UK AISI Inspect AI](https://inspect.aisi.org.uk/)** adapters. Keep this gate strictly non-blocking for Tier-1 work.
-- Build the **trusted out-of-container grading boundary** ([architecture.md](architecture.md) Section 5) before delivering any certified evaluation, public leaderboard, or commercial lab pack.
-- Reclassify `PR-01..03` permanently as the Public Reference Split.
-- Author **`5 to 7` new mutation-verified Tier-1 scenarios (`PR-04..PR-10`)** kept strictly private with rotating parametric fault seeds. Include at least a subset of **independently selected** (non-failure-filtered) scenarios so future studies can estimate real prevalence honestly.
+- Close non-blocking Wave 2 follow-up issues `#28` for `verify-proofrig` skill checks and port isolation and `#30` for Harbor `/api/harbor-score` concurrency and multilingual TAP `\r` parsing.
+- Complete **Track A out-of-container verifiers for `pr02` and `pr03`** in `engine/sandbox/isolated_verifier.py` and wire out-of-container grading as the certified default across CLI, API, `proofrig eval`, and ecosystem adapters before delivering any certified evaluation, public leaderboard, or commercial lab pack.
+- During **Days 36 to 60**, after explicit Stage A and Stage B founder approval, verify pinned offline full-suite OCI execution on the two selected external repositories using `engine/sandbox/multilingual.py`, then run the timeboxed, internal-only **20-fix Environment Factory blind validation** ([environment-factory-validation.md](environment-factory-validation.md), `$225` / `£180` post-approval API cap) scored deterministically by `engine/factory_scoring.py`. Keep this gate non-blocking for Tier-1 work.
+- Reclassify `PR-01..03` permanently as the Public Reference Split after Research Release #1 publishes.
+- Implement **`5 to 7` private mutation-verified Tier-1 scenarios (`PR-04..PR-10`)** starting from the Wave 3 architecture specs for `PR-04` through `PR-06` in [tier1-scenarios-pr04-pr06.md](tier1-scenarios-pr04-pr06.md), with rotating parametric fault seeds and trusted out-of-container Track A and Track B verifiers. Keep `PR-05` and additional **independently selected** (non-failure-filtered) scenarios frozen without failure-conditioned editing so future prevalence estimates stay honest.
 - Finish reaching **`25` cumulative qualified discovery calls** (`15` Eval and `10` Enterprise total including Days 1 to 30).
 - Close first real revenue proof, either `>= 2` signed paid Eval pack licenses or paid pilots (`£20k+` each) or `>= 2` paid Enterprise self-hosted qualification pilots (`£15k to £40k` each). Turn on `Learn` BYOP Pro (`£99/yr`) checkout only if neither Section 5 Learn abandonment trigger fires (`< 5%` first-replay completion or zero starter downloads; either overrides billing eligibility), every unique first-replay finisher enrolled during the 30-day post-publication window finishes a full 30-day follow-up window (**project Days 82 to 95** for a Day 22 to 35 release), and the enrolled cohort reaches `>= 20%` qualifying return (defined in Section 5, excluding starter downloads alone). Repeat play itself is not revenue proof.
 
 ### Six months (Months 4 to 6)
 
-- Grow the private library to `15 to 20` mutation-verified Tier-1 scenarios across 4 failure classes, reducing authoring time from `3 to 10` days down to `1 to 3` days via shared scenario runner helpers. Advance Tier-2 repo-native hardening only if [environment-factory-validation.md](environment-factory-validation.md) Section 7 returned `PASS`. A `NARROW` verdict retains only the internal test-gap audit helper.
-- Publish a versioned public evaluation suite (`proofrig-eval-v1`) **only if** sample size (`>= 15` non-contaminated scenarios including independently selected tasks), trusted out-of-container grading, `k >= 5` trials, and full audits support defensible comparisons. Do not launch a leaderboard earlier.
+- Grow the private library to `15 to 20` mutation-verified Tier-1 scenarios across 4 or more failure classes, reducing authoring time from `3 to 10` days down to `1 to 3` days via shared scenario runner helpers. Advance Tier-2 repo-native hardening only if [environment-factory-validation.md](environment-factory-validation.md) Section 7 returned `PASS`. A `NARROW` verdict retains only the internal test-gap audit helper.
+- Publish a versioned public evaluation suite (`proofrig-eval-v1`) **only if** sample size (`>= 15` non-contaminated scenarios including independently selected tasks), full trusted out-of-container grading, `k >= 5` trials, and full audits support defensible comparisons. Do not launch a leaderboard earlier.
 - Concentrate engineering on whichever commercial channel proved revenue at Day 90 (Eval lab packs vs Enterprise self-hosted qualification). Keep hiring tied to collected revenue and never cross into premature 6-FTE burn while ARR sits under `£1M`.
 - Expose Environment Factory capabilities as one focused open subcommand inside `proofrig` **only after** PASS on the 20-fix validation **and** `>= 2` external teams or paid Enterprise design partners running it unaided ([architecture.md](architecture.md) Section 4).
 - Build the **Prime Intellect `verifiers`** adapter **only** if paying lab or RL demand validates a funded `£50k+` parametric RL pilot.
@@ -95,7 +112,7 @@ All Step 1 core and zero-cost Release #1 preflight engineering items are merged 
 - Optionally run a small research spike on **executable engineering rules** (starting with Candidate Rule #1 in [architecture.md](architecture.md) Section 8) only once collected core revenue funds R&D.
 - Maintain zero dependency on VC funding or an acquisition exit.
 
-## 5. Validation milestones and kill / narrow / abandon criteria
+## 5. Validation milestones and kill, narrow, and abandon criteria
 
 Adoption and revenue are tracked separately so unpaid adapter stars never mask a failed commercial model.
 
@@ -114,7 +131,7 @@ Explicit founder approval is required before any cash spend, paid API run, or ex
 
 | Line item | Ceiling (£) | Timing and gate |
 |---|---:|---|
-| Step 1 core hardening, `proofrig eval`, OAP scorer, Release #1 preflight, distribution tooling | £0 | Step 1 (Days 1 to 26, done on local CPU). |
+| Step 1 Wave 1 and Wave 2 core hardening, `proofrig eval`, OAP, Harbor, and Inspect AI adapters, opt-in out-of-container verifier, multilingual OCI runner, Release #1 preflight and analysis CLI, distribution tooling, `verify-proofrig`, and Wave 3 `PR-04..06` architecture specs | £0 | Step 1 (Days 1 to 27, done on local CPU). |
 | Research Release #1 API hard cap (including 25% retry and rerun reserve) | £520 | Step 2 post-approval (whichever trips first, `$190` or `£150` lean pilot, `$565` or `£450` recommended 6-config, or `$657` or `£520` full 7-config). |
 | Environment Factory 20-fix validation API hard cap (including 25% retry reserve) | £180 | Step 3 post-approval (Days 36 to 60, `$225` cap at `£0.80` per USD, all 20 cases budgeted). |
 | Domain (`proofrig.dev` / `proofrig.sh`), static hosting, small demo grader | £150 | Post-approval. |

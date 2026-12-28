@@ -14,7 +14,7 @@ concurrency:
 jobs:
   blast-radius:
     if: github.event.pull_request.draft == false
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Checkout

@@ -15,7 +15,7 @@ concurrency:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     outputs:
       python: ${{ steps.diff.outputs.python }}
@@ -61,7 +61,7 @@ jobs:
     name: python
     needs: [changes]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.python == 'true'
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -91,7 +91,8 @@ jobs:
           fi
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Install Python 3.14 and locked dependencies
         run: |
           uv python install 3.14
@@ -112,7 +113,7 @@ jobs:
     name: web
     needs: [changes]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.web == 'true'
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -122,10 +123,26 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Install web dependencies
         run: pnpm --dir apps/web install --frozen-lockfile
-      - name: Ensure Chromium headless shell
+      - name: Cache Playwright headless shell
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
+      - name: Install Chromium headless shell
+        id: playwright-install
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 2
+        continue-on-error: true
         run: pnpm --dir apps/web exec playwright install --only-shell chromium
+      - name: Retry Chromium headless shell install
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && steps.playwright-install.outcome == 'failure'
+        timeout-minutes: 2
+        run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
       - name: Run web lint, unit, build, and Playwright journeys
         run: ./scripts/check --web-only
       - name: Run web dead-code, audit, and bundle-size checks
@@ -139,13 +156,14 @@ jobs:
     name: sandbox
     needs: [changes]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.sandbox == 'true'
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Install Python 3.14 and locked dependencies
         run: |
           uv python install 3.14
@@ -179,7 +197,7 @@ jobs:
 
   check:
     name: check
-    runs-on: [self-hosted, linux, x64, ws]
+    runs-on: ubuntu-slim
     needs: [changes, python, web, sandbox]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     env:

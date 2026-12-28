@@ -211,6 +211,7 @@ PY
     tests.test_api_and_starters.StarterArchiveContractTests \
     tests.test_eval_and_packs.PackAndEvalFastContractTests \
     tests.test_pr01_hardening \
+    tests.test_pr05_webhook_dispatcher \
     tests.test_oap_scorer.OapScorerContractTests \
     tests.test_release1_preflight.Release1PreflightFastTests \
     tests.test_distribution.DistributionContractTests \

@@ -31,6 +31,8 @@ for arg in "$@"; do
   esac
 done
 
+python3 scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+
 LOG_DIR=$(mktemp -d)
 PIDS=()
 NAMES=()

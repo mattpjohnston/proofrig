@@ -1106,9 +1106,101 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
             finally:
                 state.close_store()
 
+    def test_store_server_derived_int64_overflow_fails_closed(self) -> None:
+        sched = next(s for s in pr04_workload.schedules() if s.name == "withheld_partition_restart")
+        with tempfile.TemporaryDirectory(prefix="pr4-int64-ovf-") as tmp:
+            state = pr04_iso._HostPr04State(sched, Path(tmp) / "store")
+            try:
+                store_srv = pr04_iso._HostPr04StoreServer(state)
+                try:
+                    state.active_write_gate = pr04_iso._WriteGate(
+                        write_end_ms=20.0,
+                        worker_id=sched.worker_ids[0],
+                        job_id=sched.jobs[0].job_id,
+                        true_epoch=1,
+                        write_start_ms=0.0,
+                        allow_any_buffered=True,
+                        expected_rpc=None,
+                    )
+                    cases = (
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 10,
+                            "expected_version": 0,
+                            "base_balance_cents": 2**63 - 1,
+                            "payload": "{}",
+                        },
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 0,
+                            "expected_version": 2**63 - 1,
+                            "payload": "{}",
+                        },
+                    )
+                    for req in cases:
+                        state.protocol_error = False
+                        resp = store_srv._dispatch_store_op(req)
+                        assert resp["ok"] is False, req
+                        assert resp["error_type"] == "ValueError", resp
+                        assert state.protocol_error is True, req
+
+                    # Commit one valid row so cur.version == 1 and cur.balance_cents == 10.
+                    state.protocol_error = False
+                    resp_seed = store_srv._dispatch_store_op(
+                        {
+                            "op": "compare_and_write",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 10,
+                            "fence_token": 1,
+                            "expected_version": 0,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp_seed["ok"] is True
+
+                    seeded_cases = (
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 0,
+                            "expected_version": -(2**63),
+                            "payload": "{}",
+                        },
+                        {
+                            "op": "compare_and_write",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 2**63 - 1,
+                            "fence_token": 2,
+                            "expected_version": 1,
+                            "payload": "{}",
+                        },
+                    )
+                    for req in seeded_cases:
+                        state.protocol_error = False
+                        resp = store_srv._dispatch_store_op(req)
+                        assert resp["ok"] is False, req
+                        assert resp["error_type"] == "ValueError", resp
+                        assert state.protocol_error is True, req
+                finally:
+                    store_srv.close()
+            finally:
+                state.close_store()
+
 
 class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
-    """Real offline Podman end-to-end tests for PR-04 Track B and Track A isolation."""
+    """Real offline OCI container end-to-end tests for PR-04 Track B and Track A isolation."""
 
     def setUp(self) -> None:
         self._run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID", "").strip()
@@ -1118,8 +1210,6 @@ class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
 
     def tearDown(self) -> None:
         runtime_name, runtime_bin = detect_runtime("auto")
-        if runtime_name != "podman":
-            return
         proc = subprocess.run(
             [
                 runtime_bin,
@@ -1134,7 +1224,7 @@ class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"podman ps failed for {self._run_id}: {proc.stderr}"
+        assert proc.returncode == 0, f"{runtime_name} ps failed for {self._run_id}: {proc.stderr}"
         assert not proc.stdout.strip(), f"Lingering PR-04 containers for {self._run_id}: {proc.stdout}"
 
     def test_track_b_out_of_container_valid_ablation_and_adversarial(self) -> None:

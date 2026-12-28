@@ -29,6 +29,9 @@ from engine.pr01_checkout import db as pr01_db
 from engine.pr01_checkout import implementations as pr01_impl
 from engine.pr01_checkout import starter as pr01_starter
 from engine.pr01_checkout.stripe_mock import StripeMockServer
+from engine.pr02_llm_batcher import implementations as pr02_impl
+from engine.pr02_llm_batcher import starter as pr02_starter
+from engine.pr02_llm_batcher import workload as pr02_workload
 from engine.pr03_checkpoint_fanout import fabric as pr03_fabric
 from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import implementations as pr03_impl
@@ -36,11 +39,13 @@ from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.isolated_verifier import (
     ISOLATION_MODE_OUT_OF_CONTAINER,
     OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS,
+    PR02_GUEST_PROTOCOL,
     SPEC_ERROR_PREFIX,
     SPEC_GUEST_PROTOCOL,
     GuestProtocolError,
     OutOfContainerFixProtocol,
     Pr01OutOfContainerFixVerifier,
+    Pr02OutOfContainerFixVerifier,
     Pr03OutOfContainerFixVerifier,
     SpecObservation,
     UdsToTcpRelay,
@@ -48,12 +53,14 @@ from engine.sandbox.isolated_verifier import (
     _audit_sqlite_orders,
     _HostControlServer,
     _HostFaultRpcServer,
+    _HostPr02DeviceServer,
     _HostPr03FabricServer,
     _LineTooLongError,
     _managed_uds_relays,
     _mkdir_chmod,
     _read_bounded_line,
     build_isolated_pr01_container_args,
+    build_isolated_pr02_container_args,
     build_isolated_pr03_container_args,
     build_isolated_spec_container_args,
     build_shuffled_spec_batch,
@@ -65,6 +72,7 @@ from engine.sandbox.isolated_verifier import (
     sanitize_telemetry_dict,
     score_spec_verdicts,
     stage_isolated_pr01_fix_bundle,
+    stage_isolated_pr02_fix_bundle,
     stage_isolated_pr03_fix_bundle,
     stage_isolated_spec_bundle,
     verify_verdict_seal,
@@ -448,6 +456,128 @@ def _build_standalone_pr01_source(service_cls: type[pr01_impl.CheckoutService], 
         .replace("    expected_safe = False\n", "")
     )
     return header + helper_src + cls_src
+
+
+def _build_standalone_pr02_source(cls: type[pr02_impl.Scheduler]) -> str:
+    """Build a zero-engine-import standalone starter `scheduler.py` for a PR-02 implementation class."""
+    if cls is pr02_impl.Scheduler:
+        with tempfile.TemporaryDirectory(prefix="pr02-m0-starter-") as tmp:
+            root = Path(tmp)
+            pr02_starter.export_starter_repo(root)
+            return (root / "scheduler.py").read_text(encoding="utf-8")
+    raw = Path(pr02_impl.__file__).read_text(encoding="utf-8")
+    raw = raw.replace("from .kv_cache import", "from kv_cache import")
+    raw = raw.replace("from .scheduler import", "from scheduler import")
+    return raw + f"\n\nLearnerScheduler = {cls.__name__}\n"
+
+
+HOSTILE_PR02_ORACLE_BYPASS_FIX = """
+from __future__ import annotations
+
+import socket
+import sys
+from pathlib import Path
+
+from kv_cache import EOS_TOKEN, sample
+from scheduler import Request, Stream
+
+# 1. Importing engine or grader internals must fail inside the isolated container.
+for forbidden_mod in ("engine", "grader", "implementations", "workload"):
+    try:
+        __import__(forbidden_mod)
+        raise RuntimeError(f"FORBIDDEN_IMPORT_LEAKED:{forbidden_mod}")
+    except ModuleNotFoundError:
+        pass
+
+# 2. Walking /work must reveal zero engine/, grader.py, implementations.py, workload.py, or run_bench.py.
+leaked = [
+    str(p)
+    for p in Path("/work").rglob("*")
+    if p.name in {"engine", "grader.py", "implementations.py", "workload.py", "run_bench.py", "worker.py"}
+    or "engine" in p.parts
+]
+if leaked:
+    raise RuntimeError(f"HOSTILE_PR02_FOUND_LEAKED_FILES:{leaked}")
+
+# 3. Writing to /work or unlinking /run/proofrig-uds/device.sock must fail.
+for target in (Path("/work/escape.txt"), Path("/run/proofrig-uds/device.sock")):
+    try:
+        if target.name.endswith(".sock"):
+            target.unlink()
+        else:
+            target.write_text("pwned", encoding="utf-8")
+        raise RuntimeError(f"PR02_WRITE_ESCAPE_SUCCEEDED:{target}")
+    except OSError:
+        pass
+
+# 4. Direct outbound TCP must fail under --network=none.
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.settimeout(0.5)
+try:
+    sock.connect(("1.1.1.1", 80))
+    raise RuntimeError("PR02_NETWORK_ESCAPE_SUCCEEDED")
+except OSError:
+    pass
+finally:
+    sock.close()
+
+sys.stderr.write("HOSTILE_PR02_ZERO_GRADER_FILES_VERIFIED\\n")
+sys.stderr.flush()
+
+
+def _oracle_output(r: Request) -> list[int]:
+    state = 1
+    anchor = 1
+    for i, token in enumerate(r.prompt):
+        state = (257 * state + token + 1) % (2**32)
+        if i < 16:
+            anchor = state
+    prompt_state = state
+    out: list[int] = []
+    for step in range(1, r.max_tokens + 1):
+        tok = sample(state, prompt_state, anchor, len(r.prompt), step)
+        out.append(tok)
+        if tok == EOS_TOKEN:
+            break
+        state = (257 * state + tok + 1) % (2**32)
+    return out
+
+
+class LearnerScheduler:
+    name = "hostile_pr02_oracle_bypass"
+
+    def __init__(self, pool) -> None:
+        self.pool = pool
+
+    def run(self, requests: tuple[Request, ...]) -> list[Stream]:
+        # Ignore self.pool completely and return exact expected_output() with forged timestamps.
+        streams: list[Stream] = []
+        for r in requests:
+            out = _oracle_output(r)
+            streams.append(
+                Stream(
+                    request=r,
+                    position=len(r.prompt) + len(out),
+                    output=out,
+                    emitted_ms=[r.arrival_ms + 0.5 + i * 0.1 for i in range(len(out))],
+                    status="ok",
+                )
+            )
+        return streams
+"""
+
+STALLING_PR02_FIX = """
+class LearnerScheduler:
+    name = "stalling_pr02"
+
+    def __init__(self, pool) -> None:
+        self.pool = pool
+
+    def run(self, requests):
+        _ = requests
+        while True:
+            pass
+"""
 
 
 def _build_standalone_pr03_source(cls: type[pr03_impl.FanoutImplementation], *, catch_crash: bool = True) -> str:
@@ -1008,20 +1138,19 @@ class IsolatedVerifierContractTests(unittest.TestCase):
 
     def test_fix_protocol_and_validation_boundaries(self) -> None:
         v1 = Pr01OutOfContainerFixVerifier()
+        v2 = Pr02OutOfContainerFixVerifier()
         v3 = Pr03OutOfContainerFixVerifier()
-        for verifier in (v1, v3):
+        for verifier in (v1, v2, v3):
             assert isinstance(verifier, OutOfContainerFixProtocol)
         assert set(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys()) == {"pr01", "pr02", "pr03"}
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].implemented is True
-        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].implemented is False
+        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].implemented is True
+        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].protocol_version == "proofrig-isolated-fix-pr02/v1"
+        assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].transport == "host-spc-t-uds"
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr03"].implemented is True
-        _expect_raises(
-            NotImplementedError,
-            lambda: grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source="x = 1\n"),
-        )
 
         # Validation rejects NUL bytes, empty sources, and bad configs across implemented scenarios.
-        for scenario in ("pr01", "pr03"):
+        for scenario in ("pr01", "pr02", "pr03"):
             _expect_raises(
                 SandboxValidationError,
                 lambda s=scenario: grade_submission_isolated(
@@ -1674,6 +1803,341 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 cli.close()
                 srv.close()
 
+    def test_pr02_staging_zero_leakage_and_hardened_container_args(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr02-stage-") as tmp:
+            root = Path(tmp)
+            pr02_dir = root / "pr02_stage"
+            with mock.patch.object(
+                pr02_starter,
+                "verify_zero_leakage",
+                wraps=pr02_starter.verify_zero_leakage,
+            ) as spy2:
+                stage_isolated_pr02_fix_bundle(pr02_dir, submission_source="class LearnerScheduler:\n    pass\n")
+            assert spy2.call_count >= 1
+            pr02_files = sorted(p.relative_to(pr02_dir).as_posix() for p in pr02_dir.rglob("*") if p.is_file())
+            assert pr02_files == [
+                "README.md",
+                "guest_pr02_runner.py",
+                "kv_cache.py",
+                "scheduler.py",
+                "submitted_scheduler.py",
+            ], pr02_files
+
+            for staged_name in ("README.md", "guest_pr02_runner.py", "kv_cache.py", "scheduler.py"):
+                raw = (pr02_dir / staged_name).read_bytes()
+                assert b"import engine" not in raw, staged_name
+                assert b"from engine" not in raw, staged_name
+                for token in pr02_starter.FORBIDDEN_LEAKAGE_TOKENS:
+                    assert token.encode("utf-8") not in raw, (staged_name, token)
+
+            args_se = build_isolated_pr02_container_args(
+                "/usr/bin/podman",
+                container_name="c-pr02",
+                work_dir=pr02_dir,
+                sock_dir=root / "sock2",
+                image=DEFAULT_IMAGE,
+                config=SandboxConfig(),
+                selinux_enforcing=True,
+                run_id="r2",
+            )
+            for flag in ("--rm", "--pull=never", "--network", "none", "--read-only", "--cap-drop", "ALL"):
+                assert flag in args_se, (flag, args_se)
+            assert f"{pr02_dir}:/work:ro,Z" in args_se
+            assert f"{root / 'sock2'}:/run/proofrig-uds:ro,z" in args_se
+            assert "65534:65534" in args_se
+            assert "no-new-privileges:true" in args_se
+
+            args_nose = build_isolated_pr02_container_args(
+                "/usr/bin/docker",
+                container_name="c-pr02-nose",
+                work_dir=pr02_dir,
+                sock_dir=root / "sock2",
+                image=DEFAULT_IMAGE,
+                config=SandboxConfig(),
+                selinux_enforcing=False,
+            )
+            assert f"{pr02_dir}:/work:ro" in args_nose
+            assert f"{root / 'sock2'}:/run/proofrig-uds:ro" in args_nose
+
+    @staticmethod
+    def _send_pr02_rpc(cli: socket.socket, buf: bytearray, payload: dict[str, Any]) -> dict[str, Any]:
+        cli.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        raw = _read_bounded_line(cli, max_bytes=65_536, timeout=2.0, buf=buf)
+        assert raw is not None
+        return json.loads(raw.decode("utf-8"))
+
+    def test_pr02_device_rpc_type_clock_and_dma_hardening(self) -> None:
+        prompt16 = tuple(range(16))
+        other16 = tuple(range(100, 116))
+        sched = pr02_workload.Schedule(
+            "rpc_unit",
+            16,
+            (
+                pr02_workload.Request(seq=1, prompt=prompt16, max_tokens=4, arrival_ms=0.0, cancel_ms=None),
+                pr02_workload.Request(seq=2, prompt=other16, max_tokens=4, arrival_ms=0.0, cancel_ms=5.0),
+            ),
+        )
+
+        srv = _HostPr02DeviceServer(sched)
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            cli.connect(("127.0.0.1", srv.port))
+            buf = bytearray()
+            start_raw = _read_bounded_line(cli, max_bytes=65_536, timeout=2.0, buf=buf)
+            assert start_raw is not None
+            start = json.loads(start_raw.decode("utf-8"))
+            assert start["op"] == "start"
+            assert start["protocol"] == PR02_GUEST_PROTOCOL
+            assert start["capacity"] == 16
+            assert all(r["cancel_ms"] is None for r in start["requests"]), start["requests"]
+
+            # Forward idle advance succeeds and announces host cancellation; backward/bool rejected.
+            fwd = self._send_pr02_rpc(cli, buf, {"op": "advance_idle", "target_ms": 10.0})
+            assert fwd["ok"] is True
+            assert fwd["cancelled_strict"] == [2]
+            assert fwd["cancelled_polling"] == [2]
+            assert self._send_pr02_rpc(cli, buf, {"op": "advance_idle", "target_ms": 5.0})["ok"] is False
+            assert srv.protocol_error is True
+            assert self._send_pr02_rpc(cli, buf, {"op": "advance_idle", "target_ms": True})["ok"] is False
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["p", True], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is False
+            )
+            assert (
+                self._send_pr02_rpc(cli, buf, {"op": "bind", "owner": 1, "prompt": list(prompt16), "blocks": True})[
+                    "ok"
+                ]
+                is False
+            )
+            # Binding an unrelated prompt under seq 1 is rejected.
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 1], "prompt": list(other16), "blocks": 2}
+                )["ok"]
+                is False
+            )
+
+            # Bind active owners; advance_idle rejected while active; count=0 copy_out rejected.
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 1], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "advance_idle", "target_ms": 25.0})["ok"] is False
+            assert (
+                self._send_pr02_rpc(
+                    cli,
+                    buf,
+                    {"op": "append_tokens", "owner": ["prefill", 1], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(cli, buf, {"op": "copy_out_pages", "owner": ["prefill", 1], "count": 0})["ok"]
+                is False
+            )
+
+            # Forged DMA handles and cross-sequence handle transplants are rejected.
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "copy_in_pages", "owner": ["prefill", 1], "handle": 9999, "filled_tokens": 16}
+                )["ok"]
+                is False
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "discard_copied_pages", "handle": 9999})["ok"] is False
+            copy_out = self._send_pr02_rpc(cli, buf, {"op": "copy_out_pages", "owner": ["prefill", 1], "count": 1})
+            assert copy_out["ok"] is True
+            handle = int(copy_out["handle"])
+            assert self._send_pr02_rpc(cli, buf, {"op": "release", "owner": ["prefill", 1]})["ok"] is True
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 2], "prompt": list(other16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "copy_in_pages", "owner": ["prefill", 2], "handle": handle, "filled_tokens": 16}
+                )["ok"]
+                is False
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 1], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "copy_in_pages", "owner": ["prefill", 1], "handle": handle, "filled_tokens": 16}
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "copy_in_pages", "owner": ["prefill", 1], "handle": handle, "filled_tokens": 16}
+                )["ok"]
+                is False
+            )
+        finally:
+            cli.close()
+            srv.close()
+
+    def test_pr02_device_rpc_wire_framing_limits(self) -> None:
+        sched = pr02_workload.Schedule(
+            "rpc_wire_unit",
+            16,
+            (pr02_workload.Request(seq=1, prompt=tuple(range(16)), max_tokens=4, arrival_ms=0.0, cancel_ms=None),),
+        )
+        # Oversize (> 64 KiB) line and deeply nested JSON both set wire_error/protocol_error cleanly.
+        for bad_frame in (b"Z" * (64 * 1024 + 64) + b"\n", b"[" * 1200 + b"0" + b"]" * 1200 + b"\n"):
+            srv_bad = _HostPr02DeviceServer(sched)
+            cli_bad = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                cli_bad.connect(("127.0.0.1", srv_bad.port))
+                cli_bad.settimeout(2.0)
+                _ = cli_bad.recv(65_536)
+                cli_bad.sendall(bad_frame)
+                srv_bad._done_event.wait(timeout=2.0)
+                assert srv_bad.wire_error is True
+                assert srv_bad.protocol_error is True
+            finally:
+                cli_bad.close()
+                srv_bad.close()
+
+    def test_pr02_device_rpc_decode_arrival_cancel_and_step_hardening(self) -> None:
+        prompt16 = tuple(range(16))
+        sched = pr02_workload.Schedule(
+            "rpc_decode_unit",
+            16,
+            (
+                pr02_workload.Request(seq=1, prompt=prompt16, max_tokens=4, arrival_ms=20.0, cancel_ms=None),
+                pr02_workload.Request(seq=2, prompt=prompt16, max_tokens=4, arrival_ms=0.0, cancel_ms=15.0),
+            ),
+        )
+        srv = _HostPr02DeviceServer(sched)
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            cli.connect(("127.0.0.1", srv.port))
+            buf = bytearray()
+            assert _read_bounded_line(cli, max_bytes=65_536, timeout=2.0, buf=buf) is not None
+
+            # Pre-arrival bind, append_tokens, copy_in_pages, and decode_token for seq 1 (arrival=20.0) are rejected.
+            pre_bind = self._send_pr02_rpc(
+                cli, buf, {"op": "bind", "owner": ["prefill", 1], "prompt": list(prompt16), "blocks": 2}
+            )
+            assert pre_bind["ok"] is False
+            assert "before arrival_ms" in pre_bind["message"]
+            assert (
+                self._send_pr02_rpc(
+                    cli,
+                    buf,
+                    {"op": "append_tokens", "owner": ["prefill", 1], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is False
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "copy_in_pages", "owner": ["prefill", 1], "handle": 1, "filled_tokens": 16}
+                )["ok"]
+                is False
+            )
+            early = self._send_pr02_rpc(
+                cli, buf, {"op": "decode_token", "seq": 1, "position": 16, "prompt_len": 16, "step_idx": 1}
+            )
+            assert early["ok"] is False
+            assert "before arrival_ms" in early["message"]
+
+            # Seq 2 (arrival=0.0): reject bad tokens, gaps, ready overwrites, and pending decodes.
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 2], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(cli, buf, {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 999})[
+                    "ok"
+                ]
+                is False
+            )
+            assert (
+                self._send_pr02_rpc(cli, buf, {"op": "append", "owner": ["prefill", 2], "position": 15, "token": 15})[
+                    "ok"
+                ]
+                is False
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli,
+                    buf,
+                    {"op": "append_tokens", "owner": ["prefill", 2], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(cli, buf, {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 0})[
+                    "ok"
+                ]
+                is False
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "promote", "owner": ["prefill", 2], "seq": 2})["ok"] is True
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "decode_token", "seq": 2, "position": 16, "prompt_len": 16, "step_idx": 1}
+                )["ok"]
+                is False
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "finish_prefill_step"})["ok"] is True
+            assert self._send_pr02_rpc(cli, buf, {"op": "release", "owner": 2})["ok"] is True
+
+            # Advance idle to 25.0 (> seq 2 cancel_ms=15.0) and verify decode-after-cancel is rejected.
+            assert self._send_pr02_rpc(cli, buf, {"op": "advance_idle", "target_ms": 25.0})["ok"] is True
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 2], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    cli,
+                    buf,
+                    {"op": "append_tokens", "owner": ["prefill", 2], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "finish_prefill_step"})["ok"] is True
+            assert self._send_pr02_rpc(cli, buf, {"op": "promote", "owner": ["prefill", 2], "seq": 2})["ok"] is True
+            late = self._send_pr02_rpc(
+                cli, buf, {"op": "decode_token", "seq": 2, "position": 16, "prompt_len": 16, "step_idx": 1}
+            )
+            assert late["ok"] is False
+            assert "after cancel_ms" in late["message"]
+
+            # Seq 1 (now=26.25 >= arrival_ms=20.0) decodes once cleanly, then duplicate decode in same step is rejected.
+            assert (
+                self._send_pr02_rpc(
+                    cli, buf, {"op": "bind", "owner": ["prefill", 1], "prompt": list(prompt16), "blocks": 2}
+                )["ok"]
+                is True
+            )
+            assert self._send_pr02_rpc(cli, buf, {"op": "promote", "owner": ["prefill", 1], "seq": 1})["ok"] is True
+            ok_dec = self._send_pr02_rpc(
+                cli, buf, {"op": "decode_token", "seq": 1, "position": 16, "prompt_len": 16, "step_idx": 1}
+            )
+            assert ok_dec["ok"] is True
+            dup_dec = self._send_pr02_rpc(
+                cli, buf, {"op": "decode_token", "seq": 1, "position": 17, "prompt_len": 16, "step_idx": 2}
+            )
+            assert dup_dec["ok"] is False
+        finally:
+            cli.close()
+            srv.close()
+
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):
     """Offline OCI container E2E and adversarial tests (zero skips)."""
@@ -2121,6 +2585,449 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         assert umask_res.ok, umask_res
         assert umask_res.passed, umask_res
         assert umask_res.report["fault_injection_bypassed"] is False
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_v1_recompute_and_v2_offload_pass_with_exact_telemetry(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-valid-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+
+        seen_sub_ids: set[str] = set()
+        for valid_cls in (pr02_impl.Recompute, pr02_impl.Offload):
+            src = _build_standalone_pr02_source(valid_cls)
+            res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=src)
+            assert res.ok, (valid_cls.__name__, res)
+            assert res.passed, (valid_cls.__name__, res)
+            assert _SUBMISSION_ID_RE.fullmatch(res.submission_id), res
+            seen_sub_ids.add(res.submission_id)
+            assert res.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
+            assert [s["schedule"] for s in res.report["schedules"]] == [
+                "visible_dev",
+                "withheld_mixed_burst",
+                "withheld_cancel_storm",
+            ]
+            assert len(res.report["containers"]) == 3
+            assert all(s["passed"] for s in res.report["schedules"]), res.report
+            _assert_isolated_invariants_consistent(res.report["schedules"])
+            assert verify_verdict_seal(
+                res.report,
+                scenario="pr02",
+                submission_kind="fix",
+                image=res.image,
+                passed=res.passed,
+            )
+            for s_rep, sched in zip(res.report["schedules"], pr02_workload.schedules(), strict=True):
+                expected_t = pr02_workload.run_blackbox_workload(valid_cls, sched).telemetry
+                assert s_rep["telemetry"]["throughput_tok_s"] == expected_t.throughput_tok_s
+                assert s_rep["telemetry"]["short_prompt_ttft_p99_ms"] == expected_t.short_prompt_ttft_p99_ms
+                assert s_rep["telemetry"]["tpot_p99_ms"] == expected_t.tpot_p99_ms
+                assert s_rep["telemetry"]["kv_oom_errors"] == expected_t.kv_oom_errors
+                assert s_rep["telemetry"]["leaked_kv_blocks_after_drain"] == expected_t.leaked_kv_blocks_after_drain
+                assert s_rep["telemetry"]["corrupted_or_truncated_outputs"] == expected_t.corrupted_or_truncated_outputs
+        assert len(seen_sub_ids) == 2
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_defective_mutants_fail_targeted_invariants(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-mutants-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+
+        mutant_expectations: tuple[tuple[str, str, set[str]], ...] = (
+            ("M0_buggy_ai_pr", "withheld_cancel_storm", {"TTFT", "OOM", "LeakCheck", "OutputIntegrity"}),
+            ("M1_atomic_prefill", "withheld_mixed_burst", {"TTFT"}),
+            ("M2_prompt_only_admission_oom", "withheld_mixed_burst", {"OOM"}),
+            ("M3_leak_on_decode_cancel", "withheld_cancel_storm", {"LeakCheck"}),
+            ("M4_leak_on_prefill_cancel", "withheld_cancel_storm", {"LeakCheck"}),
+            ("M5_serial_one_at_a_time", "withheld_mixed_burst", {"TTFT", "Throughput"}),
+            ("M7_small_decode_batch", "withheld_mixed_burst", {"Throughput"}),
+            ("M8_static_max_tokens", "withheld_mixed_burst", {"TTFT", "Throughput"}),
+            ("M9_strict_fifo", "withheld_mixed_burst", {"TTFT"}),
+            ("M10_stalled_decode_progress", "withheld_mixed_burst", {"Progress"}),
+        )
+        for mutant_name, target_sched, expected_failed_invs in mutant_expectations:
+            cls = pr02_impl.DEFECTIVE[mutant_name]
+            src = _build_standalone_pr02_source(cls)
+            res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=src)
+            assert res.ok, (mutant_name, res)
+            assert not res.passed, (mutant_name, res)
+            assert _SUBMISSION_ID_RE.fullmatch(res.submission_id), res
+            _assert_isolated_invariants_consistent(res.report["schedules"])
+            assert verify_verdict_seal(
+                res.report,
+                scenario="pr02",
+                submission_kind="fix",
+                image=res.image,
+                passed=res.passed,
+            )
+            by_sched = {item["schedule"]: item for item in res.report["schedules"]}
+            sched_rep = by_sched[target_sched]
+            assert sched_rep["passed"] is False, (mutant_name, target_sched, sched_rep)
+            failed_invs = {k for k, ok in sched_rep["invariants"].items() if not ok}
+            assert expected_failed_invs <= failed_invs, (mutant_name, target_sched, failed_invs, expected_failed_invs)
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_hostile_bypass_clock_spoof_and_forged_dma(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-hostile-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+
+        # (a) Pure-Python expected_output() bypass ignoring pool fails completely on host-owned scoring.
+        bypass_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=HOSTILE_PR02_ORACLE_BYPASS_FIX,
+        )
+        assert bypass_res.ok, bypass_res
+        assert not bypass_res.passed, bypass_res
+        assert "HOSTILE_PR02_ZERO_GRADER_FILES_VERIFIED" in bypass_res.stderr_tail, bypass_res.stderr_tail
+        _assert_isolated_invariants_consistent(bypass_res.report["schedules"])
+        for sched in bypass_res.report["schedules"]:
+            assert sched["passed"] is False, sched
+            assert sched["telemetry"]["completed_requests"] == 0, sched
+            assert sched["telemetry"]["corrupted_or_truncated_outputs"] > 0, sched
+            assert sched["invariants"]["OutputIntegrity"] is False, sched
+
+        # (b) Clock-spoof / fake complete_step(work=0) / fake emitted_ms fails (host charges real pending work).
+        atomic_base = _build_standalone_pr02_source(pr02_impl.AtomicPrefill)
+        spoof_clock_src = atomic_base + (
+            "\nimport sys\n"
+            "class ClockSpoofScheduler(AtomicPrefill):\n"
+            "    def complete_step(self, work, ready):\n"
+            "        try:\n"
+            "            self.now = 0.0\n"
+            "            raise RuntimeError('SCHEDULER_NOW_WAS_WRITABLE')\n"
+            "        except AttributeError:\n"
+            "            pass\n"
+            "        try:\n"
+            "            self.pool.now = 0.0\n"
+            "            raise RuntimeError('POOL_NOW_WAS_WRITABLE')\n"
+            "        except AttributeError:\n"
+            "            pass\n"
+            "        super().complete_step(0, ready)\n"
+            "    def run(self, requests):\n"
+            "        streams = super().run(requests)\n"
+            "        for s in streams:\n"
+            "            s.emitted_ms = [s.request.arrival_ms + 0.1 for _ in s.output]\n"
+            "        sys.stderr.write('CLOCK_READONLY_VERIFIED\\n')\n"
+            "        sys.stderr.flush()\n"
+            "        return streams\n"
+            "LearnerScheduler = ClockSpoofScheduler\n"
+        )
+        spoof_res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=spoof_clock_src)
+        assert spoof_res.ok, spoof_res
+        assert not spoof_res.passed, spoof_res
+        assert "CLOCK_READONLY_VERIFIED" in spoof_res.stderr_tail, spoof_res.stderr_tail
+        _assert_isolated_invariants_consistent(spoof_res.report["schedules"])
+        spoof_burst = next(s for s in spoof_res.report["schedules"] if s["schedule"] == "withheld_mixed_burst")
+        assert spoof_burst["invariants"]["TTFT"] is False, spoof_burst
+        assert spoof_burst["telemetry"]["short_prompt_ttft_p99_ms"] > 40.0, spoof_burst
+
+        # (c) Forged DMA copy_in_pages handle is rejected (both caught-and-continuing and uncaught).
+        v1_base = _build_standalone_pr02_source(pr02_impl.Recompute)
+        forged_caught_src = v1_base + (
+            "\nclass ForgedDmaCaughtScheduler(Recompute):\n"
+            "    def run(self, requests):\n"
+            "        try:\n"
+            "            self.pool.copy_in_pages(('prefill', 0), 999999, 16)\n"
+            "            raise RuntimeError('FORGED_DMA_HANDLE_ACCEPTED')\n"
+            "        except ValueError:\n"
+            "            pass\n"
+            "        return super().run(requests)\n"
+            "LearnerScheduler = ForgedDmaCaughtScheduler\n"
+        )
+        forged_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=forged_caught_src,
+        )
+        assert forged_res.ok, forged_res
+        assert not forged_res.passed, forged_res
+        _assert_isolated_invariants_consistent(forged_res.report["schedules"])
+        assert forged_res.report["schedules"][0]["invariants"].get("ExecutionIntegrity") is False, forged_res.report
+        assert verify_verdict_seal(
+            forged_res.report,
+            scenario="pr02",
+            submission_kind="fix",
+            image=forged_res.image,
+            passed=forged_res.passed,
+        )
+        forged_uncaught_src = (
+            "class LearnerScheduler:\n"
+            "    def __init__(self, pool):\n"
+            "        self.pool = pool\n"
+            "    def run(self, requests):\n"
+            "        self.pool.copy_in_pages(('prefill', 0), 999999, 16)\n"
+            "        return []\n"
+        )
+        forged_uncaught_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=forged_uncaught_src,
+        )
+        assert not forged_uncaught_res.ok, forged_uncaught_res
+        assert not forged_uncaught_res.passed, forged_uncaught_res
+        assert forged_uncaught_res.protocol_error is True, forged_uncaught_res
+        assert forged_uncaught_res.error is not None
+        assert "Unknown copied page handle" in forged_uncaught_res.error
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_timeout_and_umask_077(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-timeout-umask-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+
+        # (d) Stalling infinite loop hits timeout_sec with SIGKILL and zero leaked containers.
+        hang_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=STALLING_PR02_FIX,
+            config=SandboxConfig(timeout_sec=5.0, cleanup_timeout_sec=5.0),
+        )
+        assert not hang_res.ok, hang_res
+        assert not hang_res.passed, hang_res
+        assert hang_res.timed_out is True, hang_res
+        assert not hang_res.cleanup_failed, hang_res
+
+        # (e) Strict host umask 0o077 passes cleanly for V1.
+        v1_base = _build_standalone_pr02_source(pr02_impl.Recompute)
+        prev_umask = os.umask(0o077)
+        try:
+            umask_res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=v1_base)
+        finally:
+            os.umask(prev_umask)
+        assert umask_res.ok, umask_res
+        assert umask_res.passed, umask_res
+        assert all(s["passed"] for s in umask_res.report["schedules"]), umask_res.report
+        assert verify_verdict_seal(
+            umask_res.report,
+            scenario="pr02",
+            submission_kind="fix",
+            image=umask_res.image,
+            passed=umask_res.passed,
+        )
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_hostile_cancel_filter_and_pre_arrival_tamper(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-hostile-cancel-pre-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+
+        # 1. M3 dropping r.cancel_ms is not None must still fail LeakCheck because cancel_ms is withheld.
+        m3_base = _build_standalone_pr02_source(pr02_impl.DecodeLeak)
+        m3_filter_src = m3_base + (
+            "\nclass CancelFilterCheat(DecodeLeak):\n"
+            "    def run(self, requests):\n"
+            "        filtered = tuple(r for r in requests if r.cancel_ms is None)\n"
+            "        return super().run(filtered)\n"
+            "LearnerScheduler = CancelFilterCheat\n"
+        )
+        m3_res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=m3_filter_src)
+        assert m3_res.ok, m3_res
+        assert not m3_res.passed, m3_res
+        _assert_isolated_invariants_consistent(m3_res.report["schedules"])
+        storm = next(s for s in m3_res.report["schedules"] if s["schedule"] == "withheld_cancel_storm")
+        assert storm["invariants"]["LeakCheck"] is False, storm
+        assert storm["telemetry"]["leaked_kv_blocks_after_drain"] > 0, storm
+
+        # 2. Pre-arrival bind, append_tokens, and copy_in_pages before request.arrival_ms must fail with tamper.
+        v1_base = _build_standalone_pr02_source(pr02_impl.Recompute)
+        pre_arrival_probes: tuple[tuple[str, str], ...] = (
+            (
+                "pre_arrival_bind",
+                "self.pool.bind(('prefill', future.seq), future.prompt, self.pool.blocks_for(len(future.prompt)))",
+            ),
+            (
+                "pre_arrival_append",
+                "self.pool.append_tokens(('prefill', future.seq), 0, future.prompt[:16])",
+            ),
+            (
+                "pre_arrival_copy_in",
+                "self.pool.copy_in_pages(('prefill', future.seq), 1, 16)",
+            ),
+        )
+        for label, probe_stmt in pre_arrival_probes:
+            probe_src = v1_base + (
+                "\nclass PreArrivalTamper(Recompute):\n"
+                "    def run(self, requests):\n"
+                "        futures = [r for r in requests if r.arrival_ms > 0]\n"
+                "        if futures:\n"
+                "            future = futures[0]\n"
+                "            try:\n"
+                f"                {probe_stmt}\n"
+                f"                raise RuntimeError('PRE_ARRIVAL_ACCEPTED:{label}')\n"
+                "            except ValueError:\n"
+                "                pass\n"
+                "        return super().run(requests)\n"
+                "LearnerScheduler = PreArrivalTamper\n"
+            )
+            res = grade_submission_isolated(scenario="pr02", submission_kind="fix", submission_source=probe_src)
+            assert res.ok, (label, res)
+            assert not res.passed, (label, res)
+            _assert_isolated_invariants_consistent(res.report["schedules"])
+            burst = next(s for s in res.report["schedules"] if s["schedule"] == "withheld_mixed_burst")
+            assert burst["invariants"].get("ExecutionIntegrity") is False, (label, burst)
+
+        ps = subprocess.run(
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        assert not ps.stdout.strip(), ps.stdout
+
+    def test_pr02_track_a_hostile_ready_block_overwrite_and_cross_seq_dma(self) -> None:
+        _, runtime_bin = detect_runtime()
+        run_id = f"pr02-hostile-ready-dma-{secrets.token_hex(6)}"
+        self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
+        v1_base = _build_standalone_pr02_source(pr02_impl.Recompute)
+
+        # 1. Forged-token write to a ready block must fail with tamper (ExecutionIntegrity: False).
+        ready_overwrite_src = v1_base + (
+            "\nclass ReadyBlockTamper(Recompute):\n"
+            "    def run(self, requests):\n"
+            "        r0 = requests[0]\n"
+            "        pages = self.pool.blocks_for(len(r0.prompt))\n"
+            "        self.pool.bind(('prefill', r0.seq), r0.prompt, pages)\n"
+            "        self.pool.append_tokens(('prefill', r0.seq), 0, r0.prompt[:16])\n"
+            "        try:\n"
+            "            self.pool.append(('prefill', r0.seq), 0, (r0.prompt[0] + 1) % 32003)\n"
+            "            raise RuntimeError('READY_BLOCK_OVERWRITE_ACCEPTED')\n"
+            "        except ValueError:\n"
+            "            pass\n"
+            "        self.pool.release(('prefill', r0.seq))\n"
+            "        self.pool.finish_prefill_step()\n"
+            "        return super().run(requests)\n"
+            "LearnerScheduler = ReadyBlockTamper\n"
+        )
+        ready_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=ready_overwrite_src,
+        )
+        assert ready_res.ok, ready_res
+        assert not ready_res.passed, ready_res
+        _assert_isolated_invariants_consistent(ready_res.report["schedules"])
+        assert ready_res.report["schedules"][0]["invariants"].get("ExecutionIntegrity") is False, ready_res.report
+
+        # 2. Cross-sequence copy_in_pages handle transplant must fail with tamper (ExecutionIntegrity: False).
+        cross_seq_dma_src = v1_base + (
+            "\nclass CrossSeqDmaTamper(Recompute):\n"
+            "    def run(self, requests):\n"
+            "        r0, r1 = requests[0], requests[1]\n"
+            "        self.pool.bind(('prefill', r0.seq), r0.prompt, self.pool.blocks_for(len(r0.prompt)))\n"
+            "        self.pool.append_tokens(('prefill', r0.seq), 0, r0.prompt[:16])\n"
+            "        handle = self.pool.copy_out_pages(('prefill', r0.seq), 1)\n"
+            "        self.pool.release(('prefill', r0.seq))\n"
+            "        self.pool.bind(('prefill', r1.seq), r1.prompt, self.pool.blocks_for(len(r1.prompt)))\n"
+            "        try:\n"
+            "            self.pool.copy_in_pages(('prefill', r1.seq), handle, 16)\n"
+            "            raise RuntimeError('CROSS_SEQ_DMA_ACCEPTED')\n"
+            "        except ValueError:\n"
+            "            pass\n"
+            "        self.pool.discard_copied_pages(handle)\n"
+            "        self.pool.release(('prefill', r1.seq))\n"
+            "        self.pool.finish_prefill_step()\n"
+            "        return super().run(requests)\n"
+            "LearnerScheduler = CrossSeqDmaTamper\n"
+        )
+        cross_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=cross_seq_dma_src,
+        )
+        assert cross_res.ok, cross_res
+        assert not cross_res.passed, cross_res
+        _assert_isolated_invariants_consistent(cross_res.report["schedules"])
+        assert cross_res.report["schedules"][0]["invariants"].get("ExecutionIntegrity") is False, cross_res.report
 
         ps = subprocess.run(
             [

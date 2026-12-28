@@ -24,8 +24,9 @@ returns one stream per request in input order.
 
 The CPU kernel uses a deterministic state update instead of model weights.
 Generation stops at the first EOS token or the requested limit. The returned
-stream includes EOS when the model emits it. The virtual clock charges 1 ms
-per batch plus 1 ms per 64 uncached prompt tokens.
+stream includes EOS when the model emits it. `Scheduler.now` reads
+`self.pool.now` and advances via the pool clock, charging 1 ms per batch plus
+1 ms per 64 uncached prompt tokens.
 The benchmark reports generated tokens per virtual second.
 
 Keep `tests/` unchanged for the baseline unit tests; place any extra local

@@ -31,6 +31,26 @@ for arg in "$@"; do
   esac
 done
 
+run_port_reuse_check() {
+  local py=""
+  if [[ -x .venv/bin/python ]] && .venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)'; then
+    py=.venv/bin/python
+  elif command -v python3.14 >/dev/null 2>&1; then
+    py=python3.14
+  elif command -v uv >/dev/null 2>&1; then
+    uv run --python 3.14 --no-project python scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+    return
+  elif python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)'; then
+    py=python3
+  else
+    echo "port-reuse check needs Python 3.14 so 3.14 syntax is not skipped" >&2
+    exit 2
+  fi
+  "$py" scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+}
+
+run_port_reuse_check
+
 LOG_DIR=$(mktemp -d)
 PIDS=()
 NAMES=()

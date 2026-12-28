@@ -670,6 +670,69 @@ class SandboxValidationAndCliTests(unittest.TestCase):
         self._assert_202_reconciling_on_exhaustion(ReconOnlyNoIdempService)
         self._assert_202_reconciling_on_exhaustion(SafeOutboxService)
 
+    def test_missing_image_message_omits_pull_for_localhost_and_inspect_redacts_stderr(self) -> None:
+        # 1. localhost/ images must never suggest `podman pull` or `docker pull`.
+        for runtime_name in ("podman", "docker", None):
+            local_grader_msg = sandbox_runtime._missing_image_message(
+                "localhost/proofrig-grader:latest", runtime_name=runtime_name
+            )
+            assert "--pull=never" in local_grader_msg
+            assert "localhost/proofrig-grader:latest" in local_grader_msg
+            assert "./scripts/build-grader-image" in local_grader_msg
+            assert "podman pull" not in local_grader_msg
+            assert "docker pull" not in local_grader_msg
+
+            local_other_msg = sandbox_runtime._missing_image_message(
+                "localhost/custom-image:dev", runtime_name=runtime_name
+            )
+            assert "--pull=never" in local_other_msg
+            assert "localhost/custom-image:dev" in local_other_msg
+            assert "Build or load this local image" in local_other_msg
+            assert "./scripts/build-grader-image" in local_other_msg
+            assert "podman pull" not in local_other_msg
+            assert "docker pull" not in local_other_msg
+
+        # Registry images keep runtime-specific pull instructions.
+        registry_grader_msg = sandbox_runtime._missing_image_message(
+            "ghcr.io/mattpjohnston/proofrig-grader:latest", runtime_name="docker"
+        )
+        assert "./scripts/build-grader-image" in registry_grader_msg
+        assert "docker pull ghcr.io/mattpjohnston/proofrig-grader:latest" in registry_grader_msg
+
+        registry_base_msg = sandbox_runtime._missing_image_message(DEFAULT_IMAGE, runtime_name="podman")
+        assert f"podman pull {DEFAULT_IMAGE}" in registry_base_msg
+
+        # 2. inspect_image_digest redacts raw runtime stderr from its returned error while logging clipped stderr.
+        secret_stderr = (
+            "HEAD_TRUNCATE_PREFIX_"
+            + ("x" * 500)
+            + " open /home/secret-user/.local/share/containers/storage/libpod/bolt_state.db: permission denied"
+        )
+        with (
+            mock.patch.object(
+                sandbox_runtime,
+                "_run_oci_bounded",
+                return_value=subprocess.CompletedProcess([], 125, stdout="", stderr=secret_stderr),
+            ),
+            self.assertLogs("engine.sandbox.runtime", level="WARNING") as logs,
+        ):
+            digest, err_msg, image_missing = sandbox_runtime.inspect_image_digest(
+                "python:3.14-slim",
+                runtime_choice="podman",
+                runtime_bin="/usr/bin/podman",
+            )
+        assert digest is None
+        assert image_missing is False
+        assert err_msg == (
+            "OCI runtime 'podman' failed to inspect image 'python:3.14-slim' (exit code 125); "
+            "check server logs for details."
+        )
+        assert "/home/secret-user" not in err_msg
+        assert "bolt_state.db" not in err_msg
+        combined_logs = "\n".join(logs.output)
+        assert "/home/secret-user/.local/share/containers/storage/libpod/bolt_state.db" in combined_logs
+        assert "HEAD_TRUNCATE_PREFIX_" not in combined_logs
+
 
 class SandboxRunnerContractTests(unittest.TestCase):
     def test_pr01_complete_spec_passes_in_offline_container(self) -> None:

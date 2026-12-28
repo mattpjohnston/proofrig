@@ -397,7 +397,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         grader_mode=cast(GraderMode, args.grader_mode),
         usage_mode=cast(UsageMode, args.usage_mode),
         runtime=cast(RuntimeKind | None, args.runtime),
-        image=args.image,
+        image=args.image if args.image is not None else DEFAULT_IMAGE,
+        allow_env_image_override=args.image is None,
         agent_name=args.agent_name,
         model_id=args.model_id,
         reasoning_effort=args.reasoning_effort,
@@ -460,8 +461,8 @@ def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     )
     p_eval.add_argument(
         "--image",
-        default=DEFAULT_IMAGE,
-        help=f"Preloaded OCI image reference (default: {DEFAULT_IMAGE}).",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
     )
     p_eval.add_argument(
         "--agent-name",

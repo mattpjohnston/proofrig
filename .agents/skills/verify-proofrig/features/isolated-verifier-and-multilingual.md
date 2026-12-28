@@ -1,6 +1,6 @@
 # Out-of-container isolated verifier and multilingual OCI smoke
 
-ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) executes untrusted Track B `spec.py` submissions (all scenarios) and Track A PR-01 `checkout.py` submissions inside offline OCI containers while keeping reference/mutant grading, fault schedules, Stripe mock, SQLite audits, and SHA-256 provenance seals strictly on the host. The multilingual runner (`engine.sandbox.multilingual` / `scripts/smoke-multilingual-oci`) runs non-Python language suites (Go and POSIX/TAP) inside `--network=none --pull=never` OCI containers with resolved image digests.
+ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) executes untrusted Track B `spec.py` submissions across all three scenarios and Track A submissions for `PR-01` (`checkout.py`) and `PR-03` (`fanout.py`) inside offline OCI containers while keeping reference and mutant grading, fault schedules, mock Stripe and checkpoint fabric services, SQLite and on-disk inode audits, and SHA-256 provenance seals strictly on the host. The multilingual runner (`engine.sandbox.multilingual` and `scripts/smoke-multilingual-oci`) runs non-Python language suites (Go and POSIX/TAP) inside `--network=none --pull=never` OCI containers with resolved image digests.
 
 ## Sub-features
 
@@ -11,7 +11,7 @@ ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) execut
 
 ## How to get to it (user POV)
 
-- Call `engine.sandbox.isolated_verifier.grade_submission_isolated(scenario=..., submission_kind=..., submission_source=...)` and `verify_verdict_seal(...)` from Python (or via `grade_submission_in_sandbox(..., isolation_mode="out-of-container")`).
+- Call `engine.sandbox.isolated_verifier.grade_submission_isolated(scenario=..., submission_kind=..., submission_source=...)` and `verify_verdict_seal(...)` from Python, pass `isolation_mode="out-of-container"` to `grade_submission_in_sandbox(...)`, or run `uv run python -m engine.cli grade --isolation-mode out-of-container ...` locally.
 - Run `./scripts/smoke-multilingual-oci` in a terminal with `go` and `podman`/`docker` available locally.
 
 ## Driving it with verify-proofrig
@@ -29,5 +29,7 @@ Preconditions:
 
 ## Gotchas
 
-- Out-of-container Track A (`fix`) grading is currently implemented for `pr01`; `pr02` and `pr03` Track A isolated protocols fail closed with `NotImplementedError` rather than falling back to in-container grading.
+- Out-of-container Track A (`fix`) grading is merged on `main` (`2602c4f`) for `pr01` (`#23`) and `pr03` (`#33`, with per-test `proofrig.run` container leak scoping in `#40`). `pr02` Track A (`scheduler.py`) remains pending until merged and still fails closed with `NotImplementedError` rather than falling back to in-container grading. Default `proofrig grade`, `proofrig serve`, `proofrig eval`, and adapter paths remain in-container until `pr02` Track A and default out-of-container wiring land.
+- Wave 2 follow-up issues `#28` (expanded `verify-proofrig` feature docs, `engine/` file hash staleness checks in `doctor`, and configurable `PROOFRIG_WEB_PORT` Playwright isolation in `#35`) and `#30` (Harbor HTTP `503` retry handling, thread-safe `/api/harbor-score`, and bare carriage-return splitting in TAP parsing in `#34`) are closed.
+- Wave 4 API, CLI, and web updates (`#38` and `#39`) verify preloaded local OCI images in `GET /api/health` (returning `image_digest` on HTTP `200` or HTTP `503` with `"image_missing": true`), emit unique `submission_id` values and per-schedule `invariants` maps across `PR-01`, `PR-02`, and `PR-03`, add `spec.py` starter stubs to `PR-02` and `PR-03`, expose `--isolation-mode` on `proofrig grade`, and strip withheld tokens from exported web BYOP prompts and probes.
 - `scripts/smoke-multilingual-oci` requires a local `go` toolchain on `PATH` to compile the static Linux Go test binary before running it inside `docker.io/library/python:3.14-slim`.

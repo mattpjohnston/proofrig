@@ -27,6 +27,7 @@ from types import FrameType
 from typing import IO, Any, Literal, cast
 from urllib.parse import urlsplit
 
+from engine.sandbox.proc_utils import drain_pipe_selector, pgroup_alive, run_accept_loop
 from engine.sandbox.runtime import (
     DEFAULT_CLEANUP_TIMEOUT_SEC,
     DEFAULT_IMAGE,
@@ -768,16 +769,7 @@ class ApiEgressProxy:
 
     def _accept_loop(self) -> None:
         assert self._server_sock is not None
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._server_sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
-            worker.start()
-            self._worker_threads.append(worker)
+        run_accept_loop(self._server_sock, self._stop_event, self._handle_client, self._worker_threads)
 
     def _track_socket(self, sock: socket.socket) -> None:
         with self._lock:
@@ -1121,16 +1113,7 @@ class LoopbackToUnixBridge:
 
     def _accept_loop(self) -> None:
         assert self._srv is not None
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
-            worker.start()
-            self._workers.append(worker)
+        run_accept_loop(self._srv, self._stop_event, self._handle_client, self._workers)
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1147,48 +1130,18 @@ class LoopbackToUnixBridge:
                 upstream.close()
 
 
-def _pgroup_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _terminate_pgroup(proc: subprocess.Popen[bytes], *, grace_sec: float = 1.5) -> None:
     pgid = proc.pid
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline and (proc.poll() is None or _pgroup_alive(pgid)):
+    while time.monotonic() < deadline and (proc.poll() is None or pgroup_alive(pgid)):
         time.sleep(0.02)
-    if proc.poll() is None or _pgroup_alive(pgid):
+    if proc.poll() is None or pgroup_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=1.0)
-
-
-def _drain_pipe_selector(sel: selectors.BaseSelector, *, timeout: float, max_bytes: int) -> None:
-    for key, _ in sel.select(timeout=max(0.0, timeout)):
-        try:
-            chunk = os.read(key.fd, 8192)
-        except BlockingIOError:
-            continue
-        except OSError:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        if not chunk:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        buf = cast(bytearray, key.data)
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            del buf[: len(buf) - max_bytes]
 
 
 def _run_subprocess_bounded(
@@ -1239,14 +1192,14 @@ def _run_subprocess_bounded(
                 exit_code = proc.returncode if proc.returncode is not None else -9
                 break
             if sel.get_map():
-                _drain_pipe_selector(sel, timeout=min(0.05, remaining), max_bytes=max_bytes)
+                drain_pipe_selector(sel, timeout=min(0.05, remaining), max_bytes=max_bytes)
             else:
                 time.sleep(min(0.02, remaining))
     finally:
         _terminate_pgroup(proc, grace_sec=0.3)
         drain_deadline = time.monotonic() + 0.15
         while sel.get_map() and time.monotonic() < drain_deadline:
-            _drain_pipe_selector(sel, timeout=min(0.02, drain_deadline - time.monotonic()), max_bytes=max_bytes)
+            drain_pipe_selector(sel, timeout=min(0.02, drain_deadline - time.monotonic()), max_bytes=max_bytes)
         sel.close()
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -1290,7 +1243,8 @@ def run_agent_with_allowlist_proxy(
         child_env["PROOFRIG_CODING_NETWORK_POLICY"] = "api-allowlist-proxy"
         child_env["PROOFRIG_ALLOWED_API_ENDPOINTS"] = ",".join(canonical)
         if stage_adapters:
-            # Stage only the standalone agent_adapters module so withheld engine packages stay unreachable.
+            # Stage only pure-stdlib agent_adapters.py, proc_utils.py, and stub __init__.py files
+            # so withheld engine packages stay unreachable.
             stage_tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pr-adapter-pkg-")))
             _stage_bridge_dir(stage_tmp, include_agent_adapters=True)
             isolated_pkg = str(stage_tmp / "pypkg")
@@ -1346,18 +1300,28 @@ def _stage_bridge_dir(bridge_dir: Path, *, include_agent_adapters: bool) -> None
     bridge_py.write_text(_CONTAINER_BRIDGE_SCRIPT, encoding="utf-8")
     bridge_py.chmod(0o644)
     if include_agent_adapters:
-        # Stage ONLY the standalone pure-stdlib agent_adapters module (never withheld scenarios or graders).
-        adapter_src = Path(__file__).resolve().parent / "agent_adapters.py"
+        # Stage ONLY pure-stdlib agent_adapters and proc_utils (never runtime, scenarios, or graders).
+        engine_dir = Path(__file__).resolve().parent
+        adapter_src = engine_dir / "agent_adapters.py"
+        proc_utils_src = engine_dir / "sandbox" / "proc_utils.py"
         pkg_dir = bridge_dir / "pypkg" / "engine"
-        pkg_dir.mkdir(parents=True, exist_ok=True)
+        sandbox_pkg_dir = pkg_dir / "sandbox"
+        sandbox_pkg_dir.mkdir(parents=True, exist_ok=True)
         (bridge_dir / "pypkg").chmod(0o755)
         pkg_dir.chmod(0o755)
+        sandbox_pkg_dir.chmod(0o755)
         init_file = pkg_dir / "__init__.py"
         init_file.write_text('"""Isolated standalone adapter package."""\n', encoding="utf-8")
         init_file.chmod(0o644)
-        dst = pkg_dir / "agent_adapters.py"
-        shutil.copyfile(adapter_src, dst)
-        dst.chmod(0o644)
+        sandbox_init = sandbox_pkg_dir / "__init__.py"
+        sandbox_init.write_text('"""Isolated standalone sandbox helper package."""\n', encoding="utf-8")
+        sandbox_init.chmod(0o644)
+        for src, dst in (
+            (adapter_src, pkg_dir / "agent_adapters.py"),
+            (proc_utils_src, sandbox_pkg_dir / "proc_utils.py"),
+        ):
+            shutil.copyfile(src, dst)
+            dst.chmod(0o644)
 
 
 _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(

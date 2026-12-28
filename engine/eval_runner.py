@@ -57,6 +57,7 @@ from engine.run_record import (
     validate_run_record,
     validate_verifier_report,
 )
+from engine.sandbox.proc_utils import pgroup_alive
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
@@ -80,6 +81,7 @@ from engine.sandbox.runtime import (
     parse_unittest_ran_count,
     resolve_effective_image,
     run_starter_tests_in_sandbox,
+    stage_spec_grading_module,
 )
 
 GraderMode = Literal["sandbox", "local"]
@@ -378,33 +380,23 @@ def _host_load_avg() -> list[float]:
         return [0.0, 0.0, 0.0]
 
 
-def _process_group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_sec: float = 1.5) -> None:
     """Terminate and reap an owned session process group, including surviving background descendants."""
     pgid = proc.pid
-    if proc.poll() is None or _process_group_alive(pgid):
+    if proc.poll() is None or pgroup_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGTERM)
         deadline = time.monotonic() + grace_sec
         while time.monotonic() < deadline:
-            if proc.poll() is not None and not _process_group_alive(pgid):
+            if proc.poll() is not None and not pgroup_alive(pgid):
                 break
             time.sleep(0.02)
-    if proc.poll() is None or _process_group_alive(pgid):
+    if proc.poll() is None or pgroup_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
-            if proc.poll() is not None and not _process_group_alive(pgid):
+            if proc.poll() is not None and not pgroup_alive(pgid):
                 break
             time.sleep(0.01)
     if proc.poll() is None:
@@ -920,6 +912,7 @@ def _grade_submission_local(
         (staged_engine / "__init__.py").write_text('"""Staged local worker engine."""\n', encoding="utf-8")
         _copy_clean_python_tree(engine_root / "sandbox", staged_engine / "sandbox")
         _copy_clean_python_tree(engine_root / pkg_name, staged_engine / pkg_name)
+        stage_spec_grading_module(engine_root, staged_engine)
 
         sub_dir = stage_root / "submission"
         sub_dir.mkdir()

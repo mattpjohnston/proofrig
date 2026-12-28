@@ -47,6 +47,19 @@ class _BacklogHttpServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def send_json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
+    """Serialize a JSON payload and write a closed HTTP response, suppressing peer disconnects."""
+    body = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    # Client may time out and close socket after server finishes handling the request.
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        handler.wfile.write(body)
+
+
 class StripeMockServer:
     """Localhost HTTP mock of Stripe's Charges API with ground-truth ledger."""
 
@@ -59,17 +72,6 @@ class StripeMockServer:
 
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
-
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                # Client may time out and close socket after Stripe captures charge.
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                    self.wfile.write(body)
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
@@ -84,7 +86,7 @@ class StripeMockServer:
                             }
                             for c in state.charges
                         ]
-                    self._send_json(200, {"charges": rows})
+                    send_json_response(self, 200, {"charges": rows})
                     return
 
                 if parsed.path == "/v1/charges":
@@ -100,10 +102,10 @@ class StripeMockServer:
                             for c in state.charges
                             if not order_id or c.order_id == order_id
                         ]
-                    self._send_json(200, {"data": rows})
+                    send_json_response(self, 200, {"data": rows})
                     return
 
-                self._send_json(404, {"error": "not_found"})
+                send_json_response(self, 404, {"error": "not_found"})
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -112,7 +114,7 @@ class StripeMockServer:
                 parsed = urlparse(self.path)
 
                 if parsed.path != "/v1/charges":
-                    self._send_json(404, {"error": "not_found"})
+                    send_json_response(self, 404, {"error": "not_found"})
                     return
 
                 order_id = str(payload["order_id"])
@@ -129,7 +131,7 @@ class StripeMockServer:
                             fire_503 = True
                 if fire_503:
                     time.sleep(sched.base_latency_sec)
-                    self._send_json(503, {"error": "stripe_temporarily_unavailable"})
+                    send_json_response(self, 503, {"error": "stripe_temporarily_unavailable"})
                     return
 
                 # 2. Normal or slow Stripe processing latency.
@@ -163,7 +165,8 @@ class StripeMockServer:
                 if fire_timeout:
                     time.sleep(sched.capture_then_timeout_delay_sec)
 
-                self._send_json(
+                send_json_response(
+                    self,
                     200,
                     {
                         "charge_id": rec.charge_id,

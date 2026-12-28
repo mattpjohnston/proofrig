@@ -1,7 +1,7 @@
 """Metered coding-agent adapters, Decimal pre-call USD/GBP budget ledger, and JSONL transcript capture.
 
-This module uses Python stdlib only so it can execute standalone inside `--network=none` coding
-containers without exposing any withheld scenario or grader code.
+This module (with `engine.sandbox.proc_utils`) uses Python stdlib only so it can execute standalone
+inside `--network=none` coding containers without exposing any withheld scenario or grader code.
 """
 
 from __future__ import annotations
@@ -28,6 +28,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import FrameType
 from typing import Any, Literal, cast
+
+if not __package__:
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from engine.sandbox.proc_utils import drain_pipe_selector, pgroup_alive
 
 ProviderKind = Literal["anthropic", "openai", "openai-responses", "gemini"]
 CapKind = Literal["turns", "budget", "timeout"]
@@ -797,26 +804,6 @@ class _SigtermInterrupt(BaseException):
     """Internal exception raised to interrupt a blocked HTTP model call immediately on SIGTERM."""
 
 
-def _drain_tail_selector(sel: selectors.BaseSelector, *, timeout: float, max_tail_bytes: int) -> None:
-    for key, _ in sel.select(timeout=max(0.0, timeout)):
-        try:
-            chunk = os.read(key.fd, 8192)
-        except BlockingIOError:
-            continue
-        except OSError:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        if not chunk:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        buf = cast(bytearray, key.data)
-        buf.extend(chunk)
-        if len(buf) > max_tail_bytes:
-            del buf[: len(buf) - max_tail_bytes]
-
-
 def _run_bounded_command_capture(
     argv: list[str],
     *,
@@ -852,13 +839,13 @@ def _run_bounded_command_capture(
                 timed_out = True
                 _terminate_cli_group(proc)
                 break
-            _drain_tail_selector(sel, timeout=min(0.05, rem), max_tail_bytes=max_tail_bytes)
+            drain_pipe_selector(sel, timeout=min(0.05, rem), max_bytes=max_tail_bytes)
         drain_deadline = time.monotonic() + 0.1
         while sel.get_map() and time.monotonic() < drain_deadline:
-            _drain_tail_selector(
+            drain_pipe_selector(
                 sel,
                 timeout=min(0.02, drain_deadline - time.monotonic()),
-                max_tail_bytes=max_tail_bytes,
+                max_bytes=max_tail_bytes,
             )
     finally:
         _terminate_cli_group(proc)
@@ -1893,24 +1880,14 @@ class StreamJsonAdapterConfig:
     env: Mapping[str, str] | None = None
 
 
-def _pgroup_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _terminate_cli_group(proc: subprocess.Popen[bytes]) -> None:
     pgid = proc.pid
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline and (proc.poll() is None or _pgroup_alive(pgid)):
+    while time.monotonic() < deadline and (proc.poll() is None or pgroup_alive(pgid)):
         time.sleep(0.02)
-    if proc.poll() is None or _pgroup_alive(pgid):
+    if proc.poll() is None or pgroup_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):

@@ -314,6 +314,77 @@ class Pr05IsolatedVerifierContractTests(unittest.TestCase):
             sock.close()
             channel.close()
 
+    def test_control_channel_rejects_post_handshake_oversize_and_huge_wakeup(self) -> None:
+        # Post-handshake oversized frame must set protocol_error rather than failing generically.
+        oversize_ch = pr05_iso._HostControlChannel({"now_ms": 0.0, "max_workers": 16})
+        oversize_sock = socket.create_connection(("127.0.0.1", oversize_ch.port), timeout=2.0)
+        try:
+            _ = oversize_sock.recv(4096)
+            oversize_sock.sendall(
+                b'{"type":"ready","implementation":"x","in_memory_event_count":0,"store_max_fetch_rows":0}\n'
+            )
+            oversize_ch._ready_event.wait(timeout=1.5)
+
+            def _send_oversize() -> None:
+                _ = oversize_sock.recv(4096)
+                oversize_sock.sendall(b'{"type":"command_ack","req_id":1,"pad":"' + b"x" * (270 * 1024) + b'"}\n')
+
+            thread = threading.Thread(target=_send_oversize, daemon=True)
+            thread.start()
+            reply, timed_out = oversize_ch.send_command({"type": "step", "meta": {}}, deadline=time.monotonic() + 2.0)
+            thread.join(timeout=1.5)
+            assert reply is None
+            assert timed_out is False
+            assert oversize_ch.protocol_error is True
+        finally:
+            oversize_sock.close()
+            oversize_ch.close()
+
+        # Huge JSON integer wakeup_ms must be rejected as protocol_error instead of raising OverflowError.
+        assert pr05_iso._is_finite_number(10**400) is False
+        huge_ch = pr05_iso._HostControlChannel({"now_ms": 0.0, "max_workers": 16})
+        huge_sock = socket.create_connection(("127.0.0.1", huge_ch.port), timeout=2.0)
+        try:
+            _ = huge_sock.recv(4096)
+            huge_sock.sendall(
+                b'{"type":"ready","implementation":"x","in_memory_event_count":0,"store_max_fetch_rows":0}\n'
+            )
+            huge_ch._ready_event.wait(timeout=1.5)
+            huge_wakeup = json.dumps(
+                {
+                    "type": "command_ack",
+                    "req_id": 1,
+                    "ok": True,
+                    "wakeup_ms": 10**400,
+                    "in_memory_event_count": 0,
+                    "store_max_fetch_rows": 0,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+            def _send_huge() -> None:
+                _ = huge_sock.recv(4096)
+                huge_sock.sendall(huge_wakeup + b"\n")
+
+            thread = threading.Thread(target=_send_huge, daemon=True)
+            thread.start()
+            endpoint_srv = pr05_iso._HostEndpointServer(pr05_iso.EndpointClient(max_workers=16))
+            try:
+                _, _, _, _, ok, timed_out = pr05_iso._step_remote_phase_once(
+                    control=huge_ch,
+                    endpoint=endpoint_srv,
+                    deadline=time.monotonic() + 2.0,
+                )
+            finally:
+                endpoint_srv.close()
+            thread.join(timeout=1.5)
+            assert ok is False
+            assert timed_out is False
+            assert huge_ch.protocol_error is True
+        finally:
+            huge_sock.close()
+            huge_ch.close()
+
     def test_sqlite_audit_accepts_valid_db_and_catches_tampered_dlq(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr05-audit-ok-") as tmp:
             data_dir = Path(tmp) / "data"

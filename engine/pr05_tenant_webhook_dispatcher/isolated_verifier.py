@@ -137,7 +137,12 @@ def _is_strict_int(value: Any) -> TypeGuard[int]:
 
 
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _is_bounded_str(value: Any, *, max_len: int = _MAX_PR05_STRING_LEN) -> TypeGuard[str]:
@@ -547,7 +552,9 @@ class _HostControlChannel:
                 )
             except TimeoutError:
                 return None, time.monotonic() >= deadline
-            except OSError, ValueError:
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, _LineTooLongError):
+                    self.protocol_error = True
                 return None, False
 
         if raw is None:

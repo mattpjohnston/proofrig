@@ -37,6 +37,7 @@ from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import implementations as pr03_impl
 from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.isolated_verifier import (
+    _PRIVATE_DISCOVERY_STATE,
     _PRIVATE_SCENARIO_PROVIDERS,
     ISOLATION_MODE_OUT_OF_CONTAINER,
     OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS,
@@ -1148,7 +1149,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         v3 = Pr03OutOfContainerFixVerifier()
         for verifier in (v1, v2, v3):
             assert isinstance(verifier, OutOfContainerFixProtocol)
-        assert set(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys()) == {"pr01", "pr02", "pr03"}
+        assert {"pr01", "pr02", "pr03"}.issubset(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys())
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].implemented is True
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].implemented is True
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].protocol_version == "proofrig-isolated-fix-pr02/v1"
@@ -2321,8 +2322,9 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             )
         )
 
-        prev_provider = _PRIVATE_SCENARIO_PROVIDERS.get("pr04")
-        prev_spec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.get("pr04")
+        prev_done = _PRIVATE_DISCOVERY_STATE["done"]
+        prev_providers = dict(_PRIVATE_SCENARIO_PROVIDERS)
+        prev_specs = dict(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS)
         try:
             register_private_isolated_scenario(
                 PrivateIsolatedScenarioProvider(
@@ -2345,14 +2347,11 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             assert res.passed is True
             assert captured == [("x = 42\n", cfg)]
         finally:
-            if prev_provider is None:
-                _PRIVATE_SCENARIO_PROVIDERS.pop("pr04", None)
-            else:
-                _PRIVATE_SCENARIO_PROVIDERS["pr04"] = prev_provider
-            if prev_spec is None:
-                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop("pr04", None)
-            else:
-                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr04"] = prev_spec
+            _PRIVATE_DISCOVERY_STATE["done"] = prev_done
+            _PRIVATE_SCENARIO_PROVIDERS.clear()
+            _PRIVATE_SCENARIO_PROVIDERS.update(prev_providers)
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.clear()
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.update(prev_specs)
 
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):

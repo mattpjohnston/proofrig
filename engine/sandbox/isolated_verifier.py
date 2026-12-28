@@ -50,6 +50,7 @@ from engine.pr03_checkpoint_fanout import fabric as pr03_fabric
 from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import resources as pr03_resources
 from engine.pr03_checkpoint_fanout import starter as pr03_starter
+from engine.sandbox.proc_utils import run_accept_loop
 from engine.sandbox.runtime import (
     SANDBOX_RUN_LABEL_KEY,
     STDERR_TAIL_CHARS,
@@ -1302,16 +1303,7 @@ class UdsToTcpRelay:
 
     def _accept_loop(self) -> None:
         assert self._srv is not None
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
-            worker.start()
-            self._workers.append(worker)
+        run_accept_loop(self._srv, self._stop_event, self._handle_client, self._workers)
 
     def _handle_http_gated(self, client: socket.socket) -> socket.socket | None:
         client.settimeout(10.0)
@@ -4913,12 +4905,13 @@ class _HostPr03FabricServer:
                 self._verified_sources[(host_id, chunk_id)] = (chunk_path, inode_key)
 
     def _revoke_verified_locked(self, key: tuple[str, int]) -> None:
-        self._verified_ready_ms.pop(key, None)
-        verified_inode = self._verified_inodes.pop(key, None)
-        self._verified_sources.pop(key, None)
-        inodes_for_chunk = self._delivered_inodes.get(key)
-        if inodes_for_chunk is not None and verified_inode is not None:
-            inodes_for_chunk.discard(verified_inode)
+        pr03_fabric.revoke_verified_entry(
+            key,
+            verified_ready_ms=self._verified_ready_ms,
+            verified_inodes=self._verified_inodes,
+            verified_sources=self._verified_sources,
+            delivered_inodes=self._delivered_inodes,
+        )
 
     def _verified_ready_if_intact_locked(self, host_id: str, chunk_id: int) -> float | None:
         key = (host_id, chunk_id)
@@ -4957,26 +4950,10 @@ class _HostPr03FabricServer:
             self._revoke_verified_locked(key)
 
     def _select_bit_flip_locked(self, chunk_id: int, dst_host: str) -> pr03_fabric.BitFlipFault | None:
-        for idx, fault in enumerate(self._bit_flips):
-            if fault.chunk_id != chunk_id:
-                continue
-            if fault.target_node is not None and fault.target_node != dst_host:
-                continue
-            attempt_num = self._fault_attempts.get(idx, 0) + 1
-            self._fault_attempts[idx] = attempt_num
-            if attempt_num == fault.attempt:
-                return fault
-        return None
+        return pr03_fabric.select_bit_flip_fault(self._bit_flips, self._fault_attempts, chunk_id, dst_host)
 
     def _select_crash_rule_locked(self, dst_host: str, chunk_id: int) -> pr03_fabric.CrashInjectRule | None:
-        key = (dst_host, chunk_id)
-        if key in self._crash_fired:
-            return None
-        for rule in self._crash_rules:
-            if rule.node_id == dst_host and rule.chunk_id == chunk_id:
-                self._crash_fired.add(key)
-                return rule
-        return None
+        return pr03_fabric.select_crash_rule(self._crash_rules, self._crash_fired, dst_host, chunk_id)
 
     def _handle_open_file_locked(
         self,

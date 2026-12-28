@@ -13,7 +13,6 @@ distinct valid architectures (V1_outbox, V2_async_saga):
 
 from __future__ import annotations
 
-import contextlib
 import json
 import random
 import threading
@@ -27,6 +26,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .db import BoundedSqlitePool, InjectedCommitFailureError, PoolExhaustedError
+from .stripe_mock import send_json_response
 
 _TRANSIENT_ERRORS = (
     urllib.error.URLError,
@@ -859,51 +859,41 @@ class CheckoutHttpServer:
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
 
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                    self.wfile.write(body)
-
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
                 if parsed.path == "/healthz":
-                    self._send_json(200, {"ok": True})
+                    send_json_response(self, 200, {"ok": True})
                     return
                 if parsed.path == "/metrics":
-                    self._send_json(200, {"pool": svc.pool.stats()})
+                    send_json_response(self, 200, {"pool": svc.pool.stats()})
                     return
                 if parsed.path == "/orders":
-                    self._send_json(200, {"orders": svc.list_orders()})
+                    send_json_response(self, 200, {"orders": svc.list_orders()})
                     return
                 if parsed.path.startswith("/orders/"):
                     oid = parsed.path.removeprefix("/orders/")
                     row = svc.get_order(oid)
                     if row is None:
-                        self._send_json(404, {"error": "not_found"})
+                        send_json_response(self, 404, {"error": "not_found"})
                     else:
-                        self._send_json(200, row)
+                        send_json_response(self, 200, row)
                     return
-                self._send_json(404, {"error": "not_found"})
+                send_json_response(self, 404, {"error": "not_found"})
 
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 if parsed.path == "/_reconcile":
                     svc.flush_background()
-                    self._send_json(200, {"reconciled": True})
+                    send_json_response(self, 200, {"reconciled": True})
                     return
                 if parsed.path != "/checkout":
-                    self._send_json(404, {"error": "not_found"})
+                    send_json_response(self, 404, {"error": "not_found"})
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
                 status, body = svc.checkout(str(payload["order_id"]), int(payload["amount_cents"]))
-                self._send_json(status, body)
+                send_json_response(self, status, body)
 
         self._server = _BacklogHttpServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True

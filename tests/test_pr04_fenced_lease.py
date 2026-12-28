@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import random
 import sqlite3
 import subprocess
 import sys
@@ -29,20 +30,15 @@ from engine.pr04_fenced_lease_lock.lease_manager import (
     LeaseBackend,
     LeaseManager,
     LedgerJob,
-    PreparedWrite,
-    StoreWriteRpc,
 )
 from engine.pr04_fenced_lease_lock.store_client import (
     FencedStore,
     StaleFenceError,
     VersionConflictError,
-    WriteResult,
 )
 from engine.pr04_fenced_lease_lock.transport import (
     LeaseDeniedError,
-    LeaseGrant,
     LockTransport,
-    NetworkPartitionError,
     SessionMonitor,
     VirtualClock,
 )
@@ -76,86 +72,10 @@ _EXPECTED_TELEMETRY_FIELDS: tuple[str, ...] = (
 
 
 def _make_fixed_candidate_named_lease_manager() -> type[LeaseManager]:
-    """Build a standalone fixed candidate class literally named LeaseManager."""
+    """Build a candidate subclass of CoordinatorFencedLeaseManager literally named LeaseManager."""
 
-    class CandidateFixedLeaseManager(LeaseManager):
-        lease_ttl_ms: float = 1_500.0
-        renew_interval_ms: float = 500.0
-        safety_margin_ms: float = 200.0
-
-        def worker_now_ms(self, worker_id: str) -> float:
-            return self.clock.worker_monotonic_ms(worker_id)
-
-        def retry_backoff_ms(self, attempt: int) -> float:
-            return float(100 * (2 ** min(max(attempt, 0), 3)))
-
-        def renew_lease(self, worker_id: str, lease: LeaseGrant) -> LeaseGrant | None:
-            try:
-                latency_ms = self.transport.charge_lock_rpc(worker_id, "renew", advance_clock=False)
-            except NetworkPartitionError:
-                self.clock.advance(self.transport.link_rtt_ms())
-                self.sessions.unregister_lease(worker_id, lease.resource_id, lease.fence_token)
-                return None
-
-            self.clock.advance(latency_ms / 2.0)
-            arrival_ms = self.clock.now_ms()
-            try:
-                renewed = self.coordinator.renew(
-                    lease.resource_id,
-                    worker_id,
-                    lease.fence_token,
-                    now_ms=arrival_ms,
-                    lease_ttl_ms=self.lease_ttl_ms,
-                )
-            except LeaseDeniedError as exc:
-                self.clock.advance(latency_ms / 2.0)
-                self.transport.record_lock_result(
-                    worker_id, "renew", succeeded=False, latency_ms=latency_ms, detail=str(exc)
-                )
-                self.sessions.unregister_lease(worker_id, lease.resource_id, lease.fence_token)
-                return None
-
-            self.clock.advance(latency_ms / 2.0)
-            self.transport.record_lock_result(worker_id, "renew", succeeded=True, latency_ms=latency_ms)
-            self.store.observe_granted_epoch(lease.resource_id, renewed.fence_token, worker_id, renewed.expires_at_ms)
-            return renewed
-
-        def prepare_write(self, worker_id: str, lease: LeaseGrant, job: LedgerJob) -> PreparedWrite:
-            if not self.has_local_lease(worker_id, lease):
-                raise LeaseDeniedError(f"Lease expired for {worker_id}")
-            self.sessions.begin_inflight(worker_id, job.job_id)
-            self.sessions.alloc_memory(worker_id, job.payload_bytes)
-            state = self.store.read_state(job.resource_id)
-            started_at_ms = self.clock.now_ms()
-            true_epoch = self._true_epochs.get((worker_id, job.resource_id), lease.fence_token)
-            rpc = StoreWriteRpc(
-                method="compare_and_write",
-                args=(job.resource_id, lease.fence_token, state.version, job.payload),
-                kwargs={
-                    "worker_id": worker_id,
-                    "job_id": job.job_id,
-                    "delta_cents": job.delta_cents,
-                    "true_epoch": true_epoch,
-                    "write_start_ms": started_at_ms,
-                },
-            )
-
-            def _deliver(delivered_at_ms: float) -> WriteResult:
-                try:
-                    return rpc.execute_on(self.store, delivered_at_ms)
-                finally:
-                    self.sessions.end_inflight(worker_id, job.job_id)
-                    self.sessions.free_memory(worker_id, job.payload_bytes)
-
-            return PreparedWrite(
-                worker_id=worker_id,
-                job=job,
-                fence_token=lease.fence_token,
-                true_epoch=true_epoch,
-                started_at_ms=started_at_ms,
-                rpc=rpc,
-                _deliver_fn=_deliver,
-            )
+    class CandidateFixedLeaseManager(CoordinatorFencedLeaseManager):
+        pass
 
     CandidateFixedLeaseManager.__name__ = "LeaseManager"
     return CandidateFixedLeaseManager
@@ -302,6 +222,32 @@ class Pr04FencedLeaseTests(unittest.TestCase):
         except ValueError as exc:
             missing_sched_err = exc
         assert missing_sched_err is not None
+
+    def test_telemetry_mutating_spec_flagged_inconsistent(self) -> None:
+        matrix = grader.run_matrix()
+        original_names = [
+            (run.telemetry, run.telemetry.schedule_name) for runs in matrix.values() for run in runs.values()
+        ]
+        seen_ids: set[int] = set()
+        for seed in range(10):
+            mut_calls = 0
+            seen_ids.clear()
+
+            def mutating_spec(t: ObservableTelemetry) -> bool:
+                nonlocal mut_calls
+                mut_calls += 1
+                first_visit = id(t) not in seen_ids
+                seen_ids.add(id(t))
+                object.__setattr__(t, "schedule_name", f"mut-{mut_calls}")
+                return first_visit
+
+            try:
+                mut_report = grader.grade_spec_across_mutants(mutating_spec, matrix, rng=random.Random(seed))
+            finally:
+                for telemetry, orig_name in original_names:
+                    object.__setattr__(telemetry, "schedule_name", orig_name)
+            assert mut_report["consistent"] is False, (seed, mut_report)
+            assert mut_report["passed"] is False, (seed, mut_report)
 
     def test_seed_rotation_determinism_post_crash_replay_and_calibration(self) -> None:
         salt_a = ScheduleSeedConfig(seed_salt="cycle-2027-q1-alpha")

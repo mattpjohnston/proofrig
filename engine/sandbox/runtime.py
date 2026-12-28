@@ -594,6 +594,16 @@ def _copy_clean_python_tree(src: Path, dst: Path) -> None:
             target.chmod(0o644)
 
 
+def stage_spec_grading_module(src_dir: Path, dst_dir: Path) -> None:
+    """Copy `spec_grading.py` from `src_dir` to `dst_dir`, rejecting missing or symlinked files."""
+    src = src_dir / "spec_grading.py"
+    if src.is_symlink() or not src.is_file():
+        raise SandboxValidationError(f"Refusing to stage missing or symlinked helper: {src}")
+    dst = dst_dir / "spec_grading.py"
+    shutil.copyfile(src, dst)
+    dst.chmod(0o644)
+
+
 def _stage_bundle(
     stage_root: Path,
     *,
@@ -618,6 +628,7 @@ def _stage_bundle(
 
     _copy_clean_python_tree(engine_root / "sandbox", staged_engine / "sandbox")
     _copy_clean_python_tree(scenario_src, staged_engine / pkg_name)
+    stage_spec_grading_module(engine_root, staged_engine)
 
     submission_dir = stage_root / "submission"
     submission_dir.mkdir()

@@ -6,6 +6,7 @@ from inspect import getsource
 from pathlib import Path
 
 from . import implementations as services
+from . import stripe_mock
 
 _README = """# Checkout service
 
@@ -252,6 +253,7 @@ def _service_base() -> str:
     return "\n\n".join(
         (
             _SERVICE_IMPORTS,
+            getsource(stripe_mock.send_json_response),
             getsource(services._stripe_post_charge),
             getsource(services._stripe_lookup_charges),
             base,

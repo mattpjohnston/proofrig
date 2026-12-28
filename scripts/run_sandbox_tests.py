@@ -35,6 +35,7 @@ from engine.sandbox import (  # noqa: E402
     cleanup_labeled_containers,
     detect_runtime,
 )
+from engine.sandbox.proc_utils import pgroup_alive  # noqa: E402
 
 ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_adapter_common",
@@ -217,17 +218,6 @@ def _is_cancelled() -> bool:
     return _CANCEL_SIGNUM != 0
 
 
-def _process_group_alive(pgid: int) -> bool:
-    """Return True if at least one process in `pgid` still exists."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _kill_process_group(proc: subprocess.Popen[bytes], *, grace_sec: float = 2.0) -> None:
     """Terminate and force-kill an entire owned process group, including surviving grandchildren."""
     pgid = proc.pid
@@ -235,18 +225,18 @@ def _kill_process_group(proc: subprocess.Popen[bytes], *, grace_sec: float = 2.0
     with contextlib.suppress(OSError):
         proc.poll()
 
-    if _process_group_alive(pgid) or proc.poll() is None:
+    if pgroup_alive(pgid) or proc.poll() is None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGTERM)
         deadline = time.monotonic() + grace_sec
         while time.monotonic() < deadline:
             with contextlib.suppress(OSError):
                 proc.poll()
-            if proc.poll() is not None and not _process_group_alive(pgid):
+            if proc.poll() is not None and not pgroup_alive(pgid):
                 return
             time.sleep(0.02)
 
-    if _process_group_alive(pgid) or proc.poll() is None:
+    if pgroup_alive(pgid) or proc.poll() is None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
         if proc.poll() is None:
@@ -256,7 +246,7 @@ def _kill_process_group(proc: subprocess.Popen[bytes], *, grace_sec: float = 2.0
         while time.monotonic() < kill_deadline:
             with contextlib.suppress(OSError):
                 proc.poll()
-            if proc.poll() is not None and not _process_group_alive(pgid):
+            if proc.poll() is not None and not pgroup_alive(pgid):
                 return
             time.sleep(0.02)
 
@@ -493,7 +483,7 @@ def _run_isolated_test(
     try:
         timed_out, cancelled = _wait_for_child(proc, timeout_sec=timeout_sec)
     finally:
-        if timed_out or cancelled or proc.poll() is None or _process_group_alive(proc.pid):
+        if timed_out or cancelled or proc.poll() is None or pgroup_alive(proc.pid):
             _kill_process_group(proc)
         with _STATE_LOCK:
             _ACTIVE_PROCS.pop(proc, None)

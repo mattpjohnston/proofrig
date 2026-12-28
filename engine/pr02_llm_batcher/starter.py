@@ -26,7 +26,9 @@ The CPU kernel uses a deterministic state update instead of model weights.
 Generation stops at the first EOS token or the requested limit. The returned
 stream includes EOS when the model emits it. `Scheduler.now` reads
 `self.pool.now` and advances via the pool clock, charging 1 ms per batch plus
-1 ms per 64 uncached prompt tokens.
+1 ms per 64 uncached prompt tokens. `cancel_expired()` checks
+`pool.is_cancelled(stream.seq, polling=..., cancel_ms=stream.request.cancel_ms)`
+because the pool clock delivers disconnect events during isolated grading.
 The benchmark reports generated tokens per virtual second.
 
 Keep `tests/` unchanged for the baseline unit tests; place any extra local

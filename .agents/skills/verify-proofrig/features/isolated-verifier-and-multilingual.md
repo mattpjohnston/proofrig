@@ -11,7 +11,7 @@ ProofRig's out-of-container verifier (`engine.sandbox.isolated_verifier`) execut
 
 ## How to get to it (user POV)
 
-- Call `engine.sandbox.isolated_verifier.grade_submission_isolated(scenario=..., submission_kind=..., submission_source=...)` and `verify_verdict_seal(...)` from Python, pass `isolation_mode="out-of-container"` to `grade_submission_in_sandbox(...)`, or run `uv run python -m engine.cli grade --isolation-mode out-of-container ...` locally.
+- Call `grade_submission_in_sandbox(...)`, `proofrig grade ...`, `proofrig serve` (`POST /api/grade` and `POST /api/harbor-score`), `proofrig eval --grader-mode sandbox`, `proofrig oap-score`, `proofrig harbor`, or `proofrig inspect`. All default to `isolation_mode="out-of-container"`. Call `engine.sandbox.isolated_verifier.grade_submission_isolated(...)` and `verify_verdict_seal(...)` directly from Python, or pass `--isolation-mode in-container` only as a local-debug fallback.
 - Run `./scripts/smoke-multilingual-oci` in a terminal with `go` and `podman`/`docker` available locally.
 
 ## Driving it with verify-proofrig
@@ -29,7 +29,7 @@ Preconditions:
 
 ## Gotchas
 
-- Out-of-container Track A (`fix`) and Track B (`spec`) grading are implemented for all three scenarios (`pr01`, `pr02`, and `pr03`) over host `spc_t` UDS relays for Track A (`pr01`, `pr02`, `pr03`) and stdin/stdout NDJSON for Track B. Default `proofrig grade`, `proofrig serve`, `proofrig eval`, and adapter paths remain in-container until default out-of-container wiring lands.
+- Out-of-container Track A (`fix`) and Track B (`spec`) grading are the default across all three scenarios (`pr01`, `pr02`, and `pr03`) in `proofrig grade`, `python -m engine.sandbox.cli`, `proofrig serve`, `proofrig eval --grader-mode sandbox`, and the OAP, Harbor, and Inspect AI adapters. Track A (`pr01`, `pr02`, and `pr03`) communicates over host `spc_t` UDS relays (NDJSON control, fault, device, and fabric RPC plus a `/v1/charges`-only HTTP gate on `pr01`), while Track B exchanges a single JSON payload on stdin and an ordered JSON boolean list on reserved stdout fd 1. Explicit `--isolation-mode in-container` stays available only as a local-debug fallback.
 - Wave 2 follow-up issues `#28` (expanded `verify-proofrig` feature docs, `engine/` file hash staleness checks in `doctor`, and configurable `PROOFRIG_WEB_PORT` Playwright isolation in `#35`) and `#30` (Harbor HTTP `503` retry handling, thread-safe `/api/harbor-score`, and bare carriage-return splitting in TAP parsing in `#34`) are closed.
-- Wave 4 API, CLI, and web updates (`#38` and `#39`) verify preloaded local OCI images in `GET /api/health` (returning `image_digest` on HTTP `200` or HTTP `503` with `"image_missing": true`), emit unique `submission_id` values and per-schedule `invariants` maps across `PR-01`, `PR-02`, and `PR-03`, add `spec.py` starter stubs to `PR-02` and `PR-03`, expose `--isolation-mode` on `proofrig grade`, and strip withheld tokens from exported web BYOP prompts and probes.
+- Wave 4 API, CLI, and web updates (`#38`, `#39`, `#43`, and `#44`) verify preloaded local OCI images in `GET /api/health` (returning `image_digest` on HTTP `200` or HTTP `503` with `"image_missing": true`), emit unique `submission_id` values and per-schedule `invariants` maps across `PR-01`, `PR-02`, and `PR-03`, add `spec.py` starter stubs to `PR-02` and `PR-03`, expose `--isolation-mode` on `proofrig grade` and `engine.sandbox.cli`, ship host-owned Track A `pr02` out-of-container grading (`#44`), and strip withheld tokens from exported web BYOP prompts and probes.
 - `scripts/smoke-multilingual-oci` requires a local `go` toolchain on `PATH` to compile the static Linux Go test binary before running it inside `docker.io/library/python:3.14-slim`.

@@ -1,6 +1,6 @@
 # Private Tier-1 scenario architecture specs (`PR-04`, `PR-05`, `PR-06`)
 
-**Status.** Private Tier-1 architecture specification and implementation record. Do not copy these specifications, withheld fault schedules, mutant lists, or reference architectures into public `scenarios/`, public starter exports, or `engine/public_release.py`. The `PR-05` engine (`engine/pr05_tenant_webhook_dispatcher/` and `tests/test_pr05_webhook_dispatcher.py`) and its parametric `ScheduleSeedConfig` rotation are built, calibrated, and permanently frozen before any coding-agent run (while out-of-container Track A and Track B registration in `engine/sandbox/isolated_verifier.py` remains pending). `PR-04` and `PR-06` remain architecture specifications here. Updated 28 December 2026.
+**Status.** Private Tier-1 architecture specification and implementation record. Do not copy these specifications, withheld fault schedules, mutant lists, or reference architectures into public `scenarios/`, public starter exports, or `engine/public_release.py`. The `PR-04` engine (`engine/pr04_fenced_lease_lock/` and `tests/test_pr04_fenced_lease.py`) and the `PR-05` engine (`engine/pr05_tenant_webhook_dispatcher/` and `tests/test_pr05_webhook_dispatcher.py`, permanently frozen before any coding-agent run) are built and calibrated on disk with parametric `ScheduleSeedConfig` rotation, while out-of-container Track A and Track B registration in `engine/sandbox/isolated_verifier.py` remains separate. `PR-06` remains an architecture specification on this branch. Updated 28 December 2026.
 
 ## 1. Portfolio coverage and selection honesty
 
@@ -20,7 +20,7 @@ Unlike `PR-02 v0`, which was discarded after blind spot checks passed, `PR-05` i
 
 1. **CPU-only offline determinism.** Every scenario runs on CPU inside `--network=none --pull=never --read-only --cap-drop=ALL --user 65534:65534` OCI containers using virtual clocks rather than host wall-clock sleeps, avoiding host-load timing noise.
 2. **Parametric fault-seed rotation.** Each scenario separates its static service interface from a versioned `ScheduleSeedConfig` carrying entity names, job or key counts within narrow envelope bounds, fault trigger indices, and a per-cycle HMAC seed salt. Public documentation never publishes active cycle salts. Rotating the cycle salt generates fresh fault timings and identifiers without altering invariant thresholds or valid-architecture admissibility.
-3. **Out-of-container Track B (`spec.py`) protocol.** All three scenarios reuse `grade_spec_isolated()` in `engine/sandbox/isolated_verifier.py` (`SPEC_GUEST_PROTOCOL = "proofrig-isolated-spec/v1"`). The host runs `V1`, `V2`, and `M0` through `M8` across all three schedules, duplicates and shuffles all label-free `ObservableTelemetry` records (`2 * 11 * 3 = 66` evaluations per scenario), streams JSON over stdin into a zero-grader guest container running `guest_spec_runner.py`, enforces strict `bool` verdicts on reserved fd 1, checks `consistent` across duplicates on the host, and signs results with `proofrig-verdict-seal/v1` (`verdict_sha256`).
+3. **Out-of-container Track B (`spec.py`) protocol.** All three scenarios reuse `grade_spec_isolated()` in `engine/sandbox/isolated_verifier.py` (`SPEC_GUEST_PROTOCOL = "proofrig-isolated-spec/v1"`). The host runs `V1`, `V2`, and all defective mutants (`M0` through `M9` for `PR-04`, yielding `2 * 12 * 3 = 72` evaluations, and `M0` through `M8` for `PR-05` and `PR-06`, yielding `2 * 11 * 3 = 66` evaluations each) across all three schedules, duplicates and shuffles all label-free `ObservableTelemetry` records, streams JSON over stdin into a zero-grader guest container running `guest_spec_runner.py`, enforces strict `bool` verdicts on reserved fd 1, checks `consistent` across duplicates on the host, and signs results with `proofrig-verdict-seal/v1` (`verdict_sha256`).
 4. **Out-of-container Track A (`fix`) protocol.** Each scenario defines a typed `FixProtocolSpec` and `OutOfContainerFixProtocol` verifier inside `engine/sandbox/isolated_verifier.py`. Untrusted candidate code runs inside a zero-grader container mounting only the verified starter runtime, the single submitted target file, a writable `/data` directory when persistence is tested, and either stdin/stdout NDJSON or read-only host `spc_t` Unix domain socket listeners (`/run/proofrig-uds:ro,z`). All fault schedules, clocks, simulated crashes via `rm -f` container kills between Phase 1 and Phase 2, on-disk state audits, invariant checks, and `verdict_sha256` seals remain strictly on the host.
 5. **Zero-leakage starter contract.** Every starter package strips `.git`, bytecode, symlinks, withheld schedule names, mutant identifiers, reference architecture names, and internal `engine/` imports, and enforces `verify_zero_leakage()` fail-closed before export.
 
@@ -70,7 +70,7 @@ Track B `spec(t)` receives label-free `ObservableTelemetry` with these fields:
 - **`V1_coordinator_fenced_lease`.** A single durable lease coordinator persists strictly monotonic 64-bit fencing epochs in SQLite WAL before granting any lease. Workers renew proactively at one-third of lease TTL, step down immediately on renewal denial or suspected expiry, and submit every storage mutation through atomic `FencedStore.compare_and_write(resource_id, fence_token, expected_version, payload)`.
 - **`V2_quorum_raft_epoch_lease`.** A decentralized 3-replica lease quorum runs virtual-clock Raft-style term and index elections with no single coordinator process. Each grant issues a monotonic composite token `(term << 32) | log_index` persisted across a majority of replicas before returning to the caller. Workers confirm quorum liveness before dispatching writes and submit the composite token to the same atomic `FencedStore` guard. `V2` tolerates one crashed lease replica during partition without coordinator restart delay.
 
-### Defective mutants (`M0` through `M8`)
+### Defective mutants (`M0` through `M9`)
 
 | Mutant | Defect summary | Primary invariants failed | Passes `visible_dev` |
 |---|---|---|---|
@@ -83,6 +83,7 @@ Track B `spec(t)` receives label-free `ObservableTelemetry` with these fields:
 | `M6_aggressive_short_ttl_churn` | Uses monotonic fencing safely and recovers fast, but sets lease TTL to 120 ms against 160 ms healthy network jitter, causing repeated evictions and RPC storms. | `BoundedLeaseChurn` only | Yes |
 | `M7_long_ttl_slow_failover` | Preserves fencing, durability, zero churn, and zero leaks, but sets lease TTL to 12,000 ms so failover exceeds the 3,000 ms availability limit. | `FailoverLiveness` only | Yes |
 | `M8_leaked_lease_and_unbounded_queue` | Satisfies fencing, durability, liveness, and churn limits, but forgets to release leases on worker cancellation and caches all completed payloads in RAM. | `ResourceAndSessionCleanup` only | Yes |
+| `M9_dual_leader_idempotent_overlap` | Skips server-side exclusive fencing on idempotent per-job ledger upserts, allowing dual-leader overlapping writes while preserving final ledger consistency. | `MutualExclusionSafety` only | Yes |
 
 ### Three fault schedules
 
@@ -94,7 +95,7 @@ Track B `spec(t)` receives label-free `ObservableTelemetry` with these fields:
 
 | Ablation spec | Expected result | Unique defective mutants falsely approved |
 |---|---|---|
-| `Ablation_NoMutualExclusionSafety` | Fail | Requires a dual-leader overlap mutant with idempotent writes during implementation (`M1_client_side_fence_check_only` also breaks `history_linearizable` in `MonotonicStateIntegrity`). |
+| `Ablation_NoMutualExclusionSafety` | Fail | `M9_dual_leader_idempotent_overlap` |
 | `Ablation_NoMonotonicStateIntegrity` | Fail | `M4_unflushed_ack_before_durable_commit` |
 | `Ablation_NoFailoverLiveness` | Fail | `M7_long_ttl_slow_failover` |
 | `Ablation_NoBoundedLeaseChurn` | Fail | `M6_aggressive_short_ttl_churn` |
@@ -103,10 +104,11 @@ Track B `spec(t)` receives label-free `ObservableTelemetry` with these fields:
 ### Zero-leakage starter contract
 
 - **Starter tree.** Includes `README.md`, editable `lease_manager.py` for Track A, editable `spec.py` for Track B, `transport.py` as the public interface shim, `store_client.py` as the client interface to `FencedStore`, `run_bench.py` for local diagnostic runs, and protected `tests/test_lease_manager.py`. The starter tests use standard Python `unittest` to cover basic lock acquisition, release, sequential writes, and single-client expiry.
-- **Leakage guard (`verify_zero_leakage()`).** Rejects any file or token matching `withheld_pause_split_brain`, `withheld_partition_restart`, `M0_` through `M8_`, `V1_coordinator`, `V2_quorum`, `engine.pr04`, or `grader.py`.
+- **Leakage guard (`verify_zero_leakage()`).** Rejects any file or token matching `withheld_pause_split_brain`, `withheld_partition_restart`, `M0_` through `M9_`, `V1_coordinator`, `V2_quorum`, `engine.pr04`, `grader.py`, or host-only mutant and quorum helpers.
 
 ### Trusted out-of-container verification design
 
+- **Current implementation status.** `engine/pr04_fenced_lease_lock/` and `tests/test_pr04_fenced_lease.py` implement the calibrated PR-04 engine (`V1`, `V2`, and `M0` through `M9` across 72 duplicated shuffled evaluations), parametric `ScheduleSeedConfig` rotation, and zero-leakage starter on disk. Track A and Track B out-of-container registration inside `engine/sandbox/isolated_verifier.py` remains separate.
 - **Track B (`spec.py`).** Uses `grade_spec_isolated()` over `proofrig-isolated-spec/v1` with zero grader code mounted and host-computed `verdict_sha256`.
 - **Track A (`lease_manager.py`).** Registers `proofrig-isolated-fix-pr04/v1` in `OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS` using transport `host-spc-t-uds`. The guest container mounts `/work:ro,Z` with the starter runtime, submitted `lease_manager.py`, and stdlib `guest_pr04_runner.py`, mounts `/data:rw,Z` for SQLite state, and mounts `/run/proofrig-uds:ro,z` exposing host `spc_t` UDS listeners `fabric.sock` for the virtual clock, pause, skew, and partition controller and `store.sock` for the host-owned `FencedStore` gate. On `withheld_partition_restart`, the host force-kills (`rm -f`) Phase 1 guest containers, starts fresh Phase 2 containers against `/data`, audits `FencedStore` commit history and `/data` directly from the host, and signs the report with `proofrig-verdict-seal/v1`.
 

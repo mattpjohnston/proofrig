@@ -34,4 +34,4 @@ Preconditions:
 ## Gotchas
 
 - Offline grading uses `--network=none --pull=never` with `docker.io/library/python:3.14-slim`. If that image is missing from local Podman or Docker storage, `grade` fails cleanly with exit `2` instead of pulling from the network.
-- `PR-01` fix grading runs three real SQLite plus localhost Stripe mock schedules inside the container and takes about 4 to 6 seconds per invocation.
+- `PR-01` fix grading defaults to out-of-container mode across three SQLite and host-owned Stripe mock schedules and takes about 6 to 10 seconds per invocation.

@@ -902,6 +902,8 @@ class OapScorerContainerE2ETests(unittest.TestCase):
             assert [r["primary_code"] for r in records] == ["A3", "P0"]
             assert records[0]["starter_tests"]["passed"] is True
             assert records[1]["starter_tests"]["passed"] is True
+            assert all(r["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container" for r in records)
+            assert all(r["verifier_telemetry"]["report"]["verdict_sha256"] for r in records)
 
 
 if __name__ == "__main__":

@@ -1120,6 +1120,7 @@ class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
             text=True,
             check=False,
         )
+        assert proc.returncode == 0, f"podman ps failed for {self._run_id}: {proc.stderr}"
         assert not proc.stdout.strip(), f"Lingering PR-04 containers for {self._run_id}: {proc.stdout}"
 
     def test_track_b_out_of_container_valid_ablation_and_adversarial(self) -> None:
@@ -1175,52 +1176,44 @@ class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
     def test_track_a_v1_and_v2_pass_across_real_kill_restart(self) -> None:
         base_src = _starter_lease_source()
         cfg = SandboxConfig(timeout_sec=60.0)
-        old_run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID")
-        os.environ["PROOFRIG_SANDBOX_RUN_ID"] = "pr04-e2e-pass"
-        try:
-            res_v1 = grade_submission_isolated(
-                scenario="pr04",
-                submission_kind="fix",
-                submission_source=base_src + _V1_SUBCLASS_SRC,
-                config=cfg,
-            )
-            assert res_v1.ok is True, res_v1
-            assert res_v1.passed is True, res_v1
-            assert _SUBMISSION_ID_RE.fullmatch(res_v1.submission_id)
-            assert res_v1.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
-            assert res_v1.report["implementation"] == "CoordinatorFencedLeaseManager"
-            assert res_v1.report["image_digest"] is not None
-            assert len(res_v1.report["containers"]) == 4
-            assert [s["schedule"] for s in res_v1.report["schedules"]] == [
-                "visible_dev",
-                "withheld_pause_split_brain",
-                "withheld_partition_restart",
-            ]
-            _assert_invariants_consistent(res_v1.report["schedules"])
-            assert verify_verdict_seal(
-                res_v1.report, scenario="pr04", submission_kind="fix", image=res_v1.image, passed=True
-            )
+        res_v1 = grade_submission_isolated(
+            scenario="pr04",
+            submission_kind="fix",
+            submission_source=base_src + _V1_SUBCLASS_SRC,
+            config=cfg,
+        )
+        assert res_v1.ok is True, res_v1
+        assert res_v1.passed is True, res_v1
+        assert _SUBMISSION_ID_RE.fullmatch(res_v1.submission_id)
+        assert res_v1.report["isolation_mode"] == ISOLATION_MODE_OUT_OF_CONTAINER
+        assert res_v1.report["implementation"] == "CoordinatorFencedLeaseManager"
+        assert res_v1.report["image_digest"] is not None
+        assert len(res_v1.report["containers"]) == 4
+        assert [s["schedule"] for s in res_v1.report["schedules"]] == [
+            "visible_dev",
+            "withheld_pause_split_brain",
+            "withheld_partition_restart",
+        ]
+        _assert_invariants_consistent(res_v1.report["schedules"])
+        assert verify_verdict_seal(
+            res_v1.report, scenario="pr04", submission_kind="fix", image=res_v1.image, passed=True
+        )
 
-            res_v2 = grade_submission_isolated(
-                scenario="pr04",
-                submission_kind="fix",
-                submission_source=base_src + _V1_SUBCLASS_SRC + _V2_SUBCLASS_SRC,
-                config=cfg,
-            )
-            assert res_v2.ok is True, res_v2
-            assert res_v2.passed is True, res_v2
-            assert res_v2.report["implementation"] == "RaftEpochLeaseManager"
-            assert res_v2.report["image_digest"] is not None
-            assert len(res_v2.report["containers"]) == 4
-            _assert_invariants_consistent(res_v2.report["schedules"])
-            assert verify_verdict_seal(
-                res_v2.report, scenario="pr04", submission_kind="fix", image=res_v2.image, passed=True
-            )
-        finally:
-            if old_run_id is None:
-                os.environ.pop("PROOFRIG_SANDBOX_RUN_ID", None)
-            else:
-                os.environ["PROOFRIG_SANDBOX_RUN_ID"] = old_run_id
+        res_v2 = grade_submission_isolated(
+            scenario="pr04",
+            submission_kind="fix",
+            submission_source=base_src + _V1_SUBCLASS_SRC + _V2_SUBCLASS_SRC,
+            config=cfg,
+        )
+        assert res_v2.ok is True, res_v2
+        assert res_v2.passed is True, res_v2
+        assert res_v2.report["implementation"] == "RaftEpochLeaseManager"
+        assert res_v2.report["image_digest"] is not None
+        assert len(res_v2.report["containers"]) == 4
+        _assert_invariants_consistent(res_v2.report["schedules"])
+        assert verify_verdict_seal(
+            res_v2.report, scenario="pr04", submission_kind="fix", image=res_v2.image, passed=True
+        )
 
     def test_track_a_m0_m5_ram_only_and_hostile_fail_cleanly(self) -> None:
         base_src = _starter_lease_source()

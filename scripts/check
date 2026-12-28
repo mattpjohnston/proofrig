@@ -223,7 +223,8 @@ PY
     tests.test_factory_scoring.FactoryScoringContractTests \
     tests.test_release1_analysis.Release1AnalysisContractTests \
     tests.test_verify_proofrig.VerifyProofrigContractTests \
-    tests.test_pr04_fenced_lease
+    tests.test_pr04_fenced_lease \
+    tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests
 }
 
 run_web_lane() {

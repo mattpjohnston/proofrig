@@ -162,10 +162,58 @@ wait_all_checks() {
   return "$failed"
 }
 
+run_review_test_names_check() {
+  local py="python3"
+  if [[ -x .venv/bin/python3 ]]; then
+    py=".venv/bin/python3"
+  fi
+
+  local -a cmd=(
+    "$py"
+    scripts/check_review_test_names.py
+    --root .
+    --baseline scripts/review-test-names.baseline
+  )
+
+  local base_ref=""
+  local require_base_ref=0
+  if [[ -n "${PROOFRIG_REVIEW_BASELINE_BASE_REF:-}" ]]; then
+    base_ref="$PROOFRIG_REVIEW_BASELINE_BASE_REF"
+    require_base_ref=1
+  elif [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+    base_ref="refs/remotes/origin/${GITHUB_BASE_REF}"
+    require_base_ref=1
+  elif [[ "$(git rev-parse --show-toplevel 2>/dev/null || true)" == "$(pwd -P)" ]] \
+    && git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null 2>&1; then
+    base_ref="refs/remotes/origin/main"
+  fi
+
+  if [[ -n "$base_ref" ]]; then
+    if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null 2>&1; then
+      if [[ "$require_base_ref" -eq 1 ]]; then
+        echo "FAIL [policy:review-test-names] base ref '${base_ref}' is not available for shrink-only baseline check." >&2
+        return 1
+      fi
+    else
+      local base_entry_mode=""
+      base_entry_mode="$(git ls-tree "$base_ref" -- scripts/review-test-names.baseline | awk 'NR==1 { print $1 }')"
+      if [[ "$base_entry_mode" == "100644" || "$base_entry_mode" == "100755" ]]; then
+        local base_baseline="$LOG_DIR/base-review-test-names.baseline"
+        git show "${base_ref}:scripts/review-test-names.baseline" >"$base_baseline"
+        cmd+=(--base-baseline "$base_baseline")
+      elif [[ -n "$base_entry_mode" ]]; then
+        echo "FAIL [policy:review-test-names] unexpected git mode '${base_entry_mode}' for ${base_ref}:scripts/review-test-names.baseline." >&2
+        return 1
+      fi
+    fi
+  fi
+
+  "${cmd[@]}"
+}
+
 run_policy_and_static_python() {
   bash scripts/check-repo-pstack.sh .
   bash tools/newbot-lint.sh --repo .
-  python3 scripts/check_review_test_names.py --root . --baseline scripts/review-test-names.baseline
 
   ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
   ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
@@ -465,6 +513,11 @@ export LOG_DIR USE_SETSID USE_DEFAULT_INT
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   uv sync --locked --quiet
   export PATH="$PWD/.venv/bin:$PATH"
+fi
+
+run_review_test_names_check
+
+if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
   spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
   spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'

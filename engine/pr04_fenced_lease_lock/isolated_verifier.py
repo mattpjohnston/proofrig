@@ -10,7 +10,6 @@ import secrets
 import shutil
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -38,7 +37,7 @@ from engine.sandbox.isolated_verifier import (
     _is_strict_int,
     _launch_pr01_container,
     _LineTooLongError,
-    _managed_uds_relays,
+    _managed_uds_relays_in_tempdir,
     _merge_named_stderr_tails,
     _mkdir_chmod,
     _read_bounded_line,
@@ -65,6 +64,7 @@ from engine.sandbox.runtime import (
     detect_runtime,
     is_selinux_enforcing,
     new_submission_id,
+    oci_mount_tempdir,
     resolve_effective_image,
 )
 
@@ -2020,7 +2020,6 @@ def _run_pr04_phase_container(
     container_name: str,
     work_dir: Path,
     data_dir: Path,
-    sock_dir: Path,
     ctl_dir: Path,
     state: _HostPr04State,
     driver: _IsolatedWorkloadDriver,
@@ -2038,9 +2037,9 @@ def _run_pr04_phase_container(
 ) -> tuple[_GuestContainerSession, bool, bool, bool, str | None]:
     store_server = _HostPr04StoreServer(state)
     fabric_server = _HostPr04FabricServer(state, offline_replicas=offline_replicas)
-    mappings = (
-        (sock_dir / _FABRIC_SOCK_NAME, "127.0.0.1", fabric_server.port, None),
-        (sock_dir / _STORE_SOCK_NAME, "127.0.0.1", store_server.port, None),
+    endpoints = (
+        (_FABRIC_SOCK_NAME, "127.0.0.1", fabric_server.port, None),
+        (_STORE_SOCK_NAME, "127.0.0.1", store_server.port, None),
     )
     session: _GuestContainerSession | None = None
     timed_out = False
@@ -2048,7 +2047,9 @@ def _run_pr04_phase_container(
     ok = False
     run_error: str | None = None
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr04_container_args(
                 runtime_bin,
                 container_name=container_name,
@@ -2182,7 +2183,6 @@ def _run_single_schedule_isolated(
 ) -> _Pr04ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / phase_tag, 0o755)
     data_dir = _mkdir_chmod(phase_root / "d", 0o777)
-    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
     state = _HostPr04State(schedule, phase_root / "store")
     driver = _IsolatedWorkloadDriver(state=state, schedule=schedule, deadline=deadline, cancel_event=cancel_event)
     cname = f"proofrig-iso-pr04-{phase_tag}-{secrets.token_hex(6)}"
@@ -2196,7 +2196,6 @@ def _run_single_schedule_isolated(
             container_name=cname,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir,
             ctl_dir=phase_root / "c",
             state=state,
             driver=driver,
@@ -2254,8 +2253,6 @@ def _run_crash_restart_isolated(
 ) -> _Pr04ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / "p2", 0o755)
     data_dir = _mkdir_chmod(phase_root / "d", 0o777)
-    sock_dir1 = _mkdir_chmod(phase_root / "s1", 0o755)
-    sock_dir2 = _mkdir_chmod(phase_root / "s2", 0o755)
     state = _HostPr04State(schedule, phase_root / "store")
     driver = _IsolatedWorkloadDriver(state=state, schedule=schedule, deadline=deadline, cancel_event=cancel_event)
     crash_idx = schedule.phase1_crash_job_count or (len(schedule.jobs) // 2)
@@ -2274,7 +2271,6 @@ def _run_crash_restart_isolated(
             container_name=cname1,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir1,
             ctl_dir=phase_root / "c1",
             state=state,
             driver=driver,
@@ -2325,7 +2321,6 @@ def _run_crash_restart_isolated(
             container_name=cname2,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir2,
             ctl_dir=phase_root / "c2",
             state=state,
             driver=driver,
@@ -2521,44 +2516,20 @@ def grade_pr04_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="pr4-iso-"))
-    tmp_root.chmod(0o755)
-    try:
-        work_dir = tmp_root / "w"
-        stage_isolated_pr04_fix_bundle(work_dir, submission_source=validated_source)
-        visible_sched, split_sched, part_sched = pr04_workload.schedules()
+    with oci_mount_tempdir(prefix="pr4-iso-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            work_dir = tmp_root / "w"
+            stage_isolated_pr04_fix_bundle(work_dir, submission_source=validated_source)
+            visible_sched, split_sched, part_sched = pr04_workload.schedules()
 
-        outcomes: list[_Pr04ScheduleOutcome] = []
-        for tag, sched in (("p0", visible_sched), ("p1", split_sched)):
-            outcome = _run_single_schedule_isolated(
-                schedule=sched,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                phase_tag=tag,
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
-            outcomes.append(outcome)
-            if (
-                outcome.timed_out
-                or outcome.cancelled
-                or outcome.error is not None
-                or outcome.image_missing
-                or outcome.protocol_error
-            ):
-                break
-        else:
-            outcomes.append(
-                _run_crash_restart_isolated(
-                    schedule=part_sched,
+            outcomes: list[_Pr04ScheduleOutcome] = []
+            for tag, sched in (("p0", visible_sched), ("p1", split_sched)):
+                outcome = _run_single_schedule_isolated(
+                    schedule=sched,
                     work_dir=work_dir,
                     tmp_root=tmp_root,
+                    phase_tag=tag,
                     runtime_name=runtime_name,
                     runtime_bin=runtime_bin,
                     image=image,
@@ -2568,9 +2539,33 @@ def grade_pr04_fix_isolated(
                     deadline=deadline,
                     cancel_event=cancel_event,
                 )
-            )
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+                outcomes.append(outcome)
+                if (
+                    outcome.timed_out
+                    or outcome.cancelled
+                    or outcome.error is not None
+                    or outcome.image_missing
+                    or outcome.protocol_error
+                ):
+                    break
+            else:
+                outcomes.append(
+                    _run_crash_restart_isolated(
+                        schedule=part_sched,
+                        work_dir=work_dir,
+                        tmp_root=tmp_root,
+                        runtime_name=runtime_name,
+                        runtime_bin=runtime_bin,
+                        image=image,
+                        cfg=cfg,
+                        selinux_enforcing=selinux,
+                        run_id=run_id,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                )
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     return _finalize_pr04_fix_result(
         outcomes=outcomes,

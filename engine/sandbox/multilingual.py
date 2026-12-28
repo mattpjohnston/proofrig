@@ -11,7 +11,6 @@ import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -42,6 +41,7 @@ from engine.sandbox.runtime import (
     _wait_container_proc,
     detect_runtime,
     is_selinux_enforcing,
+    oci_mount_tempdir,
     resolve_image_digest,
 )
 
@@ -1259,48 +1259,48 @@ def run_suite_in_offline_oci(
 
     selinux = is_selinux_enforcing()
     t0 = time.perf_counter()
-    outer_dir = Path(tempfile.mkdtemp(prefix="proofrig-ml-stage-"))
-    stage_dir = outer_dir / "work"
-    stage_cleanup_failed = False
-    try:
-        outer_dir.chmod(0o700)
-        _copy_workspace_tree(ws_path, stage_dir, writable=config.writable_workspace)
+    with oci_mount_tempdir(prefix="proofrig-ml-stage-", manage_cleanup=False) as outer_dir:
+        stage_dir = outer_dir / "work"
+        stage_cleanup_failed = False
+        try:
+            outer_dir.chmod(0o700)
+            _copy_workspace_tree(ws_path, stage_dir, writable=config.writable_workspace)
 
-        cmd = build_multilingual_container_args(
-            runtime_bin,
-            container_name=container_name,
-            stage_dir=stage_dir,
-            image=exec_image,
-            config=config,
-            selinux_enforcing=selinux,
-            run_id=run_id,
-            workdir=workdir,
-            validated_env=validated_env,
-        )
-        if cancel_event is not None and cancel_event.is_set():
-            raise SandboxError("Multilingual sandbox execution cancelled before launch.")
+            cmd = build_multilingual_container_args(
+                runtime_bin,
+                container_name=container_name,
+                stage_dir=stage_dir,
+                image=exec_image,
+                config=config,
+                selinux_enforcing=selinux,
+                run_id=run_id,
+                workdir=workdir,
+                validated_env=validated_env,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise SandboxError("Multilingual sandbox execution cancelled before launch.")
 
-        capture = _execute_multilingual_container(
-            cmd,
-            runtime_bin=runtime_bin,
-            container_name=container_name,
-            timeout_sec=config.timeout_sec,
-            cleanup_timeout_sec=config.cleanup_timeout_sec,
-            max_output_bytes=config.max_output_bytes,
-            cancel_event=cancel_event,
-            env=build_runtime_process_env(validated_env),
-        )
-    finally:
-        stage_cleaned = _cleanup_stage_dir(
-            outer_dir,
-            stage_dir,
-            runtime_name=runtime_name,
-            runtime_bin=runtime_bin,
-            image=exec_image,
-            selinux_enforcing=selinux,
-            timeout_sec=config.cleanup_timeout_sec,
-        )
-        stage_cleanup_failed = not stage_cleaned
+            capture = _execute_multilingual_container(
+                cmd,
+                runtime_bin=runtime_bin,
+                container_name=container_name,
+                timeout_sec=config.timeout_sec,
+                cleanup_timeout_sec=config.cleanup_timeout_sec,
+                max_output_bytes=config.max_output_bytes,
+                cancel_event=cancel_event,
+                env=build_runtime_process_env(validated_env),
+            )
+        finally:
+            stage_cleaned = _cleanup_stage_dir(
+                outer_dir,
+                stage_dir,
+                runtime_name=runtime_name,
+                runtime_bin=runtime_bin,
+                image=exec_image,
+                selinux_enforcing=selinux,
+                timeout_sec=config.cleanup_timeout_sec,
+            )
+            stage_cleanup_failed = not stage_cleaned
 
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return _build_suite_result(

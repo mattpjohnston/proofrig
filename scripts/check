@@ -165,6 +165,7 @@ wait_all_checks() {
 run_policy_and_static_python() {
   bash scripts/check-repo-pstack.sh .
   bash tools/newbot-lint.sh --repo .
+  python3 scripts/check_review_test_names.py --root . --baseline scripts/review-test-names.baseline
 
   ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
   ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig

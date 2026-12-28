@@ -1,0 +1,10 @@
+# Shrink-only baseline of existing review-process test names on main.
+# Do not add new entries. Delete entries as tests are renamed to describe behaviour.
+tests/test_release1_preflight.py::test::test_round1_adapter_accounting_and_sigterm_regressions
+tests/test_release1_preflight.py::test::test_round1_proxy_smuggling_env_and_transcript_dir_regressions
+tests/test_release1_preflight.py::test::test_round1_secrets_egress_timeout_and_transcript_regressions
+tests/test_release1_preflight.py::test::test_round1_stream_background_exit_and_sigterm_teardown
+tests/test_release1_preflight.py::test::test_round2_dedup_result_turn_cap_surrogate_and_audit_u0085
+tests/test_release1_preflight.py::test::test_round2_relative_transcript_dir
+tests/test_release1_preflight.py::test::test_round2_sigterm_http_errors_and_relative_transcript_dir
+tests/test_release1_preflight.py::test::test_round3_truncated_args_surrogate_turn2_incompleteread_cost_gbp_and_empty_cmd

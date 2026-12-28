@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from engine.adapter_common import all_forbidden_leak_tokens
 from engine.api import normalize_scenario_id
 from engine.pack import (
     PACK_SCHEMA_VERSION,
@@ -20,7 +21,6 @@ from engine.pack import (
     _replace_directory_from_stage,
     export_open_pack,
     pack_v1_json_schema,
-    scenario_implementations,
     validate_open_pack,
 )
 from engine.run_record import RUN_RECORD_SCHEMA_VERSION, TAXONOMY_ORDER
@@ -94,15 +94,6 @@ def _repo_root() -> Path:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _all_forbidden_leak_tokens() -> tuple[str, ...]:
-    tokens = set(_STATIC_FORBIDDEN_LEAK_TOKENS)
-    for sid in SCENARIO_PACK_SPECS:
-        defective, valid = scenario_implementations(sid)
-        tokens.update(defective)
-        tokens.update(valid)
-    return tuple(sorted(tokens))
 
 
 def run_record_v1_json_schema() -> dict[str, Any]:
@@ -341,7 +332,7 @@ def verify_public_release_tree(root: Path) -> dict[str, Any]:
     if missing_top:
         raise SandboxValidationError(f"Public release missing required top-level entries: {missing_top}")
 
-    forbidden_tokens = _all_forbidden_leak_tokens()
+    forbidden_tokens = all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS)
     actual_files = _scan_public_tree_files(root, forbidden_tokens)
     manifest = _validate_public_manifest(root, actual_files)
     _verify_git_boundary(root)
@@ -429,7 +420,7 @@ def export_public_release_repo(
         shutil.copyfile(template_src, stage / REPORT_TEMPLATE_REL_PATH)
         (stage / "README.md").write_text(_render_public_readme(scenario_rows), encoding="utf-8")
 
-        file_hashes = _scan_public_tree_files(stage, _all_forbidden_leak_tokens())
+        file_hashes = _scan_public_tree_files(stage, all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS))
         manifest: dict[str, Any] = {
             "schema_version": PUBLIC_RELEASE_SCHEMA_VERSION,
             "split": "public-open",

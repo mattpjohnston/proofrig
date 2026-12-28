@@ -40,18 +40,19 @@ from engine.pack import (
     _export_and_verify_starter,
     _replace_directory_from_stage,
     export_split_pack,
+    get_private_pack_provider,
     validate_open_pack,
 )
 from engine.public_release import export_public_release_repo
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    IsolatedScenarioId,
     IsolationMode,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
     SandboxValidationError,
-    ScenarioId,
     SubmissionKind,
     grade_submission_in_sandbox,
 )
@@ -83,7 +84,7 @@ class _StoreExplicitAction(argparse.Action):
 
 
 def _cmd_init(scenario_raw: str, dest: Path, *, force: bool) -> int:
-    scenario = normalize_scenario_id(scenario_raw)
+    scenario = normalize_scenario_id(scenario_raw, allow_private=True)
     if dest.exists() and any(dest.iterdir()) and not force:
         sys.stderr.write(f"Destination {dest} already exists and is not empty. Pass --force to overwrite.\n")
         return 2
@@ -99,7 +100,7 @@ def _cmd_init(scenario_raw: str, dest: Path, *, force: bool) -> int:
 def _submit_over_http(
     server_url: str,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     kind: SubmissionKind,
     source: str,
     label: str,
@@ -181,6 +182,9 @@ def _format_schedule_telemetry(scenario: str, telemetry: dict[str, Any]) -> str:
             f"completed={telemetry.get('healthy_nodes_completed')}/{telemetry.get('healthy_nodes_expected')}, "
             f"deadlocked={telemetry.get('deadlocked_nodes')}"
         )
+    provider = get_private_pack_provider(scenario)
+    if provider is not None:
+        return provider.format_schedule_telemetry(telemetry)
     pairs = [f"{key}={val}" for key, val in telemetry.items() if key not in {"schedule_name", "is_crash_restart"}]
     return ", ".join(pairs)
 
@@ -282,7 +286,7 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
 
 
 def _cmd_grade(args: argparse.Namespace) -> int:
-    scenario = normalize_scenario_id(args.scenario)
+    scenario = normalize_scenario_id(args.scenario, allow_private=True)
     isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "out-of-container"))
     if args.server and getattr(args, "_isolation_mode_explicit", False):
         raise SandboxValidationError(
@@ -330,7 +334,7 @@ def _cmd_grade(args: argparse.Namespace) -> int:
 
 def _cmd_pack(args: argparse.Namespace) -> int:
     if args.pack_action == "export":
-        scenario = normalize_scenario_id(args.scenario)
+        scenario = normalize_scenario_id(args.scenario, allow_private=True)
         dest = args.dir or Path(f"proofrig-{scenario}-pack")
         result = export_split_pack(
             scenario,
@@ -383,7 +387,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if not agent_argv:
         raise SandboxValidationError("--agent-cmd must specify a non-empty command.")
     config = EvalConfig(
-        scenario=normalize_scenario_id(args.scenario) if args.scenario else None,
+        scenario=normalize_scenario_id(args.scenario, allow_private=True) if args.scenario else None,
         pack_dir=args.pack,
         track=cast(SubmissionKind, args.track),
         agent_argv=agent_argv,
@@ -643,7 +647,7 @@ class _CliSignalInterrupt(BaseException):
 
 def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command == "init":
-        scenario = normalize_scenario_id(args.scenario)
+        scenario = normalize_scenario_id(args.scenario, allow_private=True)
         dest = args.dir or Path(f"proofrig-{scenario}")
         return _cmd_init(scenario, dest, force=bool(args.force))
     dispatch = {

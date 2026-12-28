@@ -368,6 +368,112 @@ def _grade_pr03(submission_kind: str, submission_path: Path) -> dict[str, Any]:
     }
 
 
+def _select_private_fix_class(
+    module: ModuleType,
+    *,
+    target_mod: ModuleType,
+    target_symbols: tuple[str, ...],
+    scenario: str,
+) -> type[Any]:
+    for sym in target_symbols:
+        explicit = getattr(module, sym, None)
+        if isinstance(explicit, type) and explicit.__module__ == module.__name__:
+            return explicit
+    for sym in target_symbols:
+        base_cls = getattr(target_mod, sym, None)
+        if isinstance(base_cls, type):
+            return _select_submitted_subclass(
+                module,
+                base_cls=base_cls,
+                explicit_names=target_symbols,
+                label=scenario,
+            )
+    raise ValueError(f"Fix submission for {scenario!r} must define one of {target_symbols!r}.")
+
+
+def _grade_private_scenario(req: dict[str, Any], submission_kind: str, submission_path: Path) -> dict[str, Any]:
+    """Grade a dynamically described scenario using host-staged module metadata from `request.json`."""
+    scenario = str(req["scenario"])
+    pkg_name = str(req["pkg_name"])
+    grader_module = str(req["grader_module"])
+    telemetry_module = str(req["telemetry_module"])
+    pkg_prefix = f"engine.{pkg_name}."
+    if (
+        not pkg_name
+        or not pkg_name.isidentifier()
+        or not grader_module.startswith(pkg_prefix)
+        or not telemetry_module.startswith(pkg_prefix)
+    ):
+        raise ValueError(f"Invalid dynamic scenario module configuration for {scenario!r}.")
+
+    grader_mod = importlib.import_module(grader_module)
+    telemetry_mod = importlib.import_module(telemetry_module)
+    if submission_kind == "fix":
+        for raw_shim in req.get("starter_shims", ()):
+            shim = str(raw_shim)
+            if not shim.isidentifier():
+                raise ValueError(f"Invalid starter shim module name: {shim!r}.")
+            sys.modules[shim] = importlib.import_module(f"{pkg_prefix}{shim}")
+
+    module = _load_module(submission_path, "proofrig_learner_submission")
+
+    if submission_kind == "spec":
+        raw_spec = _extract_spec_fn(module)
+
+        def safe_spec(t: Any) -> bool:
+            return _require_bool_verdict(raw_spec(t))
+
+        matrix = grader_mod.run_matrix()
+        report = grader_mod.grade_spec_across_mutants(safe_spec, matrix)
+        return {
+            "ok": True,
+            "passed": bool(report["passed"]),
+            "report": {
+                "scenario": scenario,
+                "kind": "spec",
+                **report,
+            },
+        }
+
+    target_stem = Path(str(req["fix_target_file"])).stem
+    if not target_stem.isidentifier():
+        raise ValueError(f"Invalid fix target module name: {target_stem!r}.")
+    target_mod = importlib.import_module(f"{pkg_prefix}{target_stem}")
+    target_symbols = tuple(str(sym) for sym in req.get("target_symbols", ()))
+    candidate_cls = _select_private_fix_class(
+        module,
+        target_mod=target_mod,
+        target_symbols=target_symbols,
+        scenario=scenario,
+    )
+
+    schedule_results: list[dict[str, Any]] = []
+    all_passed = True
+    for sched in telemetry_mod.schedules():
+        run = telemetry_mod.run_blackbox_workload(candidate_cls, sched)
+        checks = grader_mod.invariants(run.telemetry)
+        sched_ok = all(checks.values())
+        all_passed = all_passed and sched_ok
+        schedule_results.append(
+            {
+                "schedule": run.telemetry.schedule_name,
+                "passed": sched_ok,
+                "invariants": checks,
+                "telemetry": asdict(run.telemetry),
+            }
+        )
+    return {
+        "ok": True,
+        "passed": all_passed,
+        "report": {
+            "scenario": scenario,
+            "kind": "fix",
+            "implementation": candidate_cls.__name__,
+            "schedules": schedule_results,
+        },
+    }
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         sys.stderr.write("Usage: python3 /work/engine/sandbox/worker.py <request.json>\n")
@@ -396,6 +502,8 @@ def main() -> int:
             result = _grade_pr02(submission_kind, submission_path)
         elif scenario == "pr03":
             result = _grade_pr03(submission_kind, submission_path)
+        elif isinstance(req.get("grader_module"), str) and isinstance(req.get("telemetry_module"), str):
+            result = _grade_private_scenario(req, submission_kind, submission_path)
         else:
             raise ValueError(f"Unsupported scenario: {scenario!r}")
     except Exception as exc:

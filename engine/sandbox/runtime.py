@@ -17,12 +17,12 @@ import time
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 RuntimeKind = Literal["auto", "podman", "docker"]
 SubmissionKind = Literal["spec", "fix"]
 ScenarioId = Literal["pr01", "pr02", "pr03"]
-PrivateScenarioId = Literal["pr04", "pr05", "pr06"]
+PrivateScenarioId = str
 IsolatedScenarioId = ScenarioId | PrivateScenarioId
 IsolationMode = Literal["in-container", "out-of-container"]
 
@@ -37,7 +37,15 @@ STDERR_TAIL_CHARS = 2000
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
+_PRIVATE_SCENARIO_ID_RE = re.compile(r"^pr(?:0[4-9]|[1-9][0-9])$")
 SANDBOX_RUN_LABEL_KEY = "proofrig.run"
+
+
+def is_private_scenario_id(scenario: str) -> bool:
+    """Return True when `scenario` matches the canonical private scenario id range (`pr04..pr99`)."""
+    return _PRIVATE_SCENARIO_ID_RE.fullmatch(scenario) is not None
+
+
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
     "pr01": "pr01_checkout",
     "pr02": "pr02_llm_batcher",
@@ -110,7 +118,7 @@ def resolve_effective_image(config: SandboxConfig) -> str:
 class SandboxStarterTestResult:
     """Structured result from executing a read-only starter unit-test suite inside the offline OCI sandbox."""
 
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     runtime: str
     image: str
     container_name: str
@@ -275,11 +283,11 @@ def available_isolated_scenarios() -> tuple[IsolatedScenarioId, ...]:
         if match is None:
             continue
         sid = match.group(1)
-        if sid in _SCENARIO_PACKAGES or sid in seen:
+        if sid in _SCENARIO_PACKAGES or sid in seen or not is_private_scenario_id(sid):
             continue
         found.append(sid)
         seen.add(sid)
-    return tuple(cast(IsolatedScenarioId, sid) for sid in found)
+    return tuple(found)
 
 
 def is_selinux_enforcing() -> bool:
@@ -923,7 +931,7 @@ def _execute_container(
 
 def _parse_worker_verdict(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     runtime_name: str,
     image: str,
@@ -1094,6 +1102,11 @@ def grade_submission_in_sandbox(
         )
     cfg = config or SandboxConfig()
     if scenario not in _SCENARIO_PACKAGES:
+        if is_private_scenario_id(scenario):
+            raise SandboxValidationError(
+                f"Private scenario {scenario!r} is not supported with isolation_mode='in-container'. "
+                "Use isolation_mode='out-of-container'."
+            )
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind not in {"spec", "fix"}:
         raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
@@ -1187,7 +1200,7 @@ def grade_submission_in_sandbox(
 
 def _build_starter_test_result(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     runtime_name: str,
     image: str,
     container_name: str,
@@ -1292,9 +1305,23 @@ def _build_starter_test_result(
     )
 
 
+def _is_valid_starter_test_scenario(scenario: str) -> bool:
+    if scenario in _SCENARIO_PACKAGES:
+        return True
+    if not is_private_scenario_id(scenario):
+        return False
+    from engine.pack import get_scenario_pack_spec  # noqa: PLC0415
+
+    try:
+        get_scenario_pack_spec(scenario, allow_private=True)
+    except SandboxValidationError:
+        return False
+    return True
+
+
 def run_starter_tests_in_sandbox(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     clean_starter_dir: Path,
     target_rel_path: str,
     submission_source: str,
@@ -1302,7 +1329,7 @@ def run_starter_tests_in_sandbox(
 ) -> SandboxStarterTestResult:
     """Run the pristine read-only starter unit tests with only the candidate fix overlaid inside OCI."""
     cfg = config or SandboxConfig()
-    if scenario not in _SCENARIO_PACKAGES:
+    if not _is_valid_starter_test_scenario(scenario):
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if (
         not math.isfinite(cfg.timeout_sec)

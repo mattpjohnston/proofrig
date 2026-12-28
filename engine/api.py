@@ -21,7 +21,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 
@@ -38,6 +38,7 @@ from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
     MAX_SUBMISSION_BYTES,
+    IsolatedScenarioId,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
@@ -50,6 +51,7 @@ from engine.sandbox.runtime import (
     detect_runtime,
     grade_submission_in_sandbox,
     inspect_image_digest,
+    is_private_scenario_id,
     resolve_effective_image,
     sandbox_cancellation_scope,
 )
@@ -97,17 +99,53 @@ class _HttpBodyError(Exception):
         self.message = message
 
 
-def normalize_scenario_id(raw: str) -> ScenarioId:
-    """Normalize `PR-01`/`pr-01`/`pr01` to canonical scenario ID."""
+_PRIVATE_SCENARIO_ALIAS_RE = re.compile(r"^pr-?([0-9]{2})$")
+
+
+@overload
+def normalize_scenario_id(raw: str, *, allow_private: Literal[False] = False) -> ScenarioId: ...
+
+
+@overload
+def normalize_scenario_id(raw: str, *, allow_private: Literal[True]) -> IsolatedScenarioId: ...
+
+
+@overload
+def normalize_scenario_id(raw: str, *, allow_private: bool) -> IsolatedScenarioId: ...
+
+
+def normalize_scenario_id(raw: str, *, allow_private: bool = False) -> IsolatedScenarioId:
+    """Normalize `PR-01`/`pr-01`/`pr01` (and installed private scenarios when requested) to canonical ID."""
     key = raw.strip().lower()
-    if key not in _SCENARIO_ALIASES:
-        raise SandboxValidationError(f"Unknown scenario: {raw!r}")
-    return _SCENARIO_ALIASES[key]
+    if key in _SCENARIO_ALIASES:
+        return _SCENARIO_ALIASES[key]
+    if allow_private:
+        match = _PRIVATE_SCENARIO_ALIAS_RE.fullmatch(key)
+        if match is not None:
+            candidate = f"pr{match.group(1)}"
+            if is_private_scenario_id(candidate):
+                from engine.pack import get_private_pack_provider  # noqa: PLC0415
+
+                if get_private_pack_provider(candidate) is not None:
+                    return candidate
+    raise SandboxValidationError(f"Unknown scenario: {raw!r}")
 
 
-def _require_starter_hooks(scenario: ScenarioId) -> tuple[Callable[[Path], None], Callable[[Path], None]]:
+def _require_starter_hooks(
+    scenario: IsolatedScenarioId,
+    *,
+    allow_private: bool = False,
+) -> tuple[Callable[[Path], None], Callable[[Path], None]]:
     """Load a scenario starter module and fail closed if export or leakage verification is missing."""
-    starter_mod = importlib.import_module(_STARTER_MODULES[scenario])
+    if scenario in _STARTER_MODULES:
+        module_name = _STARTER_MODULES[scenario]
+    elif allow_private:
+        from engine.pack import get_scenario_pack_spec  # noqa: PLC0415
+
+        module_name = get_scenario_pack_spec(scenario, allow_private=True).starter_module
+    else:
+        raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+    starter_mod = importlib.import_module(module_name)
     export_fn = getattr(starter_mod, "export_starter_repo", None)
     if not callable(export_fn):
         raise SandboxError(f"Scenario {scenario!r} starter module lacks required export_starter_repo().")
@@ -162,7 +200,7 @@ def build_starter_tar_gz(scenario: ScenarioId) -> bytes:
         return buf.getvalue()
 
 
-def _parse_grade_payload(raw_bytes: bytes) -> tuple[ScenarioId, SubmissionKind, str, str]:
+def _parse_grade_payload(raw_bytes: bytes) -> tuple[IsolatedScenarioId, SubmissionKind, str, str]:
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -181,7 +219,7 @@ def _parse_grade_payload(raw_bytes: bytes) -> tuple[ScenarioId, SubmissionKind, 
     if raw_kind not in {"spec", "fix"}:
         raise SandboxValidationError("Field 'kind' must be 'spec' or 'fix'.")
 
-    scenario = normalize_scenario_id(raw_scenario)
+    scenario = normalize_scenario_id(raw_scenario, allow_private=True)
     return scenario, cast(SubmissionKind, raw_kind), raw_source, str(raw_label)[:120]
 
 
@@ -534,7 +572,7 @@ async def _get_scenario_fixture(request: Request[Any, Any, Any], raw_id: FromPat
 async def _execute_bounded_grade(
     api_state: _ApiState,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     kind: SubmissionKind,
     source: str,
 ) -> SandboxGradeResult:

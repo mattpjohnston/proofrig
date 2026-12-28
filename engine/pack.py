@@ -10,17 +10,23 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast, get_type_hints
 
 from engine.api import _require_starter_hooks, normalize_scenario_id
-from engine.sandbox.runtime import SandboxValidationError, ScenarioId
+from engine.sandbox.runtime import (
+    IsolatedScenarioId,
+    SandboxValidationError,
+    ScenarioId,
+    is_private_scenario_id,
+)
 
 PACK_SCHEMA_VERSION = "proofrig-pack/v1"
 WITHHELD_SCHEMA_VERSION = "proofrig-pack-withheld/v1"
@@ -73,7 +79,7 @@ _REQUIRED_OPEN_MANIFEST_KEY_SET = frozenset(_REQUIRED_OPEN_MANIFEST_KEYS)
 class ScenarioPackSpec:
     """Authoritative per-scenario pack contract separating public and withheld metadata."""
 
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     title: str
     fix_target_file: str
     spec_target_file: str
@@ -88,6 +94,20 @@ class ScenarioPackSpec:
     ablation_count: int
     track_a_contract_body: str
     track_b_contract_body: str
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateScenarioPackProvider:
+    """Host-side pack contract exported by dynamically discovered private scenarios."""
+
+    pack_spec: ScenarioPackSpec
+    canonical_fix_predicate: str
+    crash_restart_schedule: str | None
+    has_resource_or_integrity_breach: Callable[[Mapping[str, Any]], bool]
+    target_symbols: tuple[str, ...]
+    format_schedule_telemetry: Callable[[Mapping[str, Any]], str]
+    derive_seed_config: Callable[[str], Any] | None = None
+    starter_shims: tuple[str, ...] = ()
 
 
 _PR01_TRACK_A_CONTRACT = """\
@@ -292,23 +312,96 @@ SCENARIO_PACK_SPECS: dict[ScenarioId, ScenarioPackSpec] = {
 }
 
 
-def get_scenario_pack_spec(scenario: str) -> ScenarioPackSpec:
+_PRIVATE_PACK_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
+_PRIVATE_SCENARIO_ALIAS_RE = re.compile(r"^pr-?([0-9]{2})$")
+_PRIVATE_PACK_PROVIDERS: dict[str, PrivateScenarioPackProvider] = {}
+_PRIVATE_PACK_DISCOVERY_STATE: dict[str, bool] = {"done": False}
+
+
+def _discover_private_packs() -> dict[str, PrivateScenarioPackProvider]:
+    if _PRIVATE_PACK_DISCOVERY_STATE["done"]:
+        return _PRIVATE_PACK_PROVIDERS
+    _PRIVATE_PACK_DISCOVERY_STATE["done"] = True
+    engine_root = Path(__file__).resolve().parent
+    for path in sorted(engine_root.glob("pr[0-9][0-9]_*/pack_provider.py")):
+        match = _PRIVATE_PACK_DIR_RE.match(path.parent.name)
+        if match is None:
+            continue
+        sid = match.group(1)
+        if sid in SCENARIO_PACK_SPECS or not is_private_scenario_id(sid):
+            continue
+        pkg_name = f"engine.{path.parent.name}"
+        module_name = f"{pkg_name}.pack_provider"
+        try:
+            mod = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name not in {module_name, pkg_name}:
+                raise
+            continue
+        provider = getattr(mod, "PRIVATE_SCENARIO_PACK", None)
+        if provider is None:
+            continue
+        if not isinstance(provider, PrivateScenarioPackProvider):
+            raise SandboxValidationError(
+                f"Module {module_name} exported invalid PRIVATE_SCENARIO_PACK: {type(provider).__name__}"
+            )
+        if provider.pack_spec.scenario != sid:
+            raise SandboxValidationError(
+                f"Module {module_name} declared scenario {provider.pack_spec.scenario!r}, expected {sid!r}."
+            )
+        if provider.pack_spec.split_classification != "private-held-out":
+            raise SandboxValidationError(f"Module {module_name} must declare split_classification='private-held-out'.")
+        _PRIVATE_PACK_PROVIDERS[sid] = provider
+    return _PRIVATE_PACK_PROVIDERS
+
+
+def available_pack_scenarios(*, include_private: bool = False) -> tuple[IsolatedScenarioId, ...]:
+    """Return canonical public scenario IDs, optionally including discovered private packs."""
+    public_ids = tuple(SCENARIO_PACK_SPECS.keys())
+    if not include_private:
+        return public_ids
+    return (*public_ids, *sorted(_discover_private_packs().keys()))
+
+
+def get_private_pack_provider(scenario: str) -> PrivateScenarioPackProvider | None:
+    """Return the discovered private pack provider for `scenario`, or None when absent/public."""
+    key = scenario.strip().lower()
+    match = _PRIVATE_SCENARIO_ALIAS_RE.fullmatch(key)
+    if match is None:
+        return None
+    canonical = f"pr{match.group(1)}"
+    if canonical in SCENARIO_PACK_SPECS or not is_private_scenario_id(canonical):
+        return None
+    return _discover_private_packs().get(canonical)
+
+
+def _resolve_pack_spec(scenario: IsolatedScenarioId, *, allow_private: bool = True) -> ScenarioPackSpec:
+    if scenario in SCENARIO_PACK_SPECS:
+        return SCENARIO_PACK_SPECS[scenario]
+    if allow_private:
+        provider = _discover_private_packs().get(scenario)
+        if provider is not None:
+            return provider.pack_spec
+    raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+
+
+def get_scenario_pack_spec(scenario: str, *, allow_private: bool = True) -> ScenarioPackSpec:
     """Return the canonical `ScenarioPackSpec` for a normalized scenario identifier."""
-    sid = normalize_scenario_id(scenario)
-    return SCENARIO_PACK_SPECS[sid]
+    sid = normalize_scenario_id(scenario, allow_private=allow_private)
+    return _resolve_pack_spec(sid, allow_private=allow_private)
 
 
-def telemetry_schema_for_scenario(scenario: ScenarioId) -> tuple[dict[str, str], ...]:
+def telemetry_schema_for_scenario(scenario: IsolatedScenarioId) -> tuple[dict[str, str], ...]:
     """Derive the public `ObservableTelemetry` field schema directly from the scenario dataclass."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     mod = importlib.import_module(spec.telemetry_module)
     telemetry_cls = mod.ObservableTelemetry
     return tuple({"name": f.name, "type": str(f.type)} for f in dataclasses.fields(telemetry_cls))
 
 
-def telemetry_type_hints_for_scenario(scenario: ScenarioId) -> dict[str, Any]:
+def telemetry_type_hints_for_scenario(scenario: IsolatedScenarioId) -> dict[str, Any]:
     """Return resolved runtime type hints for every `ObservableTelemetry` field of `scenario`."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     mod = importlib.import_module(spec.telemetry_module)
     return dict(get_type_hints(mod.ObservableTelemetry))
 
@@ -320,41 +413,46 @@ _CANONICAL_FIX_PREDICATES: dict[ScenarioId, str] = {
 }
 
 
-def evaluate_canonical_fix_telemetry(scenario: ScenarioId, telemetry: Mapping[str, Any]) -> bool:
+def evaluate_canonical_fix_telemetry(scenario: IsolatedScenarioId, telemetry: Mapping[str, Any]) -> bool:
     """Construct `ObservableTelemetry` and evaluate the scenario's canonical Track A acceptance predicate."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     telemetry_mod = importlib.import_module(spec.telemetry_module)
     grader_mod = importlib.import_module(spec.grader_module)
     obs = telemetry_mod.ObservableTelemetry(**telemetry)
-    predicate = getattr(grader_mod, _CANONICAL_FIX_PREDICATES[scenario])
+    if scenario in _CANONICAL_FIX_PREDICATES:
+        predicate_name = _CANONICAL_FIX_PREDICATES[scenario]
+    else:
+        provider = _discover_private_packs().get(scenario)
+        if provider is None:
+            raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+        predicate_name = provider.canonical_fix_predicate
+    predicate = getattr(grader_mod, predicate_name)
     return bool(predicate(obs))
 
 
-def scenario_implementations(scenario: ScenarioId) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def scenario_implementations(scenario: IsolatedScenarioId) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return canonical `(defective_mutants, valid_architectures)` names for `scenario`."""
     return _scenario_implementations(scenario)
 
 
-def render_track_a_contract(scenario: ScenarioId) -> str:
+def render_track_a_contract(scenario: IsolatedScenarioId) -> str:
     """Render the explicit public Track A (fix) contract document without withheld details."""
-    return SCENARIO_PACK_SPECS[scenario].track_a_contract_body
+    return _resolve_pack_spec(scenario).track_a_contract_body
 
 
-def render_track_b_contract(scenario: ScenarioId) -> str:
+def render_track_b_contract(scenario: IsolatedScenarioId) -> str:
     """Render the explicit public Track B (spec) contract including the live telemetry schema."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     schema_lines = "\n".join(f"- `{item['name']}: {item['type']}`" for item in telemetry_schema_for_scenario(scenario))
     return f"{spec.track_b_contract_body.rstrip()}\n\n## `ObservableTelemetry` schema\n\n{schema_lines}\n"
 
 
-def _scenario_implementations(scenario: ScenarioId) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _scenario_implementations(scenario: IsolatedScenarioId) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return `(defective_mutants, valid_architectures)` from the scenario implementation module."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     impl_mod = importlib.import_module(spec.implementations_module)
-    if scenario == "pr02":
-        defective = tuple(impl_mod.DEFECTIVE.keys())
-        valid = tuple(impl_mod.VALID.keys())
-        return defective, valid
+    if hasattr(impl_mod, "DEFECTIVE") and hasattr(impl_mod, "VALID"):
+        return tuple(impl_mod.DEFECTIVE.keys()), tuple(impl_mod.VALID.keys())
     all_impls = impl_mod.ALL_IMPLEMENTATIONS
     defective = tuple(cls.name for cls in all_impls if not cls.expected_safe)
     valid = tuple(cls.name for cls in all_impls if cls.expected_safe)
@@ -393,21 +491,28 @@ _PUBLIC_MANIFEST_EXEMPT_TOKENS = frozenset(
 _PUBLIC_SPEC_CONTRACT_EXEMPT_TOKENS = frozenset({"visible_dev"})
 
 
+def _scenario_has_crash_restart_field(scenario: IsolatedScenarioId) -> bool:
+    if scenario in {"pr01", "pr03"}:
+        return True
+    provider = _discover_private_packs().get(scenario)
+    return provider is not None and provider.crash_restart_schedule is not None
+
+
 def _scan_open_bytes_for_leakage(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     *,
     path: Path,
     content: bytes,
     allow_public_crash_field: bool = False,
     exempt_tokens: frozenset[str] = frozenset(),
 ) -> None:
-    starter_mod = importlib.import_module(SCENARIO_PACK_SPECS[scenario].starter_module)
+    starter_mod = importlib.import_module(_resolve_pack_spec(scenario).starter_module)
     tokens = cast(tuple[str, ...], getattr(starter_mod, "FORBIDDEN_LEAKAGE_TOKENS", ()))
     if not tokens:
         raise SandboxValidationError(f"Scenario {scenario!r} starter module lacks FORBIDDEN_LEAKAGE_TOKENS.")
-    # Allow the public ObservableTelemetry attribute name `is_crash_restart` only in PR-01/PR-03
-    # telemetry-schema files while still catching any raw `crash_restart` schedule leakage.
-    use_crash_filter = scenario in {"pr01", "pr03"} and allow_public_crash_field
+    # Allow the public ObservableTelemetry attribute name `is_crash_restart` only in crash-restart
+    # telemetry-schema files while still catching any raw withheld crash-restart schedule leakage.
+    use_crash_filter = _scenario_has_crash_restart_field(scenario) and allow_public_crash_field
     filtered = content.replace(b"is_crash_restart", b"") if use_crash_filter else content
     for token in tokens:
         if token in exempt_tokens:
@@ -416,9 +521,9 @@ def _scan_open_bytes_for_leakage(
             raise SandboxValidationError(f"Open pack leakage detected for {scenario!r}: token {token!r} in {path}")
 
 
-def build_withheld_manifest(scenario: ScenarioId) -> dict[str, Any]:
+def build_withheld_manifest(scenario: IsolatedScenarioId) -> dict[str, Any]:
     """Build the withheld evaluation manifest kept strictly separate from open starter packs."""
-    spec = SCENARIO_PACK_SPECS[scenario]
+    spec = _resolve_pack_spec(scenario)
     defective, valid = _scenario_implementations(scenario)
     return {
         "schema_version": WITHHELD_SCHEMA_VERSION,
@@ -442,12 +547,13 @@ def validate_withheld_manifest(manifest: dict[str, Any]) -> None:
         raise SandboxValidationError(f"Expected schema_version {WITHHELD_SCHEMA_VERSION!r}.")
     if manifest.get("split") != "withheld":
         raise SandboxValidationError("Withheld manifest must declare split='withheld'.")
+    known_scenarios = available_pack_scenarios(include_private=True)
     raw_scenario = manifest.get("scenario")
-    if not isinstance(raw_scenario, str) or raw_scenario not in SCENARIO_PACK_SPECS:
+    if not isinstance(raw_scenario, str) or raw_scenario not in known_scenarios:
         raise SandboxValidationError(
-            f"Withheld manifest scenario must be a canonical id in {sorted(SCENARIO_PACK_SPECS)}, got {raw_scenario!r}."
+            f"Withheld manifest scenario must be a canonical id in {sorted(known_scenarios)}, got {raw_scenario!r}."
         )
-    scenario = cast(ScenarioId, raw_scenario)
+    scenario = cast(IsolatedScenarioId, raw_scenario)
     expected = build_withheld_manifest(scenario)
     missing_keys = sorted(set(expected) - set(manifest))
     if missing_keys:
@@ -520,8 +626,8 @@ def _replace_directory_from_stage(stage: Path, dest: Path, *, force: bool) -> No
         shutil.rmtree(sibling_bak, ignore_errors=True)
 
 
-def _export_and_verify_starter(scenario: ScenarioId, starter_dir: Path) -> None:
-    export_fn, verify_fn = _require_starter_hooks(scenario)
+def _export_and_verify_starter(scenario: IsolatedScenarioId, starter_dir: Path) -> None:
+    export_fn, verify_fn = _require_starter_hooks(scenario, allow_private=True)
     starter_dir.mkdir(parents=True, exist_ok=True)
     try:
         export_fn(starter_dir)
@@ -530,7 +636,7 @@ def _export_and_verify_starter(scenario: ScenarioId, starter_dir: Path) -> None:
         raise SandboxValidationError(f"Starter leakage verification failed for {scenario!r}: {exc}") from exc
 
 
-def _canonical_starter_reference(scenario: ScenarioId) -> tuple[dict[str, str], str, dict[str, str]]:
+def _canonical_starter_reference(scenario: IsolatedScenarioId) -> tuple[dict[str, str], str, dict[str, str]]:
     with tempfile.TemporaryDirectory(prefix=f"proofrig-canon-starter-{scenario}-") as tmp:
         canon_dir = Path(tmp) / "starter"
         _export_and_verify_starter(scenario, canon_dir)
@@ -539,8 +645,8 @@ def _canonical_starter_reference(scenario: ScenarioId) -> tuple[dict[str, str], 
     return canon_files, canon_sha, canon_tests
 
 
-def _build_staged_open_pack(scenario: ScenarioId, stage: Path) -> dict[str, Any]:
-    spec = SCENARIO_PACK_SPECS[scenario]
+def _build_staged_open_pack(scenario: IsolatedScenarioId, stage: Path) -> dict[str, Any]:
+    spec = _resolve_pack_spec(scenario)
     starter_dir = stage / "starter"
     _export_and_verify_starter(scenario, starter_dir)
 
@@ -590,7 +696,7 @@ def _build_staged_open_pack(scenario: ScenarioId, stage: Path) -> dict[str, Any]
 
 def export_open_pack(scenario_raw: str, dest: Path, *, force: bool = False) -> dict[str, Any]:
     """Export and validate a leak-free `proofrig-pack/v1` open starter pack directory."""
-    scenario = normalize_scenario_id(scenario_raw)
+    scenario = normalize_scenario_id(scenario_raw, allow_private=True)
     if dest.exists() and any(dest.iterdir()) and not force:
         raise SandboxValidationError(f"Destination {dest} already exists and is not empty.")
 
@@ -611,7 +717,7 @@ def export_split_pack(
     force: bool = False,
 ) -> dict[str, Any]:
     """Export an open pack (`dest` or `dest/open`) and optionally a separated `dest/withheld` manifest."""
-    scenario = normalize_scenario_id(scenario_raw)
+    scenario = normalize_scenario_id(scenario_raw, allow_private=True)
     if not include_withheld:
         open_manifest = export_open_pack(scenario, dest, force=force)
         return {"open_dir": str(dest), "open_manifest": open_manifest, "withheld_dir": None}
@@ -675,7 +781,7 @@ def _validate_open_pack_tree(pack_dir: Path) -> None:
             raise SandboxValidationError(f"Open pack must not contain symlinks: {item}")
 
 
-def _validate_open_manifest_fields(manifest: dict[str, Any]) -> ScenarioId:
+def _validate_open_manifest_fields(manifest: dict[str, Any]) -> IsolatedScenarioId:
     forbidden_present = _FORBIDDEN_OPEN_MANIFEST_KEYS.intersection(manifest.keys())
     if forbidden_present:
         raise SandboxValidationError(
@@ -697,13 +803,14 @@ def _validate_open_manifest_fields(manifest: dict[str, Any]) -> ScenarioId:
     if manifest.get("zero_leakage_verified") is not True:
         raise SandboxValidationError("Open pack must declare zero_leakage_verified=true.")
 
+    known_scenarios = available_pack_scenarios(include_private=True)
     raw_scenario = manifest.get("scenario")
-    if not isinstance(raw_scenario, str) or raw_scenario not in SCENARIO_PACK_SPECS:
+    if not isinstance(raw_scenario, str) or raw_scenario not in known_scenarios:
         raise SandboxValidationError(
-            f"Open pack scenario must be a canonical id in {sorted(SCENARIO_PACK_SPECS)}, got {raw_scenario!r}."
+            f"Open pack scenario must be a canonical id in {sorted(known_scenarios)}, got {raw_scenario!r}."
         )
-    scenario = cast(ScenarioId, raw_scenario)
-    spec = SCENARIO_PACK_SPECS[scenario]
+    scenario = cast(IsolatedScenarioId, raw_scenario)
+    spec = _resolve_pack_spec(scenario)
     expected_fields: dict[str, Any] = {
         "title": spec.title,
         "split_classification": spec.split_classification,
@@ -720,7 +827,7 @@ def _validate_open_manifest_fields(manifest: dict[str, Any]) -> ScenarioId:
     return scenario
 
 
-def _validate_open_pack_contracts(pack_dir: Path, scenario: ScenarioId, manifest: dict[str, Any]) -> None:
+def _validate_open_pack_contracts(pack_dir: Path, scenario: IsolatedScenarioId, manifest: dict[str, Any]) -> None:
     contracts = manifest.get("contracts")
     if not isinstance(contracts, dict) or set(contracts.keys()) != {"fix", "spec"}:
         raise SandboxValidationError("Open pack contracts section must contain exactly 'fix' and 'spec'.")
@@ -754,7 +861,7 @@ def _validate_open_pack_contracts(pack_dir: Path, scenario: ScenarioId, manifest
 
 
 def _validate_starter_against_canonical(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     *,
     actual_files: dict[str, str],
     actual_sha256: str,
@@ -782,7 +889,7 @@ def validate_open_pack(pack_dir: Path) -> dict[str, Any]:
 
     scenario = _validate_open_manifest_fields(manifest)
     starter_dir = pack_dir / "starter"
-    _, verify_fn = _require_starter_hooks(scenario)
+    _, verify_fn = _require_starter_hooks(scenario, allow_private=True)
     try:
         verify_fn(starter_dir)
     except AssertionError as exc:
@@ -801,12 +908,13 @@ def validate_open_pack(pack_dir: Path) -> dict[str, Any]:
     )
 
     _validate_open_pack_contracts(pack_dir, scenario, manifest)
+    manifest_exempt = _PUBLIC_MANIFEST_EXEMPT_TOKENS | {scenario, f"PR-{scenario[2:]}"}
     _scan_open_bytes_for_leakage(
         scenario,
         path=manifest_path,
         content=manifest_path.read_bytes(),
         allow_public_crash_field=True,
-        exempt_tokens=_PUBLIC_MANIFEST_EXEMPT_TOKENS,
+        exempt_tokens=manifest_exempt,
     )
     return cast(dict[str, Any], manifest)
 
@@ -866,11 +974,14 @@ __all__ = [
     "STARTER_TEST_COMMAND",
     "WITHHELD_MANIFEST_FILENAME",
     "WITHHELD_SCHEMA_VERSION",
+    "PrivateScenarioPackProvider",
     "ScenarioPackSpec",
+    "available_pack_scenarios",
     "build_withheld_manifest",
     "evaluate_canonical_fix_telemetry",
     "export_open_pack",
     "export_split_pack",
+    "get_private_pack_provider",
     "get_scenario_pack_spec",
     "hash_directory_tree",
     "pack_v1_json_schema",

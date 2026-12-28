@@ -1,0 +1,2 @@
+# Shrink-only. Remove entries when fixed. Do not add new exceptions.
+.agents/skills/verify-proofrig/scripts/verify-proofrig::allocate_port

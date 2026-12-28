@@ -37,6 +37,7 @@ from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import implementations as pr03_impl
 from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.isolated_verifier import (
+    _PRIVATE_DISCOVERY_STATE,
     _PRIVATE_SCENARIO_PROVIDERS,
     ISOLATION_MODE_OUT_OF_CONTAINER,
     OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS,
@@ -997,17 +998,30 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 "README.md",
                 "checkout.py",
                 "db.py",
+                "guest_common.py",
                 "guest_pr01_runner.py",
                 "service_base.py",
             ], staged_fix_files
 
             # Both standalone guest scripts must contain zero engine imports and zero leakage tokens.
-            for guest_path in (spec_dir / "guest_spec_runner.py", fix_dir / "guest_pr01_runner.py"):
+            for guest_path in (
+                spec_dir / "guest_spec_runner.py",
+                fix_dir / "guest_common.py",
+                fix_dir / "guest_pr01_runner.py",
+            ):
                 raw = guest_path.read_bytes()
                 assert b"import engine" not in raw
                 assert b"from engine" not in raw
                 for token in pr01_starter.FORBIDDEN_LEAKAGE_TOKENS:
                     assert token.encode("utf-8") not in raw, (guest_path, token)
+            help_pr01 = subprocess.run(
+                [sys.executable, "-I", "-B", str(fix_dir / "guest_pr01_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_pr01.returncode == 0, help_pr01.stderr
 
             fix_args_se = build_isolated_pr01_container_args(
                 "/usr/bin/podman",
@@ -1148,7 +1162,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         v3 = Pr03OutOfContainerFixVerifier()
         for verifier in (v1, v2, v3):
             assert isinstance(verifier, OutOfContainerFixProtocol)
-        assert set(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys()) == {"pr01", "pr02", "pr03"}
+        assert {"pr01", "pr02", "pr03"}.issubset(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.keys())
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].implemented is True
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].implemented is True
         assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr02"].protocol_version == "proofrig-isolated-fix-pr02/v1"
@@ -1529,14 +1543,24 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 "README.md",
                 "fabric.py",
                 "fanout.py",
+                "guest_common.py",
                 "guest_pr03_runner.py",
                 "resources.py",
             ], pr03_files
-            raw3 = (pr03_dir / "guest_pr03_runner.py").read_bytes()
-            assert b"import engine" not in raw3
-            assert b"from engine" not in raw3
-            for token in pr03_starter.FORBIDDEN_LEAKAGE_TOKENS:
-                assert token.encode("utf-8") not in raw3, token
+            for staged_name3 in ("guest_common.py", "guest_pr03_runner.py"):
+                raw3 = (pr03_dir / staged_name3).read_bytes()
+                assert b"import engine" not in raw3, staged_name3
+                assert b"from engine" not in raw3, staged_name3
+                for token in pr03_starter.FORBIDDEN_LEAKAGE_TOKENS:
+                    assert token.encode("utf-8") not in raw3, (staged_name3, token)
+            help_pr03 = subprocess.run(
+                [sys.executable, "-I", "-B", str(pr03_dir / "guest_pr03_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_pr03.returncode == 0, help_pr03.stderr
 
             pr03_args_se = build_isolated_pr03_container_args(
                 "/usr/bin/podman",
@@ -1823,18 +1847,27 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             pr02_files = sorted(p.relative_to(pr02_dir).as_posix() for p in pr02_dir.rglob("*") if p.is_file())
             assert pr02_files == [
                 "README.md",
+                "guest_common.py",
                 "guest_pr02_runner.py",
                 "kv_cache.py",
                 "scheduler.py",
                 "submitted_scheduler.py",
             ], pr02_files
 
-            for staged_name in ("README.md", "guest_pr02_runner.py", "kv_cache.py", "scheduler.py"):
+            for staged_name in ("README.md", "guest_common.py", "guest_pr02_runner.py", "kv_cache.py", "scheduler.py"):
                 raw = (pr02_dir / staged_name).read_bytes()
                 assert b"import engine" not in raw, staged_name
                 assert b"from engine" not in raw, staged_name
                 for token in pr02_starter.FORBIDDEN_LEAKAGE_TOKENS:
                     assert token.encode("utf-8") not in raw, (staged_name, token)
+            help_pr02 = subprocess.run(
+                [sys.executable, "-I", "-B", str(pr02_dir / "guest_pr02_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_pr02.returncode == 0, help_pr02.stderr
 
             args_se = build_isolated_pr02_container_args(
                 "/usr/bin/podman",
@@ -2254,7 +2287,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             ):
                 assert private_pkg not in source, (filename, private_pkg)
 
-        assert available_isolated_scenarios() == ("pr01", "pr02", "pr03")
+        assert {"pr01", "pr02", "pr03"}.issubset(available_isolated_scenarios())
 
         def _expect_validation_error(fn: Any) -> None:
             try:
@@ -2321,8 +2354,9 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             )
         )
 
-        prev_provider = _PRIVATE_SCENARIO_PROVIDERS.get("pr04")
-        prev_spec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.get("pr04")
+        prev_done = _PRIVATE_DISCOVERY_STATE["done"]
+        prev_providers = dict(_PRIVATE_SCENARIO_PROVIDERS)
+        prev_specs = dict(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS)
         try:
             register_private_isolated_scenario(
                 PrivateIsolatedScenarioProvider(
@@ -2345,14 +2379,11 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             assert res.passed is True
             assert captured == [("x = 42\n", cfg)]
         finally:
-            if prev_provider is None:
-                _PRIVATE_SCENARIO_PROVIDERS.pop("pr04", None)
-            else:
-                _PRIVATE_SCENARIO_PROVIDERS["pr04"] = prev_provider
-            if prev_spec is None:
-                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop("pr04", None)
-            else:
-                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr04"] = prev_spec
+            _PRIVATE_DISCOVERY_STATE["done"] = prev_done
+            _PRIVATE_SCENARIO_PROVIDERS.clear()
+            _PRIVATE_SCENARIO_PROVIDERS.update(prev_providers)
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.clear()
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.update(prev_specs)
 
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):

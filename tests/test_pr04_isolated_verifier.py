@@ -861,6 +861,16 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
                     true_epoch=1,
                     write_start_ms=100.0,
                     allow_any_buffered=False,
+                    expected_rpc=pr04_iso.pr04_lease.StoreWriteRpc(
+                        method="write_unfenced",
+                        args=(sched.resource_id, 0, "ok"),
+                        kwargs={
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": "job-tamper",
+                            "delta_cents": 10,
+                            "claimed_fence": 0,
+                        },
+                    ),
                 )
                 with socket.create_connection(("127.0.0.1", server.port), timeout=3.0) as sock:
                     sock.sendall(
@@ -974,6 +984,111 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
                 finally:
                     fabric.close()
                     state.close_store()
+
+    def test_int64_bounds_error_validation_and_rpc_gate_contract(self) -> None:
+        # Huge integers beyond signed 64-bit must be rejected before SQLite or int() crashes.
+        bad_grant = {
+            "resource_id": "ledger-1",
+            "holder_id": "worker-0",
+            "fence_token": 2**63,
+            "acquired_at_ms": 0.0,
+            "expires_at_ms": 1000.0,
+            "lease_ttl_ms": 1000.0,
+        }
+        assert pr04_iso._parse_lease_grant(bad_grant) is None
+        assert pr04_iso._is_int64(2**63) is False
+        assert pr04_iso._is_int64(-(2**63) - 1) is False
+        assert pr04_iso._is_int64(42) is True
+
+        sched = next(s for s in pr04_workload.schedules() if s.name == "withheld_partition_restart")
+        with tempfile.TemporaryDirectory(prefix="pr04-gate-") as tmp:
+            state = pr04_iso._HostPr04State(sched, Path(tmp) / "store")
+            try:
+                driver = pr04_iso._IsolatedWorkloadDriver(
+                    state=state,
+                    schedule=sched,
+                    deadline=time.monotonic() + 5.0,
+                    cancel_event=None,
+                )
+                # Invalid error reply integer field must mark protocol_error instead of raising ValueError.
+                caught_halted = False
+                try:
+                    driver._raise_domain_error(
+                        {"ok": False, "error_type": "StaleFenceError", "submitted_fence": "x", "current_fence": 1}
+                    )
+                except pr04_iso._GuestHaltedError:
+                    caught_halted = True
+                assert caught_halted is True
+                assert state.protocol_error is True
+
+                # Delayed prior-phase packet with rpc=None must flag fault_injection_bypassed.
+                state.protocol_error = False
+                pkt = pr04_iso._PreparedPacket(
+                    deliver_at_ms=10.0,
+                    prepared_id=1,
+                    worker_id=sched.worker_ids[0],
+                    job_id=sched.jobs[0].job_id,
+                    fence_token=1,
+                    true_epoch=1,
+                    started_at_ms=0.0,
+                    rpc=None,
+                    from_prior_phase=True,
+                )
+                driver._deliver_packet(pkt)
+                assert state.fault_injection_bypassed is True
+
+                # Store gate must reject write differing from declared prepare_write RPC or when expected_rpc is None.
+                store_srv = pr04_iso._HostPr04StoreServer(state)
+                try:
+                    declared = pr04_iso.pr04_lease.StoreWriteRpc(
+                        method="compare_and_write",
+                        args=(sched.resource_id, 1, 0, "{}"),
+                        kwargs={"worker_id": sched.worker_ids[0], "job_id": sched.jobs[0].job_id, "delta_cents": 10},
+                    )
+                    state.active_write_gate = pr04_iso._WriteGate(
+                        write_end_ms=20.0,
+                        worker_id=sched.worker_ids[0],
+                        job_id=sched.jobs[0].job_id,
+                        true_epoch=1,
+                        write_start_ms=0.0,
+                        allow_any_buffered=False,
+                        expected_rpc=declared,
+                    )
+                    state.protocol_error = False
+                    resp = store_srv._dispatch_store_op(
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 10,
+                            "expected_version": 0,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp["ok"] is False
+                    assert state.protocol_error is True
+
+                    state.active_write_gate.expected_rpc = None
+                    state.protocol_error = False
+                    resp_none = store_srv._dispatch_store_op(
+                        {
+                            "op": "compare_and_write",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 10,
+                            "fence_token": 1,
+                            "expected_version": 0,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp_none["ok"] is False
+                    assert state.protocol_error is True
+                finally:
+                    store_srv.close()
+            finally:
+                state.close_store()
 
 
 class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):

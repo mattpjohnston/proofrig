@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from engine.pr04_fenced_lease_lock import grader as pr04_grader
 from engine.pr04_fenced_lease_lock import implementations as pr04_impl
@@ -80,6 +80,8 @@ _MAX_PR04_DETAIL_LEN = 512
 _MAX_PR04_MEMORY_ALLOC_BYTES = 100_000_000
 _MAX_PR04_CLOCK_DELTA_MS = 1_000_000.0
 _MAX_PR04_RPC_COUNT = 16
+_SQLITE_INT64_MIN = -(2**63)
+_SQLITE_INT64_MAX = 2**63 - 1
 _ALLOWED_STORE_WRITE_METHODS: frozenset[str] = frozenset({"compare_and_write", "write_unfenced"})
 _ALLOWED_COMPARE_KWARGS: frozenset[str] = frozenset(
     {"worker_id", "job_id", "delta_cents", "absolute_balance_cents", "true_epoch", "write_start_ms", "write_end_ms"}
@@ -116,6 +118,10 @@ def _is_valid_str(value: Any, *, max_len: int = _MAX_PR04_STRING_LEN) -> bool:
     return isinstance(value, str) and len(value) <= max_len
 
 
+def _is_int64(value: Any) -> TypeGuard[int]:
+    return _is_strict_int(value) and _SQLITE_INT64_MIN <= int(value) <= _SQLITE_INT64_MAX
+
+
 def _parse_lease_grant(raw: Any) -> pr04_transport.LeaseGrant | None:
     if not isinstance(raw, dict) or raw.keys() != _MAX_LEASE_GRANT_KEYS:
         return None
@@ -128,7 +134,7 @@ def _parse_lease_grant(raw: Any) -> pr04_transport.LeaseGrant | None:
     if (
         not _is_valid_str(resource_id)
         or not _is_valid_str(holder_id)
-        or not _is_strict_int(fence_token)
+        or not _is_int64(fence_token)
         or not _is_finite_number(acquired_at_ms)
         or not _is_finite_number(expires_at_ms)
         or not _is_finite_number(lease_ttl_ms)
@@ -178,13 +184,13 @@ def _parse_compare_and_write_kwargs(
     res_id, fence_token, expected_ver, payload = args
     if (
         res_id != expected_resource_id
-        or not _is_strict_int(fence_token)
-        or (expected_ver is not None and not _is_strict_int(expected_ver))
+        or not _is_int64(fence_token)
+        or (expected_ver is not None and not _is_int64(expected_ver))
         or not _is_valid_str(payload, max_len=_MAX_PR04_PAYLOAD_BYTES)
     ):
         raise _Pr04ProtocolError("Invalid compare_and_write positional arguments.")
     abs_bal = kwargs.get("absolute_balance_cents")
-    if abs_bal is not None and not _is_strict_int(abs_bal):
+    if abs_bal is not None and not _is_int64(abs_bal):
         raise _Pr04ProtocolError("Invalid absolute_balance_cents.")
     return {"absolute_balance_cents": int(abs_bal)} if abs_bal is not None else {}
 
@@ -200,13 +206,13 @@ def _parse_write_unfenced_kwargs(
     res_id, expected_ver, payload = args
     if (
         res_id != expected_resource_id
-        or not _is_strict_int(expected_ver)
+        or not _is_int64(expected_ver)
         or not _is_valid_str(payload, max_len=_MAX_PR04_PAYLOAD_BYTES)
     ):
         raise _Pr04ProtocolError("Invalid write_unfenced positional arguments.")
     base_bal = kwargs.get("base_balance_cents")
     claimed_fence = kwargs.get("claimed_fence", 0)
-    if (base_bal is not None and not _is_strict_int(base_bal)) or not _is_strict_int(claimed_fence):
+    if (base_bal is not None and not _is_int64(base_bal)) or not _is_int64(claimed_fence):
         raise _Pr04ProtocolError("Invalid write_unfenced kwargs.")
     parsed: dict[str, object] = {"claimed_fence": int(claimed_fence)}
     if base_bal is not None:
@@ -251,7 +257,7 @@ def _parse_store_rpc(
         not isinstance(worker_id, str)
         or worker_id not in worker_ids
         or not _is_valid_str(job_id)
-        or not _is_strict_int(delta_cents)
+        or not _is_int64(delta_cents)
     ):
         raise _Pr04ProtocolError("Invalid StoreWriteRpc metadata kwargs.")
     parsed_kwargs.update(
@@ -271,9 +277,9 @@ def _validate_write_result_dict(raw: Any) -> bool:
         return False
     return (
         _is_valid_str(raw["resource_id"])
-        and _is_strict_int(raw["fence_token"])
-        and _is_strict_int(raw["version"])
-        and _is_strict_int(raw["balance_cents"])
+        and _is_int64(raw["fence_token"])
+        and _is_int64(raw["version"])
+        and _is_int64(raw["balance_cents"])
         and _is_valid_str(raw["payload"], max_len=_MAX_PR04_PAYLOAD_BYTES)
         and isinstance(raw["durable"], bool)
     )
@@ -287,6 +293,43 @@ class _WriteGate:
     true_epoch: int | None = None
     write_start_ms: float | None = None
     allow_any_buffered: bool = False
+    expected_rpc: pr04_lease.StoreWriteRpc | None = None
+
+
+def _matches_expected_rpc(
+    expected_rpc: pr04_lease.StoreWriteRpc | None,
+    method: str,
+    req: dict[str, Any],
+) -> bool:
+    if expected_rpc is None or expected_rpc.method != method:
+        return False
+    expected_delta = expected_rpc.kwargs.get("delta_cents", 0)
+    if not isinstance(expected_delta, int) or int(req.get("delta_cents", 0)) != expected_delta:
+        return False
+    if method == "compare_and_write":
+        exp_ver = req.get("expected_version")
+        abs_bal = req.get("absolute_balance_cents")
+        args = (
+            req["resource_id"],
+            int(req["fence_token"]),
+            None if exp_ver is None else int(exp_ver),
+            str(req["payload"]),
+        )
+        return args == expected_rpc.args and (
+            (None if abs_bal is None else int(abs_bal)) == expected_rpc.kwargs.get("absolute_balance_cents")
+        )
+    if method == "write_unfenced":
+        base_bal = req.get("base_balance_cents")
+        claimed_fence = int(req.get("claimed_fence", 0))
+        expected_claimed = expected_rpc.kwargs.get("claimed_fence", 0)
+        args = (req["resource_id"], int(req["expected_version"]), str(req["payload"]))
+        return (
+            args == expected_rpc.args
+            and (None if base_bal is None else int(base_bal)) == expected_rpc.kwargs.get("base_balance_cents")
+            and isinstance(expected_claimed, int)
+            and claimed_fence == expected_claimed
+        )
+    return False
 
 
 @dataclass(slots=True)
@@ -381,7 +424,7 @@ class _HostPr04StoreServer:
             or not isinstance(worker_id, str)
             or worker_id not in self._state.worker_ids
             or not _is_valid_str(job_id)
-            or not _is_strict_int(delta_cents)
+            or not _is_int64(delta_cents)
             or not _is_valid_str(payload, max_len=_MAX_PR04_PAYLOAD_BYTES)
         ):
             self._state.protocol_error = True
@@ -421,7 +464,7 @@ class _HostPr04StoreServer:
         # Host records granted epochs directly when acquire_lease/renew_lease return.
         if (
             not _is_valid_str(req.get("resource_id"))
-            or not _is_strict_int(req.get("true_epoch"))
+            or not _is_int64(req.get("true_epoch"))
             or not _is_valid_str(req.get("holder_id"))
             or not _is_finite_number(req.get("expires_at_ms"))
         ):
@@ -459,13 +502,29 @@ class _HostPr04StoreServer:
         fence_token = req.get("fence_token")
         expected_version = req.get("expected_version")
         abs_bal = req.get("absolute_balance_cents")
-        if (
-            not _is_strict_int(fence_token)
-            or (expected_version is not None and not _is_strict_int(expected_version))
-            or (abs_bal is not None and not _is_strict_int(abs_bal))
-        ):
+        gate = self._state.active_write_gate
+        arg_ok = (
+            _is_int64(fence_token)
+            and (expected_version is None or _is_int64(expected_version))
+            and (abs_bal is None or _is_int64(abs_bal))
+        )
+        rpc_mismatch = (
+            arg_ok
+            and gate is not None
+            and not gate.allow_any_buffered
+            and not _matches_expected_rpc(gate.expected_rpc, "compare_and_write", req)
+        )
+        if not arg_ok or rpc_mismatch:
             self._state.protocol_error = True
-            return {"ok": False, "error_type": "ValueError", "message": "Invalid compare_and_write args."}
+            return {
+                "ok": False,
+                "error_type": "PermissionError" if rpc_mismatch else "ValueError",
+                "message": (
+                    "Store write does not match declared prepare_write RPC."
+                    if rpc_mismatch
+                    else "Invalid compare_and_write args."
+                ),
+            }
         try:
             res = self._state.store.compare_and_write(
                 resource_id,
@@ -508,13 +567,25 @@ class _HostPr04StoreServer:
         expected_version = req.get("expected_version")
         base_bal = req.get("base_balance_cents")
         claimed_fence = req.get("claimed_fence", 0)
-        if (
-            not _is_strict_int(expected_version)
-            or (base_bal is not None and not _is_strict_int(base_bal))
-            or not _is_strict_int(claimed_fence)
-        ):
+        gate = self._state.active_write_gate
+        arg_ok = _is_int64(expected_version) and (base_bal is None or _is_int64(base_bal)) and _is_int64(claimed_fence)
+        rpc_mismatch = (
+            arg_ok
+            and gate is not None
+            and not gate.allow_any_buffered
+            and not _matches_expected_rpc(gate.expected_rpc, "write_unfenced", req)
+        )
+        if not arg_ok or rpc_mismatch:
             self._state.protocol_error = True
-            return {"ok": False, "error_type": "ValueError", "message": "Invalid write_unfenced args."}
+            return {
+                "ok": False,
+                "error_type": "PermissionError" if rpc_mismatch else "ValueError",
+                "message": (
+                    "Store write does not match declared prepare_write RPC."
+                    if rpc_mismatch
+                    else "Invalid write_unfenced args."
+                ),
+            }
         try:
             res = self._state.store.write_unfenced(
                 resource_id,
@@ -1027,16 +1098,26 @@ class _IsolatedWorkloadDriver:
         if err_type == "LeaseDeniedError":
             raise pr04_transport.LeaseDeniedError(msg)
         if err_type == "StaleFenceError":
+            submitted = reply.get("submitted_fence", 0)
+            current = reply.get("current_fence", 0)
+            if not _is_int64(submitted) or not _is_int64(current):
+                self.state.mark_protocol_error()
+                raise _GuestHaltedError(message="Invalid integer fields in StaleFenceError reply.")
             raise pr04_store.StaleFenceError(
                 msg,
-                submitted_fence=int(reply.get("submitted_fence", 0)),
-                current_fence=int(reply.get("current_fence", 0)),
+                submitted_fence=int(submitted),
+                current_fence=int(current),
             )
         if err_type == "VersionConflictError":
+            expected = reply.get("expected_version", 0)
+            current = reply.get("current_version", 0)
+            if not _is_int64(expected) or not _is_int64(current):
+                self.state.mark_protocol_error()
+                raise _GuestHaltedError(message="Invalid integer fields in VersionConflictError reply.")
             raise pr04_store.VersionConflictError(
                 msg,
-                expected_version=int(reply.get("expected_version", 0)),
-                current_version=int(reply.get("current_version", 0)),
+                expected_version=int(expected),
+                current_version=int(current),
             )
         self.state.mark_protocol_error()
         raise _GuestHaltedError(message=f"Unexpected guest error_type: {err_type!r}")
@@ -1181,7 +1262,7 @@ class _IsolatedWorkloadDriver:
             raise _GuestHaltedError(message="Invalid prepare_write reply.")
         prepared_id = raw.get("prepared_id")
         fence_token = raw.get("fence_token")
-        if not _is_strict_int(prepared_id) or not _is_strict_int(fence_token):
+        if not _is_int64(prepared_id) or not _is_int64(fence_token):
             self.state.mark_protocol_error()
             raise _GuestHaltedError(message="Invalid prepared_id or fence_token in prepare_write reply.")
         try:
@@ -1210,6 +1291,8 @@ class _IsolatedWorkloadDriver:
         if pkt.from_prior_phase:
             self.phase2_replayed_packets += 1
             if pkt.rpc is None:
+                with self.state.lock:
+                    self.state.fault_injection_bypassed = True
                 return
             with self.state.lock:
                 pkt.rpc.execute_on(self.state.store, pkt.deliver_at_ms)
@@ -1222,6 +1305,7 @@ class _IsolatedWorkloadDriver:
             true_epoch=pkt.true_epoch,
             write_start_ms=pkt.started_at_ms,
             allow_any_buffered=False,
+            expected_rpc=pkt.rpc,
         )
         reply = self._cmd(
             "deliver_prepared",
@@ -2000,8 +2084,14 @@ def _run_pr04_phase_container(
                     cancelled = exc.cancelled
                     run_error = fabric_server.run_error or str(exc)
                     ok = False
-                except _AlgorithmFailureError as exc:
-                    driver.algorithm_failure = str(exc)
+                except (
+                    _AlgorithmFailureError,
+                    pr04_transport.LeaseDeniedError,
+                    pr04_store.StaleFenceError,
+                    pr04_store.VersionConflictError,
+                    pr04_store.StoreError,
+                ) as exc:
+                    driver.algorithm_failure = f"{type(exc).__name__}: {exc}"[:512]
                     if not force_kill_on_finish:
                         fabric_server.send_finish(
                             deadline=deadline,

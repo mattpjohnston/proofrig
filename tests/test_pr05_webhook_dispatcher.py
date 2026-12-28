@@ -315,7 +315,8 @@ class Pr05WebhookDispatcherTests(unittest.TestCase):
                 assert log.delivery_id > 0
                 assert log.tenant_id == "tenant-ok"
                 assert log.idempotency_key == log.event_id
-                assert log.attempt == 1
+                expected_attempt = 2 if log.event_id == "wal-evt-inflight" else 1
+                assert log.attempt == expected_attempt
                 assert log.retry_after_ms is None
                 assert log.accepted_by_endpoint
                 assert not log.timed_out
@@ -620,6 +621,17 @@ class Pr05WebhookDispatcherTests(unittest.TestCase):
         assert 90.0 <= alt_a.cancellations[0].cancel_ms <= 140.0
         assert alt_a.crash_ms is not None
         assert 7600.0 <= alt_a.crash_ms <= 8400.0
+
+        # Regression for crash_ms landing mid-send (cycle-11 crashed with a failing attempt in flight).
+        for idx in range(50):
+            cfg = derive_seed_config(f"cycle-{idx}")
+            crash_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_cancel_crash_restart")
+            for impl_name, impl_cls in VALID.items():
+                run = run_blackbox_workload(impl_cls, crash_sched)
+                assert spec_complete_webhook_dispatcher(run.telemetry), (idx, impl_name, run.telemetry)
+                assert run.telemetry.failing_endpoint_max_attempts_per_event <= 4, (idx, impl_name, run.telemetry)
+        cycle_11_report = grade(run_matrix(seed_config=derive_seed_config("cycle-11")))
+        assert cycle_11_report["Complete_Webhook_Dispatcher_Spec"]["passed"] is True
 
 
 if __name__ == "__main__":

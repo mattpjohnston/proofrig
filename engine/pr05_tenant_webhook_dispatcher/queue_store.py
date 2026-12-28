@@ -383,6 +383,7 @@ class QueueStore:
                 """
                 UPDATE events
                 SET status = 'inflight',
+                    attempts = attempts + 1,
                     updated_ms = ?
                 WHERE event_id = ?
                   AND status = 'pending'

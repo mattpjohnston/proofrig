@@ -321,6 +321,15 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
         if self._is_canceled(event.subscription_id):
             self.store.mark_canceled(event.event_id, now_ms=now_ms)
             return True
+        if event.attempts >= self.max_attempts:
+            self.store.mark_dlq(
+                event,
+                attempts=event.attempts,
+                last_status_code=None,
+                reason="attempt_exhausted_across_restart",
+                now_ms=now_ms,
+            )
+            return True
         breaker = self._breaker_for(event.endpoint_url)
         if self.use_circuit_breaker and breaker.is_open(now_ms):
             return False
@@ -413,14 +422,14 @@ class _TenantTokenBucket:
 
     def consume(self, now_ms: float) -> bool:
         self.refill(now_ms)
-        if self.tokens < 1.0:
+        if self.tokens + 1e-9 < 1.0:
             return False
-        self.tokens -= 1.0
+        self.tokens = max(0.0, self.tokens - 1.0)
         return True
 
     def next_token_ms(self, now_ms: float) -> float | None:
         self.refill(now_ms)
-        if self.tokens >= 1.0:
+        if self.tokens + 1e-9 >= 1.0:
             return None
         return now_ms + (1.0 - self.tokens) / self.refill_per_ms
 
@@ -601,13 +610,22 @@ class TokenBucketAimdDispatcher(WebhookDispatcher):
     def _dispatch_for_tenant(self, tenant_id: str, now_ms: float) -> bool:
         bucket = self._bucket_for(tenant_id)
         bucket.refill(now_ms)
-        if bucket.tokens < 1.0:
+        if bucket.tokens + 1e-9 < 1.0:
             return False
         ready = self.store.fetch_ready_for_tenant(tenant_id, now_ms, limit=self.scan_batch_limit)
         self._last_scan_count = len(ready)
         for event in ready:
             if self.store.is_subscription_canceled(event.subscription_id):
                 self.store.mark_canceled(event.event_id, now_ms=now_ms)
+                continue
+            if self.move_to_dlq_on_exhaustion and event.attempts >= self.max_attempts:
+                self.store.mark_dlq(
+                    event,
+                    attempts=event.attempts,
+                    last_status_code=None,
+                    reason="attempt_exhausted_across_restart",
+                    now_ms=now_ms,
+                )
                 continue
             ctrl = self._aimd_for(event.endpoint_url)
             if not ctrl.can_send(now_ms):

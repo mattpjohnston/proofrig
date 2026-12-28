@@ -125,10 +125,7 @@ jobs:
       - name: Install web dependencies
         run: pnpm --dir apps/web install --frozen-lockfile
       - name: Ensure Chromium headless shell
-        run: |
-          if ! compgen -G "$HOME/.cache/ms-playwright/chromium_headless_shell-*" >/dev/null; then
-            pnpm --dir apps/web exec playwright install --only-shell chromium
-          fi
+        run: pnpm --dir apps/web exec playwright install --only-shell chromium
       - name: Run web lint, unit, build, and Playwright journeys
         run: ./scripts/check --web-only
       - name: Run web dead-code, audit, and bundle-size checks

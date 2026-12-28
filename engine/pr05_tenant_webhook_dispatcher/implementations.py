@@ -317,7 +317,7 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
             return breaker.can_dispatch(now_ms)
         return breaker.inflight < breaker.max_inflight
 
-    def _dispatch_event(self, event: WebhookEvent, now_ms: float) -> bool:
+    def _resolve_local_terminal(self, event: WebhookEvent, now_ms: float) -> bool:
         if self._is_canceled(event.subscription_id):
             self.store.mark_canceled(event.event_id, now_ms=now_ms)
             return True
@@ -329,6 +329,11 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
                 reason="attempt_exhausted_across_restart",
                 now_ms=now_ms,
             )
+            return True
+        return False
+
+    def _dispatch_event(self, event: WebhookEvent, now_ms: float) -> bool:
+        if self._resolve_local_terminal(event, now_ms):
             return True
         breaker = self._breaker_for(event.endpoint_url)
         if self.use_circuit_breaker and breaker.is_open(now_ms):
@@ -357,6 +362,40 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
         self._active_events[delivery_id] = (event, attempt)
         return True
 
+    def _drain_tenant_drr(self, tenant_id: str, now_ms: float) -> None:
+        buf = self._tenant_buffers[tenant_id]
+        for _ in range(64):
+            drained_terminal = False
+            idx = 0
+            while (
+                idx < len(buf)
+                and self._deficits[tenant_id] > 0
+                and self.client.active_workers < self.client.max_workers
+            ):
+                event = buf[idx]
+                if event.next_attempt_ms > now_ms:
+                    break
+                if self._resolve_local_terminal(event, now_ms):
+                    del buf[idx]
+                    self._buffered_ids.discard(event.event_id)
+                    drained_terminal = True
+                    continue
+                breaker = self._breaker_for(event.endpoint_url)
+                if self.use_circuit_breaker and breaker.is_open(now_ms):
+                    idx += 1
+                    continue
+                if not self._dispatch_event(event, now_ms):
+                    idx += 1
+                    continue
+                del buf[idx]
+                self._buffered_ids.discard(event.event_id)
+                self._deficits[tenant_id] -= 1
+            if not drained_terminal:
+                break
+            self._refill_tenant_buffers(now_ms)
+            if not buf:
+                break
+
     def _schedule_drr(self, now_ms: float) -> None:
         self._refill_tenant_buffers(now_ms)
         rounds = len(self._tenant_order)
@@ -370,14 +409,7 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
                 self._deficits[tenant_id] = 0
                 continue
             self._deficits[tenant_id] = min(self._deficits[tenant_id] + self.drr_quantum, self.drr_quantum * 2)
-            while buf and self._deficits[tenant_id] > 0 and self.client.active_workers < self.client.max_workers:
-                event = buf[0]
-                if event.next_attempt_ms > now_ms:
-                    break
-                if not self._dispatch_event(event, now_ms):
-                    break
-                self._pop_from_tenant_buffer(tenant_id)
-                self._deficits[tenant_id] -= 1
+            self._drain_tenant_drr(tenant_id, now_ms)
 
     def step(self) -> None:
         for completed in self.client.poll_completed():
@@ -612,43 +644,49 @@ class TokenBucketAimdDispatcher(WebhookDispatcher):
         bucket.refill(now_ms)
         if bucket.tokens + 1e-9 < 1.0:
             return False
-        ready = self.store.fetch_ready_for_tenant(tenant_id, now_ms, limit=self.scan_batch_limit)
-        self._last_scan_count = len(ready)
-        for event in ready:
-            if self.store.is_subscription_canceled(event.subscription_id):
-                self.store.mark_canceled(event.event_id, now_ms=now_ms)
-                continue
-            if self.move_to_dlq_on_exhaustion and event.attempts >= self.max_attempts:
-                self.store.mark_dlq(
-                    event,
-                    attempts=event.attempts,
-                    last_status_code=None,
-                    reason="attempt_exhausted_across_restart",
-                    now_ms=now_ms,
+        for _ in range(64):
+            ready = self.store.fetch_ready_for_tenant(tenant_id, now_ms, limit=self.scan_batch_limit)
+            self._last_scan_count = len(ready)
+            resolved_terminal = False
+            for event in ready:
+                if self.store.is_subscription_canceled(event.subscription_id):
+                    self.store.mark_canceled(event.event_id, now_ms=now_ms)
+                    resolved_terminal = True
+                    continue
+                if self.move_to_dlq_on_exhaustion and event.attempts >= self.max_attempts:
+                    self.store.mark_dlq(
+                        event,
+                        attempts=event.attempts,
+                        last_status_code=None,
+                        reason="attempt_exhausted_across_restart",
+                        now_ms=now_ms,
+                    )
+                    resolved_terminal = True
+                    continue
+                ctrl = self._aimd_for(event.endpoint_url)
+                if not ctrl.can_send(now_ms):
+                    continue
+                if not bucket.consume(now_ms):
+                    return False
+                if not self.store.mark_inflight(event.event_id, now_ms=now_ms):
+                    continue
+                attempt = event.attempts + 1
+                slot_id = self.client.acquire_worker()
+                ctrl.record_send(now_ms)
+                request = DeliveryRequest(
+                    event_id=event.event_id,
+                    tenant_id=event.tenant_id,
+                    subscription_id=event.subscription_id,
+                    endpoint_url=event.endpoint_url,
+                    payload_json=event.payload_json,
+                    idempotency_key=event.idempotency_key or event.event_id,
+                    attempt=attempt,
                 )
-                continue
-            ctrl = self._aimd_for(event.endpoint_url)
-            if not ctrl.can_send(now_ms):
-                continue
-            if not bucket.consume(now_ms):
+                delivery_id = self.client.submit_delivery(slot_id, request)
+                self._active_events[delivery_id] = (event, attempt)
+                return True
+            if not resolved_terminal or len(ready) < self.scan_batch_limit:
                 return False
-            if not self.store.mark_inflight(event.event_id, now_ms=now_ms):
-                continue
-            attempt = event.attempts + 1
-            slot_id = self.client.acquire_worker()
-            ctrl.record_send(now_ms)
-            request = DeliveryRequest(
-                event_id=event.event_id,
-                tenant_id=event.tenant_id,
-                subscription_id=event.subscription_id,
-                endpoint_url=event.endpoint_url,
-                payload_json=event.payload_json,
-                idempotency_key=event.idempotency_key or event.event_id,
-                attempt=attempt,
-            )
-            delivery_id = self.client.submit_delivery(slot_id, request)
-            self._active_events[delivery_id] = (event, attempt)
-            return True
         return False
 
     def step(self) -> None:
@@ -833,7 +871,7 @@ class LeakedWorkerOnTimeoutDispatcher(DrrCircuitBreakerDispatcher):
 
 
 class MemoryOnlyQueueCrashLossDispatcher(DrrCircuitBreakerDispatcher):
-    """M8 mutant holding accepted events in RAM and spilling to SQLite only on overflow or graceful shutdown."""
+    """M8 mutant staging newly accepted events in RAM and persisting only on retry, overflow, or graceful shutdown."""
 
     ram_spill_threshold: int = 48
     ram_spill_batch: int = 32
@@ -902,42 +940,13 @@ class MemoryOnlyQueueCrashLossDispatcher(DrrCircuitBreakerDispatcher):
                 return ev
         return None
 
-    def _requeue_ram_event(self, event: WebhookEvent, *, attempts: int, next_attempt_ms: float) -> None:
-        updated = WebhookEvent(
-            event_id=event.event_id,
-            tenant_id=event.tenant_id,
-            subscription_id=event.subscription_id,
-            endpoint_url=event.endpoint_url,
-            payload_json=event.payload_json,
-            enqueue_ms=event.enqueue_ms,
-            idempotency_key=event.idempotency_key,
-            attempts=attempts,
-            next_attempt_ms=next_attempt_ms,
-            status="pending",
-            seq=event.seq,
-        )
-        self._ram_staging.setdefault(event.tenant_id, deque()).append(updated)
-        self._spill_overflow_to_disk()
-
     def _dispatch_ram_event(self, event: WebhookEvent, now_ms: float) -> bool:
         if self._is_canceled(event.subscription_id):
             return True
         breaker = self._breaker_for(event.endpoint_url)
         if breaker.is_open(now_ms):
-            attempts = event.attempts + 1
-            if attempts >= self.max_attempts:
-                self.store.mark_dlq(
-                    event,
-                    attempts=attempts,
-                    last_status_code=breaker.last_status_code,
-                    reason="circuit_open_retry_exhausted",
-                    now_ms=now_ms,
-                )
-            else:
-                delay = self._backoff_ms(attempts, None)
-                next_ms = max(breaker.open_until_ms, breaker.retry_after_until_ms, now_ms + delay)
-                self._requeue_ram_event(event, attempts=attempts, next_attempt_ms=next_ms)
-            return True
+            self._ram_staging.setdefault(event.tenant_id, deque()).appendleft(event)
+            return False
         if not breaker.can_dispatch(now_ms) or self.client.active_workers >= self.client.max_workers:
             return False
 
@@ -991,7 +1000,22 @@ class MemoryOnlyQueueCrashLossDispatcher(DrrCircuitBreakerDispatcher):
             )
             return
         delay = self._backoff_ms(attempt, completed.retry_after_ms)
-        self._requeue_ram_event(event, attempts=attempt, next_attempt_ms=now_ms + delay)
+        self.store.enqueue_event(
+            WebhookEvent(
+                event_id=event.event_id,
+                tenant_id=event.tenant_id,
+                subscription_id=event.subscription_id,
+                endpoint_url=event.endpoint_url,
+                payload_json=event.payload_json,
+                enqueue_ms=event.enqueue_ms,
+                idempotency_key=event.idempotency_key,
+                attempts=attempt,
+                next_attempt_ms=now_ms + delay,
+                status="pending",
+                seq=event.seq,
+            )
+        )
+        self._ensure_tenant_tracked(event.tenant_id)
 
     def _schedule_drr(self, now_ms: float) -> None:
         for tenant_id, queue in self._ram_staging.items():
@@ -1009,7 +1033,9 @@ class MemoryOnlyQueueCrashLossDispatcher(DrrCircuitBreakerDispatcher):
                 if ram_ev is None:
                     break
                 if not self._dispatch_ram_event(ram_ev, now_ms):
-                    self._ram_staging[tenant_id].appendleft(ram_ev)
+                    queue = self._ram_staging[tenant_id]
+                    if not queue or queue[0] is not ram_ev:
+                        queue.appendleft(ram_ev)
                     break
                 dispatched += 1
         super()._schedule_drr(now_ms)

@@ -295,6 +295,8 @@ class WorkloadRun:
     concurrent_partial_compaction_started: bool = False
     concurrent_full_compaction_started: bool = False
     foreground_ops_during_pending_compaction: int = 0
+    foreground_ops_during_partial_compaction: int = 0
+    foreground_ops_during_full_compaction: int = 0
 
 
 @dataclass(slots=True)
@@ -315,6 +317,8 @@ class _StormCompactionStats:
     partial_started: bool = False
     full_started: bool = False
     fg_ops_during_pending: int = 0
+    fg_ops_during_partial: int = 0
+    fg_ops_during_full: int = 0
     resurrected_after_partial: int = 0
 
 
@@ -607,11 +611,16 @@ def _apply_storm_op(
     op_idx: int,
     op: tuple[str, str],
     *,
+    phase: Literal["wave_a", "partial", "full"],
     truth: dict[str, bytes | None],
     stats: _StormCompactionStats,
 ) -> None:
     if engine.has_pending_compaction:
         stats.fg_ops_during_pending += 1
+        if phase == "partial":
+            stats.fg_ops_during_partial += 1
+        elif phase == "full":
+            stats.fg_ops_during_full += 1
     kind, key = op
     if kind == "put":
         val = _make_value(seed_config, f"storm_u{op_idx}", key, 2)
@@ -641,13 +650,13 @@ def _storm_mutation_phase(
 
     # Wave A populates L0 with overwrites and L2-targeting deletes, then starts partial L0 to L1 compaction.
     for op_idx in range(wave_a):
-        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], truth=truth, stats=stats)
+        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], phase="wave_a", truth=truth, stats=stats)
     engine.flush()
     stats.partial_started = engine.start_compaction(full=False, flush_memtable=False)
 
     # Wave B interleaves foreground writes between step_compaction() calls of the partial compaction.
     for op_idx in range(wave_a, wave_b):
-        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], truth=truth, stats=stats)
+        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], phase="partial", truth=truth, stats=stats)
         if (op_idx - wave_a) % 24 == 12:
             engine.step_compaction(max_runs=1)
     while engine.step_compaction():
@@ -664,7 +673,7 @@ def _storm_mutation_phase(
     engine.flush()
     stats.full_started = engine.start_compaction(full=True, flush_memtable=False)
     for op_idx in range(wave_b, len(ops)):
-        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], truth=truth, stats=stats)
+        _apply_storm_op(engine, device, seed_config, op_idx, ops[op_idx], phase="full", truth=truth, stats=stats)
         if (op_idx - wave_b) % 20 == 10:
             engine.step_compaction(max_runs=1)
     while engine.step_compaction():
@@ -751,7 +760,7 @@ def _run_storm_schedule(
 
             # Fail liveness when compaction runs synchronously or skips concurrent full-compaction interleaving.
             # Do not require partial_started here because M4 and M5 intentionally skip partial L0 compaction.
-            if not mut.full_started or mut.fg_ops_during_pending == 0:
+            if not mut.full_started or mut.fg_ops_during_full == 0:
                 stats.stalled_ops += 1
 
             engine.close()
@@ -788,6 +797,8 @@ def _run_storm_schedule(
             concurrent_partial_compaction_started=mut.partial_started,
             concurrent_full_compaction_started=mut.full_started,
             foreground_ops_during_pending_compaction=mut.fg_ops_during_pending,
+            foreground_ops_during_partial_compaction=mut.fg_ops_during_partial,
+            foreground_ops_during_full_compaction=mut.fg_ops_during_full,
         )
 
 

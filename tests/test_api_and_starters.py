@@ -1346,8 +1346,11 @@ class GraderApiAndStartersTests(unittest.TestCase):
             _assert_schedule_invariants_consistent(cast(list[dict[str, Any]], report["schedules"]))
             return sub_id
 
-        with ThreadPoolExecutor(max_workers=len(_SCENARIO_FIX_FILES)) as pool:
-            sub_ids = list(pool.map(_grade_starter, _SCENARIO_FIX_FILES))
+        # Run starter fixes sequentially inside this worker so one sandbox test
+        # does not fan out 3 concurrent out-of-container graders (including
+        # CPU-bound PR-02/PR-03) and starve sibling PR-01 LatencySLA bursts on
+        # 2-vCPU CI runners when run_sandbox_tests.py executes 2 workers.
+        sub_ids = [_grade_starter(item) for item in _SCENARIO_FIX_FILES]
         assert len(set(sub_ids)) == len(_SCENARIO_FIX_FILES), sub_ids
 
     def test_cli_init_and_grade_against_running_server(self) -> None:

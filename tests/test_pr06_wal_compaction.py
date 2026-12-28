@@ -554,6 +554,51 @@ class Pr06StarterExportTests(unittest.TestCase):
         assert del_run.telemetry.resurrected_keys == ScheduleSeedConfig().crash_delete_count + 5, del_run.telemetry
         assert del_run.telemetry.lost_committed_writes == ScheduleSeedConfig().crash_delete_count, del_run.telemetry
 
+    def test_sync_full_only_compaction_marks_stall(self) -> None:
+        class _SyncFullOnlyEngine(LeveledMvccEngine):
+            def start_compaction(self, *, full: bool = False, flush_memtable: bool = True) -> bool:
+                started = super().start_compaction(full=full, flush_memtable=flush_memtable)
+                if full:
+                    while self.step_compaction():
+                        pass
+                return started
+
+        storm_sched = next(s for s in schedules() if s.name == "withheld_snapshot_tombstone_storm")
+        run = run_blackbox_workload(_SyncFullOnlyEngine, storm_sched)
+        assert run.foreground_ops_during_partial_compaction > 0, run
+        assert run.foreground_ops_during_full_compaction == 0, run
+        assert run.telemetry.stalled_ops > 0, run.telemetry
+
+    def test_leveled_engine_syncs_dir_between_sstable_and_manifest_rename(self) -> None:
+        class _RecordingDevice(StorageDevice):
+            def __init__(self, data_dir: Path) -> None:
+                super().__init__(data_dir)
+                self.ops: list[tuple[str, str, str]] = []
+
+            def atomic_rename(self, src_name: str, dst_name: str) -> None:
+                self.ops.append(("rename", src_name, dst_name))
+                super().atomic_rename(src_name, dst_name)
+
+            def sync_dir(self) -> None:
+                self.ops.append(("sync_dir", "", ""))
+                super().sync_dir()
+
+        with tempfile.TemporaryDirectory(prefix="pr06_sync_order_") as tmp:
+            data_dir = Path(tmp)
+            dev = _RecordingDevice(data_dir)
+            eng = LeveledMvccEngine(data_dir, dev)
+            try:
+                eng.open()
+                dev.ops.clear()
+                eng.put("k1", b"v1")
+                eng.flush()
+                sst_idx = next(i for i, op in enumerate(dev.ops) if op[0] == "rename" and op[2].endswith(".sst"))
+                manifest_idx = next(i for i, op in enumerate(dev.ops) if op[0] == "rename" and op[2] == "MANIFEST")
+                assert sst_idx < manifest_idx, dev.ops
+                assert any(op[0] == "sync_dir" for op in dev.ops[sst_idx + 1 : manifest_idx]), dev.ops
+            finally:
+                eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from engine.pr05_tenant_webhook_dispatcher.implementations import (
     DEFECTIVE,
     VALID,
     DrrCircuitBreakerDispatcher,
+    MemoryOnlyQueueCrashLossDispatcher,
     TokenBucketAimdDispatcher,
 )
 from engine.pr05_tenant_webhook_dispatcher.queue_store import QueueStore, WebhookEvent
@@ -632,6 +634,202 @@ class Pr05WebhookDispatcherTests(unittest.TestCase):
                 assert run.telemetry.failing_endpoint_max_attempts_per_event <= 4, (idx, impl_name, run.telemetry)
         cycle_11_report = grade(run_matrix(seed_config=derive_seed_config("cycle-11")))
         assert cycle_11_report["Complete_Webhook_Dispatcher_Spec"]["passed"] is True
+
+    def test_m8_open_breaker_preserves_retry_budget(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr05_m8_breaker_") as tmp:
+            url = "https://open.hooks.local/events"
+            client = EndpointClient(max_workers=4)
+            with QueueStore(Path(tmp) / "q.db") as store:
+                disp = MemoryOnlyQueueCrashLossDispatcher(store, client)
+                disp.register_subscription("sub-1", "tenant-1", url)
+                breaker = disp._breaker_for(url)
+                breaker.state = "open"
+                breaker.open_until_ms = 500.0
+                ev = WebhookEvent(
+                    event_id="evt-open-1",
+                    tenant_id="tenant-1",
+                    subscription_id="sub-1",
+                    endpoint_url=url,
+                    payload_json="{}",
+                    enqueue_ms=0.0,
+                    idempotency_key="evt-open-1",
+                    attempts=0,
+                    next_attempt_ms=0.0,
+                )
+                assert disp.enqueue(ev)
+                popped = disp._pop_ready_ram_event("tenant-1", 10.0)
+                assert popped is not None
+                assert disp._dispatch_ram_event(popped, 10.0) is False
+                assert len(disp._ram_staging["tenant-1"]) == 1
+                assert disp._ram_staging["tenant-1"][0].event_id == "evt-open-1"
+                assert disp._ram_staging["tenant-1"][0].attempts == 0
+                assert store.list_dlq() == []
+
+                # Ensure _schedule_drr does not duplicate the restored event in _ram_staging.
+                disp._schedule_drr(10.0)
+                assert len(disp._ram_staging["tenant-1"]) == 1
+                assert disp._ram_staging["tenant-1"][0].attempts == 0
+                assert store.list_dlq() == []
+
+    def test_v1_same_tenant_mixed_endpoints_avoids_head_of_line_blocking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr05_v1_mixed_") as tmp:
+            url_bad = "https://bad.hooks.local/events"
+            url_good = "https://good.hooks.local/events"
+            client = EndpointClient(
+                max_workers=8,
+                responders={
+                    url_bad: lambda _req, _n: EndpointOutcome(status_code=503, latency_ms=10.0),
+                    url_good: lambda _req, _n: EndpointOutcome(status_code=200, latency_ms=10.0),
+                },
+            )
+            with QueueStore(Path(tmp) / "q.db") as store:
+                disp = DrrCircuitBreakerDispatcher(store, client)
+                disp.register_subscription("sub-bad", "tenant-1", url_bad)
+                disp.register_subscription("sub-good", "tenant-1", url_good)
+                breaker = disp._breaker_for(url_bad)
+                breaker.state = "open"
+                breaker.open_until_ms = 5_000.0
+                for idx in range(3):
+                    assert disp.enqueue(
+                        WebhookEvent(
+                            event_id=f"bad-{idx}",
+                            tenant_id="tenant-1",
+                            subscription_id="sub-bad",
+                            endpoint_url=url_bad,
+                            payload_json="{}",
+                            enqueue_ms=float(idx),
+                            idempotency_key=f"bad-{idx}",
+                            next_attempt_ms=0.0,
+                        )
+                    )
+                assert disp.enqueue(
+                    WebhookEvent(
+                        event_id="good-0",
+                        tenant_id="tenant-1",
+                        subscription_id="sub-good",
+                        endpoint_url=url_good,
+                        payload_json="{}",
+                        enqueue_ms=10.0,
+                        idempotency_key="good-0",
+                        next_attempt_ms=0.0,
+                    )
+                )
+                client.advance_to(20.0)
+                disp.step()
+                assert client.inflight_count == 1
+                conn = sqlite3.connect(str(store.db_path))
+                try:
+                    statuses = dict(conn.execute("SELECT event_id, status FROM events").fetchall())
+                finally:
+                    conn.close()
+                assert statuses["good-0"] == "inflight", statuses
+                assert statuses["bad-0"] == "pending", statuses
+
+    def test_v1_and_v2_drain_multiple_recovered_exhausted_events_in_single_step(self) -> None:
+        for label, cls in (("v1", DrrCircuitBreakerDispatcher), ("v2", TokenBucketAimdDispatcher)):
+            with self.subTest(dispatcher=label), tempfile.TemporaryDirectory(prefix=f"pr05_drain_{label}_") as tmp:
+                url = "https://drain.hooks.local/events"
+                client = EndpointClient(
+                    max_workers=4,
+                    responders={url: lambda _req, _n: EndpointOutcome(status_code=200, latency_ms=10.0)},
+                )
+                with QueueStore(Path(tmp) / "q.db") as store:
+                    disp = cls(store, client)
+                    if isinstance(disp, TokenBucketAimdDispatcher):
+                        disp.scan_batch_limit = 4
+                    disp.register_subscription("sub-1", "tenant-1", url)
+                    for idx in range(10):
+                        assert disp.enqueue(
+                            WebhookEvent(
+                                event_id=f"exhausted-{idx:02d}",
+                                tenant_id="tenant-1",
+                                subscription_id="sub-1",
+                                endpoint_url=url,
+                                payload_json="{}",
+                                enqueue_ms=float(idx),
+                                idempotency_key=f"exhausted-{idx:02d}",
+                                attempts=disp.max_attempts,
+                                next_attempt_ms=0.0,
+                            )
+                        )
+                    assert disp.enqueue(
+                        WebhookEvent(
+                            event_id="healthy-after",
+                            tenant_id="tenant-1",
+                            subscription_id="sub-1",
+                            endpoint_url=url,
+                            payload_json="{}",
+                            enqueue_ms=20.0,
+                            idempotency_key="healthy-after",
+                            attempts=0,
+                            next_attempt_ms=0.0,
+                        )
+                    )
+                    client.advance_to(30.0)
+                    disp.step()
+                    dlq_ids = {rec.event_id for rec in store.list_dlq()}
+                    assert dlq_ids == {f"exhausted-{idx:02d}" for idx in range(10)}, dlq_ids
+                    conn = sqlite3.connect(str(store.db_path))
+                    try:
+                        row = conn.execute("SELECT status FROM events WHERE event_id = 'healthy-after'").fetchone()
+                    finally:
+                        conn.close()
+                    assert row is not None
+                    assert row[0] == "inflight", row
+
+    def test_uncheckpointed_wal_survives_crash_restart(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr05_wal_crash_") as tmp:
+            live_dir = Path(tmp) / "live"
+            snap_dir = Path(tmp) / "snap"
+            live_dir.mkdir()
+            snap_dir.mkdir()
+            live_db = live_dir / "queue.db"
+            snap_db = snap_dir / "queue.db"
+
+            # Keep committed writes strictly in the -wal file until after the crash snapshot.
+            with QueueStore(live_db) as store:
+                store.register_subscription("sub-wal", "tenant-wal", "https://wal.hooks.local/events")
+                store.enqueue_event(
+                    WebhookEvent(
+                        event_id="evt-wal-1",
+                        tenant_id="tenant-wal",
+                        subscription_id="sub-wal",
+                        endpoint_url="https://wal.hooks.local/events",
+                        payload_json='{"ok":true}',
+                        enqueue_ms=0.0,
+                        idempotency_key="evt-wal-1",
+                        next_attempt_ms=0.0,
+                    )
+                )
+            conn = sqlite3.connect(str(live_db))
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        event_id, tenant_id, subscription_id, endpoint_url, payload_json,
+                        idempotency_key, status, attempts, enqueue_ms, next_attempt_ms, updated_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 1.0, 0.0, 1.0)
+                    """,
+                    ("evt-wal-2", "tenant-wal", "sub-wal", "https://wal.hooks.local/events", "{}", "evt-wal-2"),
+                )
+                conn.commit()
+                wal_path = Path(f"{live_db}-wal")
+                shm_path = Path(f"{live_db}-shm")
+                assert wal_path.is_file()
+                assert wal_path.stat().st_size > 0
+                shutil.copy2(live_db, snap_db)
+                shutil.copy2(wal_path, f"{snap_db}-wal")
+                if shm_path.is_file():
+                    shutil.copy2(shm_path, f"{snap_db}-shm")
+            finally:
+                conn.close()
+
+            with QueueStore(snap_db) as recovered:
+                rows = recovered.fetch_ready_fifo(10.0, limit=10)
+                statuses = {ev.event_id: ev.status for ev in rows}
+                assert statuses == {"evt-wal-1": "pending", "evt-wal-2": "pending"}, statuses
 
 
 if __name__ == "__main__":

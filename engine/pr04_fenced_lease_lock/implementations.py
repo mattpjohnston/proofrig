@@ -443,7 +443,7 @@ class QuorumRaftLeaseCluster:
                 max_term = max(max_term, cand.term)
                 res_id = str(row["resource_id"])
                 prev = latest_rows.get(res_id)
-                if prev is None or cand.revision > prev.revision:
+                if prev is None or self._row_version_key(cand) > self._row_version_key(prev):
                     latest_rows[res_id] = cand
 
         need_election = (not existing_leader) or (existing_leader not in self._live_replicas)
@@ -454,8 +454,12 @@ class QuorumRaftLeaseCluster:
             self._leader_replica_id = existing_leader
 
         for res_id, state in latest_rows.items():
-            # Preserve the strictly highest-revision lease record verbatim when syncing lagging replicas.
+            # Preserve the strictly highest (revision, term, log_index) lease record when syncing lagging replicas.
             self._replicate_state(res_id, state)
+
+    @staticmethod
+    def _row_version_key(row: _QuorumLeaseRow) -> tuple[int, int, int]:
+        return (row.revision, row.term, row.log_index)
 
     def _replicate_state(self, resource_id: str, state: _QuorumLeaseRow) -> None:
         if len(self._live_replicas) < self._majority():
@@ -482,7 +486,11 @@ class QuorumRaftLeaseCluster:
                         acquired_at_ms = excluded.acquired_at_ms,
                         expires_at_ms = excluded.expires_at_ms,
                         lease_ttl_ms = excluded.lease_ttl_ms
-                    WHERE excluded.revision >= raft_lease_state.revision
+                    WHERE (excluded.revision, excluded.term, excluded.log_index) >= (
+                        raft_lease_state.revision,
+                        raft_lease_state.term,
+                        raft_lease_state.log_index
+                    )
                     """,
                     (
                         resource_id,
@@ -533,7 +541,7 @@ class QuorumRaftLeaseCluster:
                 expires_at_ms=float(row["expires_at_ms"]),
                 lease_ttl_ms=float(row["lease_ttl_ms"]),
             )
-            if best is None or cand.revision > best.revision:
+            if best is None or self._row_version_key(cand) > self._row_version_key(best):
                 best = cand
         if responses < self._majority():
             raise LeaseDeniedError("Quorum read failed to reach a majority of replicas")

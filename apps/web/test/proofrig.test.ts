@@ -1175,7 +1175,7 @@ describe("Zero-leakage public exports, sample specs, Exact rules, and copy", () 
     }
   });
 
-  it("keeps sampleStarterSpecPy, samplePassingSpecPy, Exact rules, and CausalBreakdown free of withheld tokens and internal codenames", () => {
+  it("keeps sampleStarterSpecPy, samplePassingSpecPy, Exact rules, and causal prose free of withheld tokens and keeps CausalBreakdown free of internal codenames", () => {
     for (const scenario of SCENARIOS) {
       for (const token of SPEC_FORBIDDEN_TOKENS) {
         expect(scenario.sampleStarterSpecPy, `${scenario.id} starter spec leaked ${token}`).not.toContain(token);
@@ -1190,11 +1190,18 @@ describe("Zero-leakage public exports, sample specs, Exact rules, and copy", () 
         expect(rule.predicateCode).not.toContain("node-6 chunk 10");
       }
 
-      const finding = scenario.causal.blindAgentFinding ?? "";
-      expect(finding).not.toContain("docs/venture/brief.md");
-      expect(finding).not.toContain("gpt-6.3-astra");
-      expect(finding).not.toContain("gemini-helium");
-      expect(finding).not.toMatch(/withheld_/i);
+      const causalProse = [
+        scenario.causal.heading,
+        scenario.causal.summary,
+        ...scenario.causal.paragraphs,
+        scenario.causal.blindAgentFinding ?? "",
+      ].join("\n");
+      expect(causalProse, `${scenario.id} causal prose`).not.toMatch(/withheld_/i);
+
+      const causalSerialized = JSON.stringify(scenario.causal);
+      expect(causalSerialized, `${scenario.id} causal`).not.toContain("docs/venture/brief.md");
+      expect(causalSerialized, `${scenario.id} causal`).not.toContain("gpt-6.3-astra");
+      expect(causalSerialized, `${scenario.id} causal`).not.toContain("gemini-helium");
     }
 
     expect("samplePatchDiff" in PR01_SCENARIO).toBe(false);

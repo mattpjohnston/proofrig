@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -152,14 +153,25 @@ def _is_missing_local_image_error(stderr_tail: str, *, exit_code: int) -> bool:
 
 
 def _missing_image_message(image: str, *, runtime_name: str | None = None) -> str:
-    pull_cmd = f"{runtime_name} pull {image}" if runtime_name in {"podman", "docker"} else f"podman pull {image}"
-    if "proofrig-grader" in image:
-        action = f"Run `./scripts/build-grader-image` or `{pull_cmd}` before running offline grading."
+    if image.startswith("localhost/"):
+        if "proofrig-grader" in image:
+            action = (
+                "Run `./scripts/build-grader-image` to build the local grader image before running offline grading."
+            )
+        else:
+            action = (
+                "Build or load this local image (or run `./scripts/build-grader-image` for the local grader image) "
+                "before running offline grading."
+            )
     else:
-        action = (
-            f"Run `{pull_cmd}` (or `./scripts/build-grader-image` for the local grader image) "
-            "before running offline grading."
-        )
+        pull_cmd = f"{runtime_name} pull {image}" if runtime_name in {"podman", "docker"} else f"podman pull {image}"
+        if "proofrig-grader" in image:
+            action = f"Run `./scripts/build-grader-image` or `{pull_cmd}` before running offline grading."
+        else:
+            action = (
+                f"Run `{pull_cmd}` (or `./scripts/build-grader-image` for the local grader image) "
+                "before running offline grading."
+            )
     return f"Preloaded OCI image {image!r} is not available locally (--pull=never). {action}"
 
 
@@ -200,8 +212,19 @@ def inspect_image_digest(
         lowered = stderr_clean.lower()
         if any(marker in lowered for marker in _INSPECT_MISSING_IMAGE_MARKERS):
             return None, _missing_image_message(validated_image, runtime_name=runtime_name), True
-        detail = stderr_clean[-400:] if stderr_clean else f"exit code {proc.returncode}"
-        return None, f"OCI runtime {runtime_name!r} failed to inspect image {validated_image!r}: {detail}", False
+        clipped_stderr = stderr_clean[-400:] if stderr_clean else "(no stderr)"
+        logging.getLogger(__name__).warning(
+            "OCI runtime %r failed to inspect image %r (exit code %d): %s",
+            runtime_name,
+            validated_image,
+            proc.returncode,
+            clipped_stderr,
+        )
+        safe_error = (
+            f"OCI runtime {runtime_name!r} failed to inspect image {validated_image!r} "
+            f"(exit code {proc.returncode}); check server logs for details."
+        )
+        return None, safe_error, False
 
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if lines:

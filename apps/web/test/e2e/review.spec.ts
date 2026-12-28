@@ -1,7 +1,7 @@
-import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import process from "node:process";
 import { expect, test } from "@playwright/test";
-import { graderPort } from "../../playwright.config";
+import { graderStateFile } from "../../playwright.config";
 import type { ContainerGradeResponse } from "../../src/lib/submission";
 
 const cases = [
@@ -334,8 +334,18 @@ test.describe("without JavaScript", () => {
     const starter = page.getByRole("link", { name: /Starter project/ });
     await expect(starter).toHaveAttribute("href", "/api/starter/pr02");
     await expect(starter).toHaveAttribute("download", "proofrig-pr02-starter.tar.gz");
-    await expect(page.getByText("SCRIPTS OFF", { exact: true })).toBeVisible();
-    await expect(page.getByText("CHECKING", { exact: true })).toBeHidden();
+    const localGrader = page.getByRole("region", { name: "Local grader" });
+    const noJsStatus = localGrader.locator("noscript .grader-status-meta");
+    await expect(localGrader.getByText("SCRIPTS OFF", { exact: true })).toBeVisible();
+    await expect(localGrader.getByText("CHECKING", { exact: true })).toBeHidden();
+    await expect(
+      localGrader.getByText("uv run python -m engine.cli grade --scenario pr02 --kind spec --file <path>", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(noJsStatus).toContainText("from the ProofRig repository");
+    await expect(noJsStatus).not.toContainText("engine.cli serve");
+    await expect(noJsStatus).not.toContainText("download the starter");
     await expect(page.getByRole("button", { name: "Evidence (.json)" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Load starter" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Load passing example" })).toBeDisabled();
@@ -422,32 +432,43 @@ test("safe fix cards label reference outcomes when the plan rejects both fixes",
 
 test("the preview sends starter downloads to the grader named by PROOFRIG_GRADER_URL", async ({ request }) => {
   test.skip(process.env["PROOFRIG_WEB_EXTERNAL_SERVER"] === "1", "the external server chooses its own grader");
-  expect(graderPort).toBeDefined();
-  if (graderPort === undefined) {
-    throw new Error("Expected ephemeral graderPort when running managed preview server");
+  expect(graderStateFile).toBeDefined();
+  if (graderStateFile === undefined) {
+    throw new Error("Expected fake grader state file when running managed preview server");
   }
-  const archive = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
-  const paths: (string | undefined)[] = [];
-  const grader = createServer((req, res) => {
-    paths.push(req.url);
-    res.writeHead(200, { "Content-Type": "application/gzip" }).end(archive);
-  });
-  await new Promise<void>((resolve, reject) => {
-    grader.once("error", reject).listen(graderPort, "127.0.0.1", resolve);
-  });
-  try {
-    const response = await request.get("/api/starter/pr01");
-    expect(response.status()).toBe(200);
-    expect(await response.body()).toEqual(archive);
-    const upperHyphen = await request.get("/api/starter/PR-01");
-    expect(upperHyphen.status()).toBe(200);
-    expect(await upperHyphen.body()).toEqual(archive);
-    expect(paths).toEqual(["/api/starters/pr01.tar.gz", "/api/starters/pr01.tar.gz"]);
-  } finally {
-    await new Promise((resolve) => {
-      grader.close(resolve);
-    });
+  const rawState: unknown = JSON.parse(readFileSync(graderStateFile, "utf8"));
+  const state =
+    typeof rawState === "object" &&
+    rawState !== null &&
+    "url" in rawState &&
+    typeof rawState.url === "string" &&
+    "archiveBase64" in rawState &&
+    typeof rawState.archiveBase64 === "string"
+      ? { url: rawState.url, archiveBase64: rawState.archiveBase64 }
+      : null;
+  expect(state).not.toBeNull();
+  if (state === null) {
+    throw new Error(`Invalid fake grader state file at ${graderStateFile}`);
   }
+  expect(state.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  const archive = Buffer.from(state.archiveBase64, "base64");
+  expect(archive[0]).toBe(0x1f);
+  expect(archive[1]).toBe(0x8b);
+
+  const resetResponse = await request.post(`${state.url}/_reset`);
+  expect(resetResponse.status()).toBe(200);
+
+  const response = await request.get("/api/starter/pr01");
+  expect(response.status()).toBe(200);
+  expect(await response.body()).toEqual(archive);
+  const upperHyphen = await request.get("/api/starter/PR-01");
+  expect(upperHyphen.status()).toBe(200);
+  expect(await upperHyphen.body()).toEqual(archive);
+
+  const recordedResponse = await request.get(`${state.url}/_recorded`);
+  expect(recordedResponse.status()).toBe(200);
+  const recorded: unknown = await recordedResponse.json();
+  expect(recorded).toEqual({ paths: ["/api/starters/pr01.tar.gz", "/api/starters/pr01.tar.gz"] });
 });
 
 test("cue polarity, IncidentSequence buttons, and ReplayMatrix units follow the visual contract", async ({ page }) => {
@@ -550,7 +571,7 @@ test("BYOP renders missing OCI image status, submission identity, nondeterminist
                 {
                   schedule: "crash_restart",
                   passed: false,
-                  invariants: { exact_charge_match: false },
+                  invariants: { SettlementMatch: false },
                   telemetry: {
                     p99_ms: null,
                     elapsed_ms: 219.9,
@@ -630,7 +651,7 @@ test("BYOP renders missing OCI image status, submission identity, nondeterminist
   await page.getByRole("button", { name: "Run local grader" }).click();
   await expect(statusPanel).toContainText("sub-fix1234567890ab");
   await expect(statusPanel).toContainText("tot 219.9 ms");
-  await expect(statusPanel).toContainText("Failed: exact_charge_match");
+  await expect(statusPanel).toContainText("Failed: SettlementMatch");
   const schedAlign = await statusPanel.locator("tbody th.sched-cell").evaluate((el) => getComputedStyle(el).textAlign);
   expect(schedAlign).toBe("start");
 });

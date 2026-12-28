@@ -53,6 +53,7 @@ from engine.sandbox.isolated_verifier import (
     compute_verdict_sha256,
     sanitize_telemetry_dict,
 )
+from engine.sandbox.isolated_verifier import accept_single_uds_client as _accept_single_client
 from engine.sandbox.runtime import (
     SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
@@ -167,18 +168,6 @@ def _listen_loopback() -> tuple[socket.socket, int]:
     srv.listen(4)
     srv.settimeout(0.1)
     return srv, int(srv.getsockname()[1])
-
-
-def _accept_single_client(srv: socket.socket, stop_event: threading.Event) -> socket.socket | None:
-    while not stop_event.is_set():
-        try:
-            client, _ = srv.accept()
-            return client
-        except TimeoutError:
-            continue
-        except OSError:
-            return None
-    return None
 
 
 class _HostEndpointServer:

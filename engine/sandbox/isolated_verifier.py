@@ -1442,6 +1442,44 @@ def _mkdir_chmod(path: Path, mode: int) -> Path:
     return path
 
 
+def accept_single_uds_client(srv: socket.socket, stop_event: threading.Event) -> socket.socket | None:
+    """Accept one client socket from `srv` until `stop_event` is set or `srv` closes."""
+    while not stop_event.is_set():
+        try:
+            client, _ = srv.accept()
+            return client
+        except TimeoutError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def close_uds_endpoints(srv: socket.socket, client: socket.socket | None) -> None:
+    """Close a host UDS listener and optional attached client socket."""
+    with contextlib.suppress(OSError):
+        srv.close()
+    if client is not None:
+        with contextlib.suppress(OSError):
+            client.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            client.close()
+
+
+def close_single_uds_server(
+    *,
+    stop_event: threading.Event,
+    srv: socket.socket,
+    client: socket.socket | None,
+    thread: threading.Thread,
+    join_timeout: float = 1.5,
+) -> None:
+    """Stop, close sockets for, and join a single-client host UDS RPC server thread."""
+    stop_event.set()
+    close_uds_endpoints(srv, client)
+    thread.join(timeout=join_timeout)
+
+
 def _read_bounded_line(
     sock: socket.socket,
     *,

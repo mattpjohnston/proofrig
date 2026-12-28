@@ -45,6 +45,9 @@ from engine.sandbox.isolated_verifier import (
     _resolve_pinned_image_or_error,
     _safe_rmtree,
     _validate_sandbox_config,
+    accept_single_uds_client,
+    close_single_uds_server,
+    close_uds_endpoints,
     compute_verdict_sha256,
     sanitize_telemetry_dict,
 )
@@ -605,15 +608,7 @@ class _HostPr04StoreServer:
             return {"ok": False, "error_type": "StoreError", "message": str(exc)}
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _serve_single_client(self) -> None:
         client = self._accept_single_client()
@@ -653,15 +648,12 @@ class _HostPr04StoreServer:
                 client.close()
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client,
+            thread=self._thread,
+        )
 
 
 class _HostPr04FabricServer:
@@ -1000,13 +992,7 @@ class _HostPr04FabricServer:
             self._recv_json(deadline=min(deadline, time.monotonic() + 2.0), proc=proc, cancel_event=cancel_event)
 
     def close(self) -> None:
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
+        close_uds_endpoints(self._srv, self._client)
 
 
 class _GuestHaltedError(RuntimeError):
@@ -1859,6 +1845,10 @@ def stage_isolated_pr04_fix_bundle(stage_root: Path, *, submission_source: str) 
     lease_dst.write_text(submission_source, encoding="utf-8")
     lease_dst.chmod(0o644)
 
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
+
     runner_dst = stage_root / "guest_pr04_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr04_runner.py", runner_dst)
     runner_dst.chmod(0o644)
@@ -2595,7 +2585,7 @@ class Pr04OutOfContainerFixVerifier:
         guest_mounts=(
             (
                 "/work:ro,Z (zero-leakage starter transport.py, store_client.py, README.md, "
-                "submitted lease_manager.py, guest_pr04_runner.py)"
+                "submitted lease_manager.py, guest_common.py, guest_pr04_runner.py)"
             ),
             "/data:rw,Z (coordinator SQLite state directory; FencedStore stays strictly on host)",
             "/run/proofrig-uds:ro,z (host spc_t UDS listeners: fabric.sock, store.sock)",

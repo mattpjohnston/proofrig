@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -746,11 +747,24 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
             actual = sorted(p.relative_to(stage_dir).as_posix() for p in stage_dir.rglob("*") if p.is_file())
             assert actual == [
                 "README.md",
+                "guest_common.py",
                 "guest_pr04_runner.py",
                 "lease_manager.py",
                 "store_client.py",
                 "transport.py",
             ], actual
+            common_src = (stage_dir / "guest_common.py").read_text(encoding="utf-8")
+            assert "engine" not in common_src
+            for token in pr04_starter.FORBIDDEN_LEAKAGE_TOKENS:
+                assert token not in common_src, token
+            help_proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(stage_dir / "guest_pr04_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_proc.returncode == 0, help_proc.stderr
             assert (stage_dir / "lease_manager.py").read_text(encoding="utf-8") == candidate
             for path in stage_dir.rglob("*"):
                 mode = path.stat().st_mode & 0o777

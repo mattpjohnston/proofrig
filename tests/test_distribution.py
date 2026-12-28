@@ -478,6 +478,53 @@ export default {
                     assert "engine/_release_data/research-release-1-report-template.md" in names
                 assert "engine/_build_info.py" in names
 
+    def test_build_release_rejects_private_scenario_leak(self) -> None:
+        source_script = REPO_ROOT / "scripts" / "build-release"
+        cases = (
+            ("wheel", "engine/pr04_secret/leak.py", "", "forbidden path leaked into wheel"),
+            ("guest", "engine/sandbox/guest_pr05_runner.py", "", "forbidden path leaked into wheel"),
+            (
+                "sdist",
+                "engine/pr04_secret/leak.py",
+                'exclude = ["engine/pr04_secret/**"]\n',
+                "forbidden path leaked into sdist",
+            ),
+        )
+        for label, leaked_rel, wheel_exclude, expected_err in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix=f"proofrig-leak-{label}-") as tmp:
+                fake_repo = Path(tmp) / "repo"
+                (fake_repo / "scripts").mkdir(parents=True)
+                (fake_repo / "engine" / "sandbox").mkdir(parents=True)
+                target_script = fake_repo / "scripts" / "build-release"
+                shutil.copy2(source_script, target_script)
+                (fake_repo / "README.md").write_text("demo\n", encoding="utf-8")
+                (fake_repo / "engine" / "__init__.py").write_text("", encoding="utf-8")
+                (fake_repo / "engine" / "cli.py").write_text("def main(): return 0\n", encoding="utf-8")
+                leaked_file = fake_repo / leaked_rel
+                leaked_file.parent.mkdir(parents=True, exist_ok=True)
+                leaked_file.write_text("SECRET = True\n", encoding="utf-8")
+                if leaked_rel.startswith("engine/pr04_"):
+                    (leaked_file.parent / "__init__.py").write_text("", encoding="utf-8")
+                (fake_repo / "pyproject.toml").write_text(
+                    '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n\n'
+                    '[project]\nname = "proofrig"\nversion = "0.1.0"\nrequires-python = ">=3.14"\n\n'
+                    '[project.scripts]\nproofrig = "engine.cli:main"\n\n'
+                    '[tool.hatch.build.targets.wheel]\npackages = ["engine"]\n' + wheel_exclude,
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["SOURCE_DATE_EPOCH"] = "1700000000"
+                proc = subprocess.run(
+                    [str(target_script), "--out-dir", str(Path(tmp) / "dist")],
+                    cwd=fake_repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert proc.returncode != 0, f"expected failure for {label}, got 0"
+                assert expected_err in proc.stderr, proc.stderr
+
     def test_distribution_docs_cover_channels(self) -> None:
         doc = (REPO_ROOT / "docs" / "DISTRIBUTION.md").read_text(encoding="utf-8")
         for needle in (

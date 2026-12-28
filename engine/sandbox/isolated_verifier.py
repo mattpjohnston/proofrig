@@ -10,10 +10,12 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import importlib
 import json
 import math
 import os
 import random
+import re
 import secrets
 import selectors
 import shutil
@@ -26,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from itertools import pairwise
@@ -51,6 +53,8 @@ from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.runtime import (
     SANDBOX_RUN_LABEL_KEY,
     STDERR_TAIL_CHARS,
+    IsolatedScenarioId,
+    PrivateScenarioId,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
@@ -126,6 +130,8 @@ _FORBIDDEN_TELEMETRY_KEYS: frozenset[str] = frozenset(
     }
 )
 _SUPPORTED_SCENARIOS: frozenset[str] = frozenset({"pr01", "pr02", "pr03"})
+_PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
+_PRIVATE_SCENARIO_ID_RE = re.compile(r"^pr(?:0[4-9]|[1-9][0-9])$")
 
 
 class GuestProtocolError(ValueError):
@@ -145,7 +151,7 @@ class SpecObservation:
 class FixProtocolSpec:
     """Declarative boundary contract describing Track A out-of-container isolation per scenario."""
 
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     protocol_version: str
     implemented: bool
     guest_entry_file: str
@@ -155,11 +161,21 @@ class FixProtocolSpec:
     crash_restart_strategy: str
 
 
+@dataclass(frozen=True, slots=True)
+class PrivateIsolatedScenarioProvider:
+    """Host-side provider contract for dynamically discovered private isolated verifiers."""
+
+    scenario: PrivateScenarioId
+    protocol_spec: FixProtocolSpec
+    collect_spec_observations: Callable[[], tuple[SpecObservation, ...]]
+    grade_fix: Callable[[str, SandboxConfig | None], SandboxGradeResult]
+
+
 @runtime_checkable
 class OutOfContainerFixProtocol(Protocol):
     """Typed boundary protocol implemented by scenario-specific Track A out-of-container verifiers."""
 
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     protocol_spec: FixProtocolSpec
 
     def grade_fix(
@@ -170,7 +186,7 @@ class OutOfContainerFixProtocol(Protocol):
     ) -> SandboxGradeResult: ...
 
 
-OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: Mapping[ScenarioId, FixProtocolSpec] = {
+OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: dict[IsolatedScenarioId, FixProtocolSpec] = {
     "pr01": FixProtocolSpec(
         scenario="pr01",
         protocol_version="proofrig-isolated-fix-pr01/v1",
@@ -247,6 +263,62 @@ def _sandbox_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+_PRIVATE_SCENARIO_PROVIDERS: dict[IsolatedScenarioId, PrivateIsolatedScenarioProvider] = {}
+_PRIVATE_DISCOVERY_STATE: dict[str, bool] = {"done": False}
+
+
+def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider) -> None:
+    """Register a private scenario verifier provider outside the public package boundary."""
+    if provider.scenario in _SUPPORTED_SCENARIOS:
+        raise SandboxValidationError(
+            f"Cannot override built-in public scenario {provider.scenario!r} with a private verifier."
+        )
+    if _PRIVATE_SCENARIO_ID_RE.fullmatch(provider.scenario) is None:
+        raise SandboxValidationError(f"Invalid private scenario id: {provider.scenario!r}")
+    if provider.protocol_spec.scenario != provider.scenario:
+        raise SandboxValidationError(
+            f"Provider scenario {provider.scenario!r} does not match protocol_spec.scenario "
+            f"{provider.protocol_spec.scenario!r}."
+        )
+    _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
+    OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
+
+
+def _discover_private_verifiers() -> None:
+    if _PRIVATE_DISCOVERY_STATE["done"]:
+        return
+    _PRIVATE_DISCOVERY_STATE["done"] = True
+    engine_root = _sandbox_dir().parent
+    for path in sorted(engine_root.glob("pr[0-9][0-9]_*/isolated_verifier.py")):
+        match = _PRIVATE_VERIFIER_DIR_RE.match(path.parent.name)
+        if match is None:
+            continue
+        sid = match.group(1)
+        if sid in _SUPPORTED_SCENARIOS:
+            continue
+        pkg_name = f"engine.{path.parent.name}"
+        module_name = f"{pkg_name}.isolated_verifier"
+        try:
+            mod = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name not in {module_name, pkg_name}:
+                raise
+            continue
+        provider = getattr(mod, "PRIVATE_ISOLATED_SCENARIO", None)
+        if provider is None:
+            continue
+        if not isinstance(provider, PrivateIsolatedScenarioProvider):
+            raise SandboxValidationError(
+                f"Module {module_name} exported invalid PRIVATE_ISOLATED_SCENARIO: {type(provider).__name__}"
+            )
+        if provider.scenario != sid:
+            raise SandboxValidationError(
+                f"Module {module_name} declared scenario {provider.scenario!r}, expected {sid!r}."
+            )
+        if sid not in _PRIVATE_SCENARIO_PROVIDERS:
+            register_private_isolated_scenario(provider)
+
+
 def _validate_sandbox_config(cfg: SandboxConfig) -> None:
     if (
         not math.isfinite(cfg.timeout_sec)
@@ -277,7 +349,7 @@ def sanitize_telemetry_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def collect_spec_observations(scenario: ScenarioId) -> tuple[SpecObservation, ...]:
+def collect_spec_observations(scenario: IsolatedScenarioId) -> tuple[SpecObservation, ...]:
     """Run all reference and mutant implementations on the host and extract label-free telemetry."""
     if scenario == "pr01":
         schedules = (pr01_grader.make_visible_schedule(), pr01_grader.make_withheld_schedule())
@@ -315,6 +387,11 @@ def collect_spec_observations(scenario: ScenarioId) -> tuple[SpecObservation, ..
             for impl_name, runs in runs_by_impl_pr03.items()
             for run in runs
         )
+
+    _discover_private_verifiers()
+    provider = _PRIVATE_SCENARIO_PROVIDERS.get(scenario)
+    if provider is not None:
+        return provider.collect_spec_observations()
 
     raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
 
@@ -438,7 +515,7 @@ def score_spec_verdicts(
 
 def compute_verdict_sha256(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     submission_sha256: str,
     image: str,
@@ -465,7 +542,7 @@ def compute_verdict_sha256(
 def verify_verdict_seal(
     report: Mapping[str, Any],
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     image: str,
     passed: bool,
@@ -741,7 +818,7 @@ def _extract_spec_error_message(stderr_tail: str, *, exit_code: int) -> str:
 
 def _resolve_pinned_image_or_error(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     runtime_name: str,
     image: str,
@@ -773,7 +850,7 @@ def _resolve_pinned_image_or_error(
 
 def _finalize_spec_result(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     runtime_name: str,
     image: str,
     image_digest: str | None,
@@ -937,7 +1014,7 @@ def _finalize_spec_result(
 
 def grade_spec_isolated(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_source: str,
     config: SandboxConfig | None = None,
     observations: Sequence[SpecObservation] | None = None,
@@ -946,7 +1023,9 @@ def grade_spec_isolated(
     """Grade Track B (`spec.py`) strictly out-of-container with zero grader files mounted."""
     cfg = config or SandboxConfig()
     if scenario not in _SUPPORTED_SCENARIOS:
-        raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+        _discover_private_verifiers()
+        if scenario not in _PRIVATE_SCENARIO_PROVIDERS:
+            raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     _validate_sandbox_config(cfg)
     validated_source = _validate_submission_source(submission_source)
     image = resolve_effective_image(cfg)
@@ -6318,14 +6397,16 @@ class Pr03OutOfContainerFixVerifier:
 
 def grade_submission_isolated(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     submission_source: str,
     config: SandboxConfig | None = None,
 ) -> SandboxGradeResult:
-    """Top-level out-of-container grading dispatcher for Track B and Track A across `pr01`..`pr03`."""
+    """Top-level out-of-container grading dispatcher for Track B and Track A across installed scenarios."""
     if scenario not in _SUPPORTED_SCENARIOS:
-        raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+        _discover_private_verifiers()
+        if scenario not in _PRIVATE_SCENARIO_PROVIDERS:
+            raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind == "spec":
         return grade_spec_isolated(
             scenario=scenario,
@@ -6339,6 +6420,9 @@ def grade_submission_isolated(
             return Pr02OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
         if scenario == "pr03":
             return Pr03OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
+        provider = _PRIVATE_SCENARIO_PROVIDERS.get(scenario)
+        if provider is not None:
+            return provider.grade_fix(submission_source, config)
     raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
 
 
@@ -6407,6 +6491,7 @@ __all__ = [
     "Pr01OutOfContainerFixVerifier",
     "Pr02OutOfContainerFixVerifier",
     "Pr03OutOfContainerFixVerifier",
+    "PrivateIsolatedScenarioProvider",
     "SpecObservation",
     "UdsToTcpRelay",
     "build_isolated_pr01_container_args",
@@ -6422,6 +6507,7 @@ __all__ = [
     "grade_spec_isolated",
     "grade_submission_isolated",
     "parse_guest_spec_verdicts",
+    "register_private_isolated_scenario",
     "sanitize_telemetry_dict",
     "score_spec_verdicts",
     "stage_isolated_pr01_fix_bundle",

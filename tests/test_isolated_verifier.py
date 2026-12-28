@@ -21,7 +21,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 from engine.coding_sandbox import LoopbackToUnixBridge, _split_runtime_env
@@ -37,6 +37,7 @@ from engine.pr03_checkpoint_fanout import grader as pr03_grader
 from engine.pr03_checkpoint_fanout import implementations as pr03_impl
 from engine.pr03_checkpoint_fanout import starter as pr03_starter
 from engine.sandbox.isolated_verifier import (
+    _PRIVATE_SCENARIO_PROVIDERS,
     ISOLATION_MODE_OUT_OF_CONTAINER,
     OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS,
     PR02_GUEST_PROTOCOL,
@@ -47,6 +48,7 @@ from engine.sandbox.isolated_verifier import (
     Pr01OutOfContainerFixVerifier,
     Pr02OutOfContainerFixVerifier,
     Pr03OutOfContainerFixVerifier,
+    PrivateIsolatedScenarioProvider,
     SpecObservation,
     UdsToTcpRelay,
     _audit_pr03_node_checkpoint,
@@ -69,6 +71,7 @@ from engine.sandbox.isolated_verifier import (
     grade_spec_isolated,
     grade_submission_isolated,
     parse_guest_spec_verdicts,
+    register_private_isolated_scenario,
     sanitize_telemetry_dict,
     score_spec_verdicts,
     stage_isolated_pr01_fix_bundle,
@@ -82,8 +85,11 @@ from engine.sandbox.runtime import (
     SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
     SandboxError,
+    SandboxGradeResult,
     SandboxValidationError,
+    available_isolated_scenarios,
     detect_runtime,
+    grade_submission_in_sandbox,
 )
 
 _SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
@@ -2236,6 +2242,117 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         finally:
             state_cli.close()
             state_srv.close()
+
+    def test_private_verifier_registry_contract_and_zero_leakage(self) -> None:
+        sandbox_dir = Path(__file__).resolve().parent.parent / "engine" / "sandbox"
+        for filename in ("isolated_verifier.py", "runtime.py"):
+            source = (sandbox_dir / filename).read_text(encoding="utf-8")
+            for private_pkg in (
+                "pr04_fenced_lease_lock",
+                "pr05_tenant_webhook_dispatcher",
+                "pr06_wal_compaction_snapshot",
+            ):
+                assert private_pkg not in source, (filename, private_pkg)
+
+        assert available_isolated_scenarios() == ("pr01", "pr02", "pr03")
+
+        def _expect_validation_error(fn: Any) -> None:
+            try:
+                fn()
+            except SandboxValidationError:
+                return
+            raise AssertionError("Expected SandboxValidationError")
+
+        _expect_validation_error(
+            lambda: grade_submission_in_sandbox(
+                scenario="pr04",
+                submission_kind="fix",
+                submission_source="x = 1\n",
+                isolation_mode="in-container",
+            )
+        )
+
+        spec_pr04 = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].__class__(
+            scenario="pr04",
+            protocol_version="mock-pr04/v1",
+            implemented=True,
+            guest_entry_file="lease_manager.py",
+            transport="host-spc-t-uds",
+            guest_mounts=("/work:ro,Z",),
+            host_owned_components=("mock-host",),
+            crash_restart_strategy="mock",
+        )
+        obs = (SpecObservation(impl_name="mock_v1", expected_safe=True, telemetry_dict={"ok": True}),)
+        captured: list[tuple[str, SandboxConfig | None]] = []
+
+        def _fake_grade_fix(source: str, config: SandboxConfig | None) -> SandboxGradeResult:
+            captured.append((source, config))
+            return SandboxGradeResult(
+                scenario="pr04",
+                submission_kind="fix",
+                runtime="mock",
+                image=DEFAULT_IMAGE,
+                container_name="mock-container",
+                ok=True,
+                passed=True,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=1.0,
+            )
+
+        _expect_validation_error(
+            lambda: register_private_isolated_scenario(
+                PrivateIsolatedScenarioProvider(
+                    scenario=cast(Any, "pr01"),
+                    protocol_spec=OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"],
+                    collect_spec_observations=lambda: obs,
+                    grade_fix=_fake_grade_fix,
+                )
+            )
+        )
+        _expect_validation_error(
+            lambda: register_private_isolated_scenario(
+                PrivateIsolatedScenarioProvider(
+                    scenario="pr04",
+                    protocol_spec=OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"],
+                    collect_spec_observations=lambda: obs,
+                    grade_fix=_fake_grade_fix,
+                )
+            )
+        )
+
+        prev_provider = _PRIVATE_SCENARIO_PROVIDERS.get("pr04")
+        prev_spec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.get("pr04")
+        try:
+            register_private_isolated_scenario(
+                PrivateIsolatedScenarioProvider(
+                    scenario="pr04",
+                    protocol_spec=spec_pr04,
+                    collect_spec_observations=lambda: obs,
+                    grade_fix=_fake_grade_fix,
+                )
+            )
+            assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr04"] == spec_pr04
+            assert collect_spec_observations("pr04") == obs
+            cfg = SandboxConfig(timeout_sec=12.0)
+            res = grade_submission_isolated(
+                scenario="pr04",
+                submission_kind="fix",
+                submission_source="x = 42\n",
+                config=cfg,
+            )
+            assert res.scenario == "pr04"
+            assert res.passed is True
+            assert captured == [("x = 42\n", cfg)]
+        finally:
+            if prev_provider is None:
+                _PRIVATE_SCENARIO_PROVIDERS.pop("pr04", None)
+            else:
+                _PRIVATE_SCENARIO_PROVIDERS["pr04"] = prev_provider
+            if prev_spec is None:
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop("pr04", None)
+            else:
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr04"] = prev_spec
 
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):

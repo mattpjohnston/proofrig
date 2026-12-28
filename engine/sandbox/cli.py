@@ -12,14 +12,14 @@ from typing import NoReturn, cast
 from .runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    IsolatedScenarioId,
     IsolationMode,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
     SandboxValidationError,
-    ScenarioId,
     SubmissionKind,
-    available_scenarios,
+    available_isolated_scenarios,
     grade_submission_in_sandbox,
 )
 
@@ -30,12 +30,17 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    installed = available_scenarios()
+    installed = available_isolated_scenarios()
     parser = _JsonArgumentParser(
         description="Grade an untrusted ProofRig spec or fix inside an offline container.",
         exit_on_error=False,
     )
-    parser.add_argument("--scenario", choices=installed, required=True, help="Scenario ID (pr01, pr02, pr03).")
+    parser.add_argument(
+        "--scenario",
+        choices=installed,
+        required=True,
+        help=f"Scenario ID ({', '.join(installed)}).",
+    )
     parser.add_argument("--kind", choices=("spec", "fix"), required=True, help="Submission track ('spec' or 'fix').")
     parser.add_argument("--file", type=Path, help="Path to submission Python file; reads stdin if omitted.")
     parser.add_argument(
@@ -78,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_env_image_override=args.image is None,
         )
         result = grade_submission_in_sandbox(
-            scenario=cast(ScenarioId, args.scenario),
+            scenario=cast(IsolatedScenarioId, args.scenario),
             submission_kind=cast(SubmissionKind, args.kind),
             submission_source=source,
             config=config,

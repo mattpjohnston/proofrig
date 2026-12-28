@@ -17,11 +17,13 @@ import time
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 RuntimeKind = Literal["auto", "podman", "docker"]
 SubmissionKind = Literal["spec", "fix"]
 ScenarioId = Literal["pr01", "pr02", "pr03"]
+PrivateScenarioId = Literal["pr04", "pr05", "pr06"]
+IsolatedScenarioId = ScenarioId | PrivateScenarioId
 IsolationMode = Literal["in-container", "out-of-container"]
 
 DEFAULT_IMAGE = "docker.io/library/python:3.14-slim"
@@ -34,6 +36,7 @@ STDERR_TAIL_CHARS = 2000
 
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
 SANDBOX_RUN_LABEL_KEY = "proofrig.run"
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
     "pr01": "pr01_checkout",
@@ -70,7 +73,7 @@ class SandboxConfig:
 class SandboxGradeResult:
     """Structured result returned by the offline sandboxed grader."""
 
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     submission_kind: SubmissionKind
     runtime: str
     image: str
@@ -260,6 +263,23 @@ def available_scenarios() -> tuple[ScenarioId, ...]:
     """Return scenarios whose engine packages are installed in this checkout."""
     engine_root = _repo_engine_root()
     return tuple(sid for sid, pkg in _SCENARIO_PACKAGES.items() if (engine_root / pkg).is_dir())
+
+
+def available_isolated_scenarios() -> tuple[IsolatedScenarioId, ...]:
+    """Return public scenarios plus private scenarios exposing an isolated_verifier module."""
+    engine_root = _repo_engine_root()
+    found: list[str] = list(available_scenarios())
+    seen = set(found)
+    for path in sorted(engine_root.glob("pr[0-9][0-9]_*/isolated_verifier.py")):
+        match = _PRIVATE_VERIFIER_DIR_RE.match(path.parent.name)
+        if match is None:
+            continue
+        sid = match.group(1)
+        if sid in _SCENARIO_PACKAGES or sid in seen:
+            continue
+        found.append(sid)
+        seen.add(sid)
+    return tuple(cast(IsolatedScenarioId, sid) for sid in found)
 
 
 def is_selinux_enforcing() -> bool:
@@ -1054,7 +1074,7 @@ def _parse_worker_verdict(
 
 def grade_submission_in_sandbox(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     submission_source: str,
     config: SandboxConfig | None = None,

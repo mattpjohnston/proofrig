@@ -826,6 +826,74 @@ class Pr04FencedLeaseTests(unittest.TestCase):
             )
             assert proc.returncode == 0, proc.stdout + proc.stderr
 
+    def test_quorum_tie_ordering_uses_term_and_log_index(self) -> None:
+        orders = (
+            ((5, 1, 5, "w-old"), (5, 2, 6, "w-new")),
+            ((5, 2, 6, "w-new"), (5, 1, 5, "w-old")),
+        )
+        for idx, (row0, row1) in enumerate(orders):
+            with self.subTest(order=idx), tempfile.TemporaryDirectory(prefix=f"pr04_tie_{idx}_") as tmp:
+                data_dir = Path(tmp)
+                initial = QuorumRaftLeaseCluster(data_dir)
+                initial.close()
+
+                for r_idx, row in enumerate((row0, row1, row0)):
+                    conn = sqlite3.connect(str(data_dir / f"quorum_replica_{r_idx}.db"))
+                    try:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO raft_lease_state (
+                                resource_id, revision, term, log_index, leader_replica_id,
+                                holder_id, acquired_at_ms, expires_at_ms, lease_ttl_ms
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            ("res-tie", row[0], row[1], row[2], f"replica-{r_idx}", row[3], 10.0, 1510.0, 1500.0),
+                        )
+                        conn.execute(
+                            "UPDATE raft_meta SET current_term = ?, leader_replica_id = 'replica-0' WHERE id = 1",
+                            (row[1],),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+                recovered = QuorumRaftLeaseCluster(data_dir)
+                try:
+                    best = recovered._read_majority_row("res-tie")
+                    assert (best.revision, best.term, best.log_index, best.holder_id) == (5, 2, 6, "w-new"), best
+                finally:
+                    recovered.close()
+
+                for r_idx in range(3):
+                    conn = sqlite3.connect(str(data_dir / f"quorum_replica_{r_idx}.db"))
+                    try:
+                        saved = conn.execute(
+                            "SELECT revision, term, log_index, holder_id FROM raft_lease_state "
+                            "WHERE resource_id = 'res-tie'"
+                        ).fetchone()
+                        assert saved == (5, 2, 6, "w-new"), (r_idx, saved)
+                    finally:
+                        conn.close()
+
+                # Also verify _read_majority_row breaks ties directly before recovery replication runs.
+                direct = QuorumRaftLeaseCluster(data_dir)
+                try:
+                    for r_idx, row in enumerate((row0, row1, row0)):
+                        direct._conns[f"replica-{r_idx}"].execute(
+                            "UPDATE raft_lease_state SET revision = ?, term = ?, log_index = ?, holder_id = ? "
+                            "WHERE resource_id = 'res-tie'",
+                            row,
+                        )
+                    direct_best = direct._read_majority_row("res-tie")
+                    assert (direct_best.revision, direct_best.term, direct_best.log_index, direct_best.holder_id) == (
+                        5,
+                        2,
+                        6,
+                        "w-new",
+                    ), direct_best
+                finally:
+                    direct.close()
+
 
 if __name__ == "__main__":
     unittest.main()

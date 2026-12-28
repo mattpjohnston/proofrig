@@ -162,6 +162,11 @@ class LeveledMvccEngine(StorageEngine):
         self.device.atomic_rename("MANIFEST.tmp", "MANIFEST")
         self.device.sync_dir()
 
+    def _write_sstable(self, entries: list[VersionEntry], level: int) -> TableMeta:
+        meta = super()._write_sstable(entries, level)
+        self.device.sync_dir()
+        return meta
+
     def open_snapshot(self) -> Snapshot:
         snap = super().open_snapshot()
         pinned_ids = tuple(t.table_id for t in self._tables)

@@ -1611,11 +1611,11 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert payload["scenario"] == scenario
             assert isinstance(payload["fixture"], dict)
 
-        # Run PR-01 separately from CPU-bound PR-02/PR-03 so PR-02 does not starve
-        # PR-01's 140ms SQLite pool acquire timeout on the shared Python GIL.
-        _fetch_fixture("pr01")
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(_fetch_fixture, ("pr02", "pr03")))
+        # Run fixture exports sequentially inside this worker so one sandbox test
+        # does not contend on host CPU alongside a sibling PR-01 LatencySLA worker
+        # on 2-vCPU CI runners.
+        for scenario in ("pr01", "pr02", "pr03"):
+            _fetch_fixture(scenario)
 
     def test_pr01_custom_outbox_schema_does_not_collide_with_reference_tables(self) -> None:
         custom_fix = """

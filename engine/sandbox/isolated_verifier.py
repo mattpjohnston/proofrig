@@ -1569,15 +1569,7 @@ class _HostFaultRpcServer:
         return fail
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _serve_single_client(self) -> None:
         client = self._accept_single_client()
@@ -1621,15 +1613,12 @@ class _HostFaultRpcServer:
                 client.close()
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client,
+            thread=self._thread,
+        )
 
 
 @dataclass
@@ -1672,15 +1661,7 @@ class _HostControlServer:
         self._ready_event.set()
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _dispatch_message(self, msg: Any) -> None:
         if not isinstance(msg, dict):
@@ -1840,16 +1821,14 @@ class _HostControlServer:
 
     def close(self) -> None:
         self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
         with self._send_lock:
             client = self._client
-        if client is not None:
-            with contextlib.suppress(OSError):
-                client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=client,
+            thread=self._thread,
+        )
 
 
 def stage_isolated_pr01_fix_bundle(stage_root: Path, *, submission_source: str) -> Path:
@@ -3841,15 +3820,7 @@ class _HostPr02DeviceServer:
         return {"ok": False, "message": f"Unsupported RPC op: {op!r}"}, True
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _serve_single_client(self) -> None:
         client = self._accept_single_client()
@@ -4003,15 +3974,12 @@ class _HostPr02DeviceServer:
             )
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client,
+            thread=self._thread,
+        )
 
 
 def stage_isolated_pr02_fix_bundle(stage_root: Path, *, submission_source: str) -> Path:
@@ -5473,15 +5441,7 @@ class _HostPr03FabricServer:
         return reply, should_stop
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _serve_single_client(self) -> None:
         client = self._accept_single_client()
@@ -5614,15 +5574,12 @@ class _HostPr03FabricServer:
             return dict(self._crash_targets)
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client,
+            thread=self._thread,
+        )
 
 
 def stage_isolated_pr03_fix_bundle(stage_root: Path, *, submission_source: str) -> Path:

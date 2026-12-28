@@ -50,6 +50,7 @@ from engine.sandbox.isolated_verifier import (
     _resolve_pinned_image_or_error,
     _safe_rmtree,
     _validate_sandbox_config,
+    close_single_uds_server,
     compute_verdict_sha256,
     sanitize_telemetry_dict,
 )
@@ -380,15 +381,12 @@ class _HostEndpointServer:
                 client.close()
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client_sock is not None:
-            with contextlib.suppress(OSError):
-                self._client_sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client_sock.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client_sock,
+            thread=self._thread,
+        )
 
 
 class _HostControlChannel:
@@ -544,15 +542,12 @@ class _HostControlChannel:
         return self._parse_reply(raw, req_id=req_id, expected_type=expected_type), False
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client_sock is not None:
-            with contextlib.suppress(OSError):
-                self._client_sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client_sock.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client_sock,
+            thread=self._thread,
+        )
 
 
 def _parse_bounded_mem_count(raw: Any) -> int | None:

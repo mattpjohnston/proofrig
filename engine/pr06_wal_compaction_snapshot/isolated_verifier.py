@@ -48,6 +48,7 @@ from engine.sandbox.isolated_verifier import (
     _safe_rmtree,
     _validate_sandbox_config,
     accept_single_uds_client,
+    close_single_uds_server,
     close_uds_endpoints,
     compute_verdict_sha256,
     sanitize_telemetry_dict,
@@ -773,15 +774,12 @@ class _HostPr06DeviceServer:
                 client.close()
 
     def close(self) -> None:
-        self._stop_event.set()
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
-        self._thread.join(timeout=1.5)
+        close_single_uds_server(
+            stop_event=self._stop_event,
+            srv=self._srv,
+            client=self._client,
+            thread=self._thread,
+        )
         with self._lock:
             self.device.force_close_all()
             self._handles.clear()

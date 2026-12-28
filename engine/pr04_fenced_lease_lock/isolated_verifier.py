@@ -528,6 +528,14 @@ class _HostPr04StoreServer:
                     else "Invalid compare_and_write args."
                 ),
             }
+        cur = self._state.store.read_state(resource_id)
+        if not _is_int64(cur.version + 1) or (abs_bal is None and not _is_int64(cur.balance_cents + delta_cents)):
+            self._state.protocol_error = True
+            return {
+                "ok": False,
+                "error_type": "ValueError",
+                "message": "Invalid compare_and_write args.",
+            }
         try:
             res = self._state.store.compare_and_write(
                 resource_id,
@@ -543,24 +551,15 @@ class _HostPr04StoreServer:
                 write_end_ms=write_end_ms,
             )
             return {"ok": True, "result": asdict(res)}
-        except pr04_store.StaleFenceError as exc:
-            return {
-                "ok": False,
-                "error_type": "StaleFenceError",
-                "message": str(exc),
-                "submitted_fence": exc.submitted_fence,
-                "current_fence": exc.current_fence,
-            }
-        except pr04_store.VersionConflictError as exc:
-            return {
-                "ok": False,
-                "error_type": "VersionConflictError",
-                "message": str(exc),
-                "expected_version": exc.expected_version,
-                "current_version": exc.current_version,
-            }
         except pr04_store.StoreError as exc:
-            return {"ok": False, "error_type": "StoreError", "message": str(exc)}
+            err: dict[str, Any] = {"ok": False, "error_type": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, pr04_store.StaleFenceError):
+                err["submitted_fence"] = exc.submitted_fence
+                err["current_fence"] = exc.current_fence
+            elif isinstance(exc, pr04_store.VersionConflictError):
+                err["expected_version"] = exc.expected_version
+                err["current_version"] = exc.current_version
+            return err
 
     def _handle_write_unfenced_locked(self, req: dict[str, Any]) -> dict[str, Any]:
         common = self._validate_write_common(req, gate=self._state.active_write_gate)
@@ -588,6 +587,20 @@ class _HostPr04StoreServer:
                     if rpc_mismatch
                     else "Invalid write_unfenced args."
                 ),
+            }
+        expected_ver = int(expected_version)
+        cur = self._state.store.read_state(resource_id)
+        starting_balance = cur.balance_cents if base_bal is None else int(base_bal)
+        if (
+            not _is_int64(expected_ver + 1)
+            or not _is_int64(max(0, cur.version - expected_ver))
+            or not _is_int64(starting_balance + delta_cents)
+        ):
+            self._state.protocol_error = True
+            return {
+                "ok": False,
+                "error_type": "ValueError",
+                "message": "Invalid write_unfenced args.",
             }
         try:
             res = self._state.store.write_unfenced(

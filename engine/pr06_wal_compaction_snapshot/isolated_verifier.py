@@ -47,6 +47,8 @@ from engine.sandbox.isolated_verifier import (
     _resolve_pinned_image_or_error,
     _safe_rmtree,
     _validate_sandbox_config,
+    accept_single_uds_client,
+    close_uds_endpoints,
     compute_verdict_sha256,
     sanitize_telemetry_dict,
 )
@@ -91,7 +93,10 @@ PR06_PROTOCOL_SPEC = FixProtocolSpec(
     guest_entry_file="storage_engine.py",
     transport="host-spc-t-uds",
     guest_mounts=(
-        "/work:ro,Z (zero-leakage starter device.py, README.md, submitted storage_engine.py, guest_pr06_runner.py)",
+        (
+            "/work:ro,Z (zero-leakage starter device.py, README.md, submitted storage_engine.py, "
+            "guest_common.py, guest_pr06_runner.py)"
+        ),
         "/data:rw,Z (engine data directory; all device I/O mediated and fault-injected by host device.sock)",
         "/run/proofrig-uds:ro,z (host spc_t UDS listeners: device.sock, workload.sock)",
     ),
@@ -251,6 +256,10 @@ def stage_isolated_pr06_fix_bundle(stage_root: Path, *, submission_source: str) 
     engine_path = stage_root / "storage_engine.py"
     engine_path.write_text(submission_source, encoding="utf-8")
     engine_path.chmod(0o644)
+
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
 
     runner_dst = stage_root / "guest_pr06_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr06_runner.py", runner_dst)
@@ -726,15 +735,7 @@ class _HostPr06DeviceServer:
             return self._reply_err_locked(type(exc).__name__, str(exc)), False
 
     def _accept_single_client(self) -> socket.socket | None:
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-                return client
-            except TimeoutError:
-                continue
-            except OSError:
-                return None
-        return None
+        return accept_single_uds_client(self._srv, self._stop_event)
 
     def _serve_single_client(self) -> None:
         client = self._accept_single_client()
@@ -967,13 +968,7 @@ class _HostPr06WorkloadDriver:
         return isinstance(reply, dict) and reply.get("ok") is True
 
     def close(self) -> None:
-        with contextlib.suppress(OSError):
-            self._srv.close()
-        if self._client is not None:
-            with contextlib.suppress(OSError):
-                self._client.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                self._client.close()
+        close_uds_endpoints(self._srv, self._client)
 
 
 class _RemoteEngineProxy:

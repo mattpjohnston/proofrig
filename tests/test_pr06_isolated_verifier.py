@@ -7,6 +7,8 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -186,13 +188,25 @@ class Pr06IsolatedVerifierContractTests(unittest.TestCase):
             stage_root = Path(tmp) / "work"
             pr06_iso.stage_isolated_pr06_fix_bundle(stage_root, submission_source=starter_src)
             actual = {p.relative_to(stage_root).as_posix() for p in stage_root.rglob("*") if p.is_file()}
-            assert actual == {"README.md", "device.py", "storage_engine.py", "guest_pr06_runner.py"}
+            assert actual == {"README.md", "device.py", "storage_engine.py", "guest_common.py", "guest_pr06_runner.py"}
             assert not (stage_root / "run_bench.py").exists()
             assert not (stage_root / "spec.py").exists()
             assert not (stage_root / "tests").exists()
             for leaked in pr06_starter.FORBIDDEN_LEAKAGE_TOKENS:
                 assert leaked.encode("utf-8") not in (stage_root / "device.py").read_bytes()
                 assert leaked.encode("utf-8") not in (stage_root / "README.md").read_bytes()
+                assert leaked.encode("utf-8") not in (stage_root / "guest_common.py").read_bytes()
+            common_text = (stage_root / "guest_common.py").read_text(encoding="utf-8")
+            assert "import engine" not in common_text
+            assert "from engine" not in common_text
+            help_proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(stage_root / "guest_pr06_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_proc.returncode == 0, help_proc.stderr
 
     def test_container_args_hardening_selinux_and_run_label(self) -> None:
         cfg = SandboxConfig(memory_limit="256m", cpus="1.0", pids_limit=64, tmpfs_size_mb=32)

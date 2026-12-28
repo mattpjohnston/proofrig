@@ -31,6 +31,26 @@ for arg in "$@"; do
   esac
 done
 
+run_port_reuse_check() {
+  local py=""
+  if [[ -x .venv/bin/python ]] && .venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)'; then
+    py=.venv/bin/python
+  elif command -v python3.14 >/dev/null 2>&1; then
+    py=python3.14
+  elif command -v uv >/dev/null 2>&1; then
+    uv run --python 3.14 --no-project python scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+    return
+  elif python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)'; then
+    py=python3
+  else
+    echo "port-reuse check needs Python 3.14 so 3.14 syntax is not skipped" >&2
+    exit 2
+  fi
+  "$py" scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+}
+
+run_port_reuse_check
+
 LOG_DIR=$(mktemp -d)
 PIDS=()
 NAMES=()
@@ -162,13 +182,74 @@ wait_all_checks() {
   return "$failed"
 }
 
+run_review_test_names_check() {
+  local py="python3"
+  if [[ -x .venv/bin/python3 ]]; then
+    py=".venv/bin/python3"
+  fi
+
+  local -a cmd=(
+    "$py"
+    scripts/check_review_test_names.py
+    --root .
+    --baseline scripts/review-test-names.baseline
+  )
+
+  local base_ref=""
+  local require_base_ref=0
+  if [[ -n "${PROOFRIG_REVIEW_BASELINE_BASE_REF:-}" ]]; then
+    base_ref="$PROOFRIG_REVIEW_BASELINE_BASE_REF"
+    require_base_ref=1
+  elif [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+    base_ref="refs/remotes/origin/${GITHUB_BASE_REF}"
+    require_base_ref=1
+  elif [[ "$(git rev-parse --show-toplevel 2>/dev/null || true)" == "$(pwd -P)" ]] \
+    && git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null 2>&1; then
+    base_ref="refs/remotes/origin/main"
+  fi
+
+  if [[ -n "$base_ref" ]]; then
+    if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null 2>&1; then
+      if [[ "$require_base_ref" -eq 1 ]]; then
+        echo "FAIL [policy:review-test-names] base ref '${base_ref}' is not available for shrink-only baseline check." >&2
+        return 1
+      fi
+    else
+      local base_entry_mode=""
+      base_entry_mode="$(git ls-tree "$base_ref" -- scripts/review-test-names.baseline | awk 'NR==1 { print $1 }')"
+      if [[ "$base_entry_mode" == "100644" || "$base_entry_mode" == "100755" ]]; then
+        local base_baseline="$LOG_DIR/base-review-test-names.baseline"
+        git show "${base_ref}:scripts/review-test-names.baseline" >"$base_baseline"
+        cmd+=(--base-baseline "$base_baseline")
+      elif [[ -n "$base_entry_mode" ]]; then
+        echo "FAIL [policy:review-test-names] unexpected git mode '${base_entry_mode}' for ${base_ref}:scripts/review-test-names.baseline." >&2
+        return 1
+      fi
+    fi
+  fi
+
+  "${cmd[@]}"
+}
+
 run_policy_and_static_python() {
   bash scripts/check-repo-pstack.sh .
   bash tools/newbot-lint.sh --repo .
 
-  ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
-  ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
-  ty check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ty check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+
+  local dup_base_ref="${PROOFRIG_DUP_BASE_REF:-}"
+  if [[ -z "$dup_base_ref" && -n "${GITHUB_BASE_REF:-}" ]]; then
+    dup_base_ref="origin/${GITHUB_BASE_REF}"
+  elif [[ -z "$dup_base_ref" ]] && git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then
+    dup_base_ref="origin/main"
+  fi
+  if [[ -n "$dup_base_ref" ]]; then
+    python3 scripts/check_python_dup_bodies.py --base-ref "$dup_base_ref"
+  else
+    python3 scripts/check_python_dup_bodies.py
+  fi
 
   python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
   python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
@@ -212,6 +293,7 @@ PY
     tests.test_eval_and_packs.PackAndEvalFastContractTests \
     tests.test_pr01_hardening \
     tests.test_pr05_webhook_dispatcher \
+    tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests \
     tests.test_pr06_wal_compaction \
     tests.test_oap_scorer.OapScorerContractTests \
     tests.test_release1_preflight.Release1PreflightFastTests \
@@ -224,7 +306,8 @@ PY
     tests.test_release1_analysis.Release1AnalysisContractTests \
     tests.test_verify_proofrig.VerifyProofrigContractTests \
     tests.test_pr04_fenced_lease \
-    tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests
+    tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests \
+    scripts.test_check_python_dup_bodies
 }
 
 run_web_lane() {
@@ -468,6 +551,11 @@ export LOG_DIR USE_SETSID USE_DEFAULT_INT
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   uv sync --locked --quiet
   export PATH="$PWD/.venv/bin:$PATH"
+fi
+
+run_review_test_names_check
+
+if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
   spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
   spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'

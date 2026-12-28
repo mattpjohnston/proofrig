@@ -2180,6 +2180,8 @@ class HarborAdapterContainerE2ETests(unittest.TestCase):
             assert [r["starter_tests"]["passed"] for r in records] == [True, True]
             assert [r["run_id"] for r in records] == [ram_res["run_id"], durable_res["run_id"]]
             assert [r["starter_sha256"] for r in records] == [validated["starter_sha256"]] * 2
+            assert all(r["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container" for r in records)
+            assert all(r["verifier_telemetry"]["report"]["verdict_sha256"] for r in records)
 
     def test_generated_test_sh_scores_durable_outbox_inside_offline_podman(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-harbor-testsh-podman-") as tmp:

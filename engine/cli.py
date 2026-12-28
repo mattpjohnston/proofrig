@@ -283,8 +283,8 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
 
 def _cmd_grade(args: argparse.Namespace) -> int:
     scenario = normalize_scenario_id(args.scenario)
-    isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "in-container"))
-    if args.server and (getattr(args, "_isolation_mode_explicit", False) or isolation_mode != "in-container"):
+    isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "out-of-container"))
+    if args.server and getattr(args, "_isolation_mode_explicit", False):
         raise SandboxValidationError(
             "--isolation-mode cannot be combined with --server. Remove --server to run local isolated grading."
         )
@@ -533,10 +533,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_grade.add_argument(
         "--isolation-mode",
-        choices=("in-container", "out-of-container"),
-        default="in-container",
+        choices=("out-of-container", "in-container"),
+        default="out-of-container",
         action=_StoreExplicitAction,
-        help="Grading isolation boundary ('in-container' default, or 'out-of-container' host-owned verifier).",
+        help=(
+            "Grading isolation boundary ('out-of-container' default host-owned verifier, "
+            "or 'in-container' local-debug fallback)."
+        ),
     )
     p_grade.add_argument("--json", action="store_true", help="Emit raw JSON verdict.")
 

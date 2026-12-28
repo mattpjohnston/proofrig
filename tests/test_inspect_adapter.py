@@ -1681,6 +1681,8 @@ class InspectAdapterContainerE2ETests(unittest.TestCase):
             assert all(r["grader_mode"] == "sandbox" for r in records)
             assert all(r["starter_tests"]["passed"] is True for r in records)
             assert all("sha256:" in str(r["oci_image_digest"]) for r in records)
+            assert all(r["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container" for r in records)
+            assert all(r["verifier_telemetry"]["report"]["verdict_sha256"] for r in records)
 
     def test_pr01_exported_sample_workspace_roundtrip_passes_in_offline_container(self) -> None:
         self._assert_sandbox_ready()

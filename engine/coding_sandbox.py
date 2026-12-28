@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import http.client
 import ipaddress
 import json
@@ -1864,6 +1865,55 @@ def run_agent_in_coding_oci(
     )
 
 
+def _unlock_dir_tree(path: Path) -> None:
+    """Unlock `path` and non-symlink descendant directories with an explicit O_NOFOLLOW fd stack."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    skip_errnos = (errno.ELOOP, errno.ENOTDIR, errno.ENOENT)
+    try:
+        stack = [os.open(path, flags)]
+    except OSError:
+        return
+    try:
+        while stack:
+            pos = len(stack) - 1
+            fd = stack[pos]
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o700)
+                try:
+                    with os.scandir(fd) as it:
+                        child_names = [entry.name for entry in it if entry.is_dir(follow_symlinks=False)]
+                except OSError:
+                    continue
+                for name in child_names:
+                    try:
+                        stack.append(os.open(name, flags, dir_fd=fd))
+                    except OSError as exc:
+                        if exc.errno not in skip_errnos:
+                            raise
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(stack.pop(pos))
+    finally:
+        for leftover_fd in stack:
+            with contextlib.suppress(OSError):
+                os.close(leftover_fd)
+
+
+def _safe_rmtree(path: Path) -> None:
+    """Remove a directory tree, unlocking non-symlink directories via O_NOFOLLOW fd stack on PermissionError."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _unlock_dir_tree(path)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return
+
+
 def probe_oci_uds_connect(
     *,
     runtime: RuntimeKind | None = None,
@@ -1871,26 +1921,38 @@ def probe_oci_uds_connect(
     timeout_sec: float = 15.0,
 ) -> tuple[bool, str | None]:
     """Check whether a hardened `--network=none` OCI container can connect to the managed host UDS proxy."""
-    with oci_mount_tempdir(prefix="pr-uds-probe-") as root:
-        root.chmod(0o755)
-        ws = root / "w"
-        ws.mkdir(mode=0o755)
-        meta = root / "m"
-        meta.mkdir(mode=0o755)
-        res = run_agent_in_coding_oci(
-            argv=("python3", "-c", "pass"),
-            workspace=ws,
-            meta_dir=meta,
-            env={},
-            allowed_endpoints=("https://api.example.invalid:443",),
-            timeout_sec=timeout_sec,
-            runtime=runtime,
-            image=image,
-            allow_loopback_for_tests=False,
-        )
-        if res.launched and res.exit_code == 0 and res.launch_error is None:
-            return True, None
-        return False, res.launch_error or res.stderr_tail or f"UDS probe exited with code {res.exit_code}"
+    with oci_mount_tempdir(prefix="pr-uds-probe-", manage_cleanup=False) as root:
+        primary_exc: BaseException | None = None
+        try:
+            root.chmod(0o755)
+            ws = root / "w"
+            ws.mkdir(mode=0o755)
+            meta = root / "m"
+            meta.mkdir(mode=0o755)
+            res = run_agent_in_coding_oci(
+                argv=("python3", "-c", "pass"),
+                workspace=ws,
+                meta_dir=meta,
+                env={},
+                allowed_endpoints=("https://api.example.invalid:443",),
+                timeout_sec=timeout_sec,
+                runtime=runtime,
+                image=image,
+                allow_loopback_for_tests=False,
+            )
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            try:
+                _safe_rmtree(root)
+            except OSError as cleanup_exc:
+                if primary_exc is None:
+                    raise
+                primary_exc.add_note(f"Probe tempdir cleanup failed: {cleanup_exc}")
+    if res.launched and res.exit_code == 0 and res.launch_error is None:
+        return True, None
+    return False, res.launch_error or res.stderr_tail or f"UDS probe exited with code {res.exit_code}"
 
 
 def _serve_uds_proxy_cli(argv: Sequence[str] | None = None) -> int:

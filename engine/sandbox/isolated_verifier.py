@@ -272,12 +272,12 @@ def _sandbox_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+_PRIVATE_DISCOVERY_LOCK = threading.Lock()
 _PRIVATE_SCENARIO_PROVIDERS: dict[IsolatedScenarioId, PrivateIsolatedScenarioProvider] = {}
 _PRIVATE_DISCOVERY_STATE: dict[str, bool] = {"done": False}
 
 
-def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider) -> None:
-    """Register a private scenario verifier provider outside the public package boundary."""
+def _validate_private_provider(provider: PrivateIsolatedScenarioProvider) -> None:
     if provider.scenario in _SUPPORTED_SCENARIOS:
         raise SandboxValidationError(
             f"Cannot override built-in public scenario {provider.scenario!r} with a private verifier."
@@ -289,14 +289,23 @@ def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider
             f"Provider scenario {provider.scenario!r} does not match protocol_spec.scenario "
             f"{provider.protocol_spec.scenario!r}."
         )
-    _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
-    OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
+
+
+def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider) -> None:
+    """Register a private scenario verifier provider outside the public package boundary."""
+    _validate_private_provider(provider)
+    with _PRIVATE_DISCOVERY_LOCK:
+        _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
+        OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
 
 
 def _discover_private_verifiers() -> None:
-    if _PRIVATE_DISCOVERY_STATE["done"]:
-        return
-    _PRIVATE_DISCOVERY_STATE["done"] = True
+    with _PRIVATE_DISCOVERY_LOCK:
+        if _PRIVATE_DISCOVERY_STATE["done"]:
+            return
+    # Run globbing and imports outside _PRIVATE_DISCOVERY_LOCK so a module registering itself
+    # at import time cannot deadlock against Python's per-module import lock.
+    discovered: list[PrivateIsolatedScenarioProvider] = []
     engine_root = _sandbox_dir().parent
     for path in sorted(engine_root.glob("pr[0-9][0-9]_*/isolated_verifier.py")):
         match = _PRIVATE_VERIFIER_DIR_RE.match(path.parent.name)
@@ -324,8 +333,17 @@ def _discover_private_verifiers() -> None:
             raise SandboxValidationError(
                 f"Module {module_name} declared scenario {provider.scenario!r}, expected {sid!r}."
             )
-        if sid not in _PRIVATE_SCENARIO_PROVIDERS:
-            register_private_isolated_scenario(provider)
+        _validate_private_provider(provider)
+        discovered.append(provider)
+
+    with _PRIVATE_DISCOVERY_LOCK:
+        if _PRIVATE_DISCOVERY_STATE["done"]:
+            return
+        for provider in discovered:
+            if provider.scenario not in _PRIVATE_SCENARIO_PROVIDERS:
+                _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
+        _PRIVATE_DISCOVERY_STATE["done"] = True
 
 
 def _validate_sandbox_config(cfg: SandboxConfig) -> None:

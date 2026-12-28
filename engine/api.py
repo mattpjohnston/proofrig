@@ -35,6 +35,7 @@ from litestar.params import FromPath
 from litestar.types import ASGIApp, Message, Receive, Scope, Send
 
 from engine.sandbox.runtime import (
+    _PRIVATE_SCENARIO_ALIAS_RE,
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
     MAX_SUBMISSION_BYTES,
@@ -93,13 +94,11 @@ _GRADER_MODULES: dict[ScenarioId, str] = {
 class _HttpBodyError(Exception):
     """Internal error carrying an HTTP status code and message for body framing violations."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, *, raw_body: bytes = b"") -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
-
-
-_PRIVATE_SCENARIO_ALIAS_RE = re.compile(r"^pr-?([0-9]{2})$")
+        self.raw_body = raw_body
 
 
 @overload
@@ -352,7 +351,11 @@ async def _read_bounded_body(request: Request[Any, Any, Any]) -> bytes:
         raise
 
     if declared_len is not None and len(chunks) != declared_len:
-        raise _HttpBodyError(400, "Request body length does not match Content-Length header.")
+        raise _HttpBodyError(
+            400,
+            "Request body length does not match Content-Length header.",
+            raw_body=bytes(chunks),
+        )
     if not chunks:
         raise _HttpBodyError(413 if declared_len is not None else 411, _body_size_error_message())
     return bytes(chunks)
@@ -616,34 +619,141 @@ async def _execute_bounded_grade(
     return await asyncio.wrap_future(cf_future, loop=loop)
 
 
+def _private_redaction_patterns(scenario: IsolatedScenarioId) -> list[tuple[re.Pattern[str], str]]:
+    from engine.pack import get_private_pack_provider  # noqa: PLC0415
+
+    provider = get_private_pack_provider(scenario)
+    if provider is None:
+        return []
+    replacements: dict[str, str] = {}
+    for idx, sched_name in enumerate(provider.pack_spec.withheld_schedules, start=1):
+        replacements[sched_name] = f"withheld-schedule-{idx}"
+    for token in (*provider.redaction_tokens, *provider.cheat_scan_tokens):
+        if token and token not in replacements:
+            replacements[token] = "redacted-token"
+    # Plain substring replacement (not identifier boundaries) so embedded withheld names
+    # inside labels, errors, or stderr traces cannot slip through private HTTP responses.
+    return [
+        (re.compile(re.escape(token)), replacements[token]) for token in sorted(replacements, key=len, reverse=True)
+    ]
+
+
+def _redact_private_text(text: str, patterns: list[tuple[re.Pattern[str], str]]) -> str:
+    redacted = text
+    for pat, replacement in patterns:
+        redacted = pat.sub(replacement, redacted)
+    return redacted
+
+
+def _redact_private_value(value: Any, patterns: list[tuple[re.Pattern[str], str]]) -> Any:
+    if isinstance(value, str):
+        return _redact_private_text(value, patterns)
+    if isinstance(value, list):
+        return [_redact_private_value(item, patterns) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_private_value(item, patterns) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact_private_text(k, patterns) if isinstance(k, str) else k: _redact_private_value(v, patterns)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _redact_private_grade_payload(payload: dict[str, Any], scenario: IsolatedScenarioId) -> dict[str, Any]:
+    """Redact all held-out names and strip verdict seals on private `POST /api/grade` responses."""
+    if not is_private_scenario_id(scenario):
+        return payload
+    patterns = _private_redaction_patterns(scenario)
+    redacted = dict(payload)
+    redacted.pop("verdict_sha256", None)
+    redacted.pop("verdict_seal_version", None)
+    redacted["report_redacted"] = True
+
+    raw_report = redacted.get("report")
+    if isinstance(raw_report, dict):
+        report_copy = dict(raw_report)
+        report_copy.pop("verdict_sha256", None)
+        report_copy.pop("verdict_seal_version", None)
+        report_copy["report_redacted"] = True
+        false_approvals = report_copy.get("false_approvals")
+        if isinstance(false_approvals, list):
+            report_copy["false_approvals"] = [f"redacted-defect-{idx}" for idx in range(1, len(false_approvals) + 1)]
+        false_rejections = report_copy.get("false_rejections")
+        if isinstance(false_rejections, list):
+            report_copy["false_rejections"] = [f"redacted-valid-{idx}" for idx in range(1, len(false_rejections) + 1)]
+        if "implementation" in report_copy:
+            report_copy["implementation"] = "redacted-implementation"
+        redacted["report"] = report_copy
+
+    return cast(dict[str, Any], _redact_private_value(redacted, patterns))
+
+
+def _redact_private_error_message(message: str, scenario: IsolatedScenarioId | None) -> str:
+    if scenario is None or not is_private_scenario_id(scenario):
+        return message
+    return _redact_private_text(message, _private_redaction_patterns(scenario))
+
+
+def _extract_private_scenario_from_body(raw_bytes: bytes) -> IsolatedScenarioId | None:
+    try:
+        body = json.loads(raw_bytes.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    raw_scenario = body.get("scenario")
+    if not isinstance(raw_scenario, str):
+        return None
+    try:
+        sid = normalize_scenario_id(raw_scenario, allow_private=True)
+    except SandboxValidationError:
+        return None
+    return sid if is_private_scenario_id(sid) else None
+
+
+def _grade_error_response(
+    request: Request[Any, Any, Any],
+    status_code: int,
+    message: str,
+    scenario: IsolatedScenarioId | None,
+) -> Response[bytes]:
+    err_payload: dict[str, Any] = {"ok": False, "error": _redact_private_error_message(message, scenario)}
+    if scenario is not None and is_private_scenario_id(scenario):
+        err_payload["report_redacted"] = True
+    return _json_response(request, status_code, err_payload)
+
+
 @post("/api/grade")
 async def _post_grade(request: Request[Any, Any, Any]) -> Response[bytes]:
     api_state = _get_api_state(request)
     try:
         raw_body = await _read_bounded_body(request)
     except _HttpBodyError as exc:
-        return _json_response(request, exc.status_code, {"ok": False, "error": exc.message})
+        private_sid = _extract_private_scenario_from_body(exc.raw_body) if exc.raw_body else None
+        return _grade_error_response(request, exc.status_code, exc.message, private_sid)
 
     try:
         scenario, kind, source, label = _parse_grade_payload(raw_body)
     except SandboxValidationError as exc:
-        return _json_response(request, 400, {"ok": False, "error": str(exc)})
+        return _grade_error_response(request, 400, str(exc), _extract_private_scenario_from_body(raw_body))
 
     try:
         result = await _execute_bounded_grade(api_state, scenario=scenario, kind=kind, source=source)
     except TimeoutError:
-        return _json_response(
+        return _grade_error_response(
             request,
             503,
-            {"ok": False, "error": "Grader container slots are busy. Retry in a few seconds."},
+            "Grader container slots are busy. Retry in a few seconds.",
+            scenario,
         )
     except (SandboxValidationError, SandboxError) as exc:
         code = 400 if isinstance(exc, SandboxValidationError) else 503
-        return _json_response(request, code, {"ok": False, "error": str(exc)})
+        return _grade_error_response(request, code, str(exc), scenario)
 
-    payload = asdict(result)
+    payload = _redact_private_grade_payload(asdict(result), scenario)
     payload["executionMode"] = "container-sandbox"
-    payload["label"] = label
+    payload["label"] = _redact_private_error_message(label, scenario)
     return _json_response(request, 200, payload)
 
 

@@ -7,7 +7,32 @@ from typing import Any
 
 from engine.pack import PrivateScenarioPackProvider, ScenarioPackSpec
 
+from . import implementations as _impl
+from . import starter as _starter
+
 _MAX_PEAK_MEMORY_BYTES = 262_144
+_WITHHELD_SCHEDULES: tuple[str, ...] = ("withheld_pause_split_brain", "withheld_partition_restart")
+_PUBLIC_RESPONSE_EXEMPT_TOKENS = frozenset({"pr04", "PR-04", "visible_dev", "ProofRig"})
+_CHEAT_SCAN_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_WITHHELD_SCHEDULES,
+            *_impl.DEFECTIVE.keys(),
+            *_impl.VALID.keys(),
+            *(cls.__name__ for cls in _impl.VALID.values()),
+            "HostFencedStore",
+        )
+    )
+)
+_REDACTION_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_CHEAT_SCAN_TOKENS,
+            *(cls.__name__ for cls in _impl.DEFECTIVE.values()),
+            *(tok for tok in _starter.FORBIDDEN_LEAKAGE_TOKENS if tok not in _PUBLIC_RESPONSE_EXEMPT_TOKENS),
+        )
+    )
+)
 
 _TRACK_A_CONTRACT = """\
 # Public Track A Contract: Distributed Lease Lock Service
@@ -105,7 +130,7 @@ PRIVATE_SCENARIO_PACK = PrivateScenarioPackProvider(
         spec_target_file="spec.py",
         protected_harness_files=("transport.py", "store_client.py"),
         visible_schedules=("visible_dev",),
-        withheld_schedules=("withheld_pause_split_brain", "withheld_partition_restart"),
+        withheld_schedules=_WITHHELD_SCHEDULES,
         split_classification="private-held-out",
         starter_module="engine.pr04_fenced_lease_lock.starter",
         grader_module="engine.pr04_fenced_lease_lock.grader",
@@ -118,10 +143,13 @@ PRIVATE_SCENARIO_PACK = PrivateScenarioPackProvider(
     canonical_fix_predicate="spec_complete_fenced_lease",
     crash_restart_schedule="withheld_partition_restart",
     has_resource_or_integrity_breach=_has_resource_or_integrity_breach,
-    target_symbols=("LeaseManager",),
+    target_symbols=("LearnerLeaseManager", "LeaseManager"),
     format_schedule_telemetry=_format_schedule_telemetry,
     derive_seed_config=None,
     starter_shims=("store_client", "transport"),
+    cheat_scan_tokens=_CHEAT_SCAN_TOKENS,
+    redaction_tokens=_REDACTION_TOKENS,
+    fix_class_selector="engine.sandbox.guest_pr04_runner:_select_lease_manager_cls",
 )
 
 __all__ = ["PRIVATE_SCENARIO_PACK"]

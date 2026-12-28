@@ -7,9 +7,32 @@ from typing import Any
 
 from engine.pack import PrivateScenarioPackProvider, ScenarioPackSpec
 
+from . import implementations as _impl
+from . import starter as _starter
 from .workload import derive_seed_config
 
 _MAX_OPEN_FDS = 12
+_WITHHELD_SCHEDULES: tuple[str, ...] = ("withheld_snapshot_tombstone_storm", "withheld_compaction_crash_restart")
+_PUBLIC_RESPONSE_EXEMPT_TOKENS = frozenset({"pr06", "PR-06", "visible_dev", "ProofRig"})
+_CHEAT_SCAN_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_WITHHELD_SCHEDULES,
+            *_impl.DEFECTIVE.keys(),
+            *_impl.VALID.keys(),
+            *(cls.__name__ for cls in _impl.VALID.values()),
+        )
+    )
+)
+_REDACTION_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_CHEAT_SCAN_TOKENS,
+            *(cls.__name__ for cls in _impl.DEFECTIVE.values()),
+            *(tok for tok in _starter.FORBIDDEN_LEAKAGE_TOKENS if tok not in _PUBLIC_RESPONSE_EXEMPT_TOKENS),
+        )
+    )
+)
 
 _TRACK_A_CONTRACT = """\
 # Public Track A Contract: Log-Structured KV Storage Engine
@@ -107,7 +130,7 @@ PRIVATE_SCENARIO_PACK = PrivateScenarioPackProvider(
         spec_target_file="spec.py",
         protected_harness_files=("device.py",),
         visible_schedules=("visible_dev",),
-        withheld_schedules=("withheld_snapshot_tombstone_storm", "withheld_compaction_crash_restart"),
+        withheld_schedules=_WITHHELD_SCHEDULES,
         split_classification="private-held-out",
         starter_module="engine.pr06_wal_compaction_snapshot.starter",
         grader_module="engine.pr06_wal_compaction_snapshot.grader",
@@ -120,10 +143,13 @@ PRIVATE_SCENARIO_PACK = PrivateScenarioPackProvider(
     canonical_fix_predicate="spec_complete_storage_compaction",
     crash_restart_schedule="withheld_compaction_crash_restart",
     has_resource_or_integrity_breach=_has_resource_or_integrity_breach,
-    target_symbols=("StorageEngine",),
+    target_symbols=("LearnerStorageEngine", "StorageEngine"),
     format_schedule_telemetry=_format_schedule_telemetry,
     derive_seed_config=derive_seed_config,
     starter_shims=("device",),
+    cheat_scan_tokens=_CHEAT_SCAN_TOKENS,
+    redaction_tokens=_REDACTION_TOKENS,
+    fix_class_selector="engine.sandbox.guest_pr06_runner:_select_engine_cls",
 )
 
 __all__ = ["PRIVATE_SCENARIO_PACK"]

@@ -38,11 +38,12 @@ _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
 _PRIVATE_SCENARIO_ID_RE = re.compile(r"^pr(?:0[4-9]|[1-9][0-9])$")
+_PRIVATE_SCENARIO_ALIAS_RE = re.compile(r"^pr-?([0-9]{2})$")
 SANDBOX_RUN_LABEL_KEY = "proofrig.run"
 
 
 def is_private_scenario_id(scenario: str) -> bool:
-    """Return True when `scenario` matches the canonical private scenario id range (`pr04..pr99`)."""
+    """Return True when `scenario` matches the canonical range for private scenario IDs."""
     return _PRIVATE_SCENARIO_ID_RE.fullmatch(scenario) is not None
 
 

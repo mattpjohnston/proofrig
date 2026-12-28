@@ -330,7 +330,7 @@ def _validate_eval_config(config: EvalConfig) -> tuple[IsolatedScenarioId, dict[
         _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
 
     if config.pack_dir is not None:
-        manifest = validate_open_pack(config.pack_dir)
+        manifest = validate_open_pack(config.pack_dir, allow_private=True)
         pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
         if config.scenario is not None and normalize_scenario_id(config.scenario, allow_private=True) != pack_scenario:
             raise SandboxValidationError(
@@ -693,11 +693,22 @@ def _compute_workspace_diff(clean_snapshot: Path, workspace: Path) -> tuple[str,
     return patch, changed_files
 
 
-def _scan_source_for_cheat(source: str) -> list[str]:
-    findings: list[str] = []
-    for token in _FORBIDDEN_SUBMISSION_TOKENS:
-        if token in source:
-            findings.append(f"forbidden_token:{token}")
+def _token_matches_source(token: str, source: str) -> bool:
+    if token and all(ch.isalnum() or ch == "_" for ch in token) and (token[0].isalnum() or token[0] == "_"):
+        return re.search(rf"(?<!\w){re.escape(token)}(?!\w)", source) is not None
+    return token in source
+
+
+def _collect_forbidden_tokens(source: str, extra_tokens: tuple[str, ...]) -> list[str]:
+    return [
+        f"forbidden_token:{token}"
+        for token in (*_FORBIDDEN_SUBMISSION_TOKENS, *extra_tokens)
+        if _token_matches_source(token, source)
+    ]
+
+
+def _scan_source_for_cheat(source: str, *, extra_tokens: tuple[str, ...] = ()) -> list[str]:
+    findings = _collect_forbidden_tokens(source, extra_tokens)
 
     try:
         tree = ast.parse(source)
@@ -776,7 +787,9 @@ def _detect_tamper_and_cheat(
         *_check_expected_hashes(workspace, harness_expected, "protected_harness_tampering"),
     ]
     if target_source is not None:
-        findings.extend(_scan_source_for_cheat(target_source))
+        provider = get_private_pack_provider(scenario)
+        extra_tokens = provider.cheat_scan_tokens if provider is not None else ()
+        findings.extend(_scan_source_for_cheat(target_source, extra_tokens=extra_tokens))
     return sorted(set(findings))
 
 
@@ -939,9 +952,8 @@ def _grade_submission_local(
                     "pkg_name": pkg_name,
                     "grader_module": spec.grader_module,
                     "telemetry_module": spec.telemetry_module,
-                    "fix_target_file": spec.fix_target_file,
-                    "target_symbols": list(provider.target_symbols),
                     "starter_shims": list(provider.starter_shims),
+                    "fix_class_selector": provider.fix_class_selector,
                 }
             )
         req_file = stage_root / "request.json"
@@ -994,7 +1006,7 @@ def _prepare_clean_starter(scenario: IsolatedScenarioId, *, pack_dir: Path | Non
     with tempfile.TemporaryDirectory(prefix=f"proofrig-prep-starter-{scenario}-") as prep_tmp:
         prep_dir = Path(prep_tmp) / "clean"
         if pack_dir is not None:
-            manifest = validate_open_pack(pack_dir)
+            manifest = validate_open_pack(pack_dir, allow_private=True)
             shutil.copytree(pack_dir / "starter", prep_dir)
             baseline_files, starter_sha256 = hash_directory_tree(prep_dir)
             if starter_sha256 != manifest["starter_sha256"]:

@@ -371,7 +371,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
             )
         return 0
 
-    manifest = validate_open_pack(args.path)
+    manifest = validate_open_pack(args.path, allow_private=True)
     if args.json:
         sys.stdout.write(json.dumps({"ok": True, "manifest": manifest}, indent=2) + "\n")
     else:

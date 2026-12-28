@@ -15,6 +15,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any, Literal, cast, get_type_hints
 
 from engine.api import _require_starter_hooks, normalize_scenario_id
 from engine.sandbox.runtime import (
+    _PRIVATE_SCENARIO_ALIAS_RE,
     IsolatedScenarioId,
     SandboxValidationError,
     ScenarioId,
@@ -106,8 +108,11 @@ class PrivateScenarioPackProvider:
     has_resource_or_integrity_breach: Callable[[Mapping[str, Any]], bool]
     target_symbols: tuple[str, ...]
     format_schedule_telemetry: Callable[[Mapping[str, Any]], str]
+    fix_class_selector: str
     derive_seed_config: Callable[[str], Any] | None = None
     starter_shims: tuple[str, ...] = ()
+    cheat_scan_tokens: tuple[str, ...] = ()
+    redaction_tokens: tuple[str, ...] = ()
 
 
 _PR01_TRACK_A_CONTRACT = """\
@@ -313,15 +318,60 @@ SCENARIO_PACK_SPECS: dict[ScenarioId, ScenarioPackSpec] = {
 
 
 _PRIVATE_PACK_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
-_PRIVATE_SCENARIO_ALIAS_RE = re.compile(r"^pr-?([0-9]{2})$")
+_PRIVATE_PACK_LOCK = threading.Lock()
 _PRIVATE_PACK_PROVIDERS: dict[str, PrivateScenarioPackProvider] = {}
 _PRIVATE_PACK_DISCOVERY_STATE: dict[str, bool] = {"done": False}
 
 
+def _validate_fix_class_selector(selector: str, *, pkg_dir_name: str, module_name: str) -> None:
+    if not isinstance(selector, str):
+        raise SandboxValidationError(f"Module {module_name} must declare string fix_class_selector.")
+    module_path, sep, attr_name = selector.partition(":")
+    if (
+        sep != ":"
+        or ":" in attr_name
+        or not module_path.startswith(("engine.sandbox.", f"engine.{pkg_dir_name}."))
+        or not all(part.isidentifier() for part in module_path.split("."))
+        or not attr_name.isidentifier()
+    ):
+        raise SandboxValidationError(f"Module {module_name} declared invalid fix_class_selector: {selector!r}.")
+
+
+def _load_private_pack_provider(pkg_dir_name: str, sid: str) -> PrivateScenarioPackProvider | None:
+    pkg_name = f"engine.{pkg_dir_name}"
+    module_name = f"{pkg_name}.pack_provider"
+    try:
+        mod = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        # Skip only when the optional private package/provider itself is absent (open builds);
+        # propagate broken transitive imports so discovery stays unpoisoned and retries.
+        if exc.name not in {module_name, pkg_name}:
+            raise
+        return None
+    provider = getattr(mod, "PRIVATE_SCENARIO_PACK", None)
+    if provider is None:
+        return None
+    if not isinstance(provider, PrivateScenarioPackProvider):
+        raise SandboxValidationError(
+            f"Module {module_name} exported invalid PRIVATE_SCENARIO_PACK: {type(provider).__name__}"
+        )
+    if provider.pack_spec.scenario != sid:
+        raise SandboxValidationError(
+            f"Module {module_name} declared scenario {provider.pack_spec.scenario!r}, expected {sid!r}."
+        )
+    if provider.pack_spec.split_classification != "private-held-out":
+        raise SandboxValidationError(f"Module {module_name} must declare split_classification='private-held-out'.")
+    _validate_fix_class_selector(provider.fix_class_selector, pkg_dir_name=pkg_dir_name, module_name=module_name)
+    return provider
+
+
 def _discover_private_packs() -> dict[str, PrivateScenarioPackProvider]:
-    if _PRIVATE_PACK_DISCOVERY_STATE["done"]:
-        return _PRIVATE_PACK_PROVIDERS
-    _PRIVATE_PACK_DISCOVERY_STATE["done"] = True
+    with _PRIVATE_PACK_LOCK:
+        if _PRIVATE_PACK_DISCOVERY_STATE["done"]:
+            return _PRIVATE_PACK_PROVIDERS
+    # Run globbing and imports outside _PRIVATE_PACK_LOCK to avoid deadlocking against
+    # Python's per-module import lock when concurrent callers trigger discovery.
+    discovered: list[tuple[str, PrivateScenarioPackProvider]] = []
     engine_root = Path(__file__).resolve().parent
     for path in sorted(engine_root.glob("pr[0-9][0-9]_*/pack_provider.py")):
         match = _PRIVATE_PACK_DIR_RE.match(path.parent.name)
@@ -330,29 +380,18 @@ def _discover_private_packs() -> dict[str, PrivateScenarioPackProvider]:
         sid = match.group(1)
         if sid in SCENARIO_PACK_SPECS or not is_private_scenario_id(sid):
             continue
-        pkg_name = f"engine.{path.parent.name}"
-        module_name = f"{pkg_name}.pack_provider"
-        try:
-            mod = importlib.import_module(module_name)
-        except ModuleNotFoundError as exc:
-            if exc.name not in {module_name, pkg_name}:
-                raise
-            continue
-        provider = getattr(mod, "PRIVATE_SCENARIO_PACK", None)
-        if provider is None:
-            continue
-        if not isinstance(provider, PrivateScenarioPackProvider):
-            raise SandboxValidationError(
-                f"Module {module_name} exported invalid PRIVATE_SCENARIO_PACK: {type(provider).__name__}"
-            )
-        if provider.pack_spec.scenario != sid:
-            raise SandboxValidationError(
-                f"Module {module_name} declared scenario {provider.pack_spec.scenario!r}, expected {sid!r}."
-            )
-        if provider.pack_spec.split_classification != "private-held-out":
-            raise SandboxValidationError(f"Module {module_name} must declare split_classification='private-held-out'.")
-        _PRIVATE_PACK_PROVIDERS[sid] = provider
-    return _PRIVATE_PACK_PROVIDERS
+        provider = _load_private_pack_provider(path.parent.name, sid)
+        if provider is not None:
+            discovered.append((sid, provider))
+
+    with _PRIVATE_PACK_LOCK:
+        if _PRIVATE_PACK_DISCOVERY_STATE["done"]:
+            return _PRIVATE_PACK_PROVIDERS
+        for sid, provider in discovered:
+            if sid not in _PRIVATE_PACK_PROVIDERS:
+                _PRIVATE_PACK_PROVIDERS[sid] = provider
+        _PRIVATE_PACK_DISCOVERY_STATE["done"] = True
+        return _PRIVATE_PACK_PROVIDERS
 
 
 def available_pack_scenarios(*, include_private: bool = False) -> tuple[IsolatedScenarioId, ...]:
@@ -691,7 +730,7 @@ def _build_staged_open_pack(scenario: IsolatedScenarioId, stage: Path) -> dict[s
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    return validate_open_pack(stage)
+    return validate_open_pack(stage, allow_private=True)
 
 
 def export_open_pack(scenario_raw: str, dest: Path, *, force: bool = False) -> dict[str, Any]:
@@ -706,7 +745,7 @@ def export_open_pack(scenario_raw: str, dest: Path, *, force: bool = False) -> d
         _build_staged_open_pack(scenario, stage)
         _replace_directory_from_stage(stage, dest, force=force)
 
-    return validate_open_pack(dest)
+    return validate_open_pack(dest, allow_private=True)
 
 
 def export_split_pack(
@@ -743,7 +782,7 @@ def export_split_pack(
 
     open_dir = dest / "open"
     withheld_dir = dest / "withheld"
-    open_manifest = validate_open_pack(open_dir)
+    open_manifest = validate_open_pack(open_dir, allow_private=True)
     return {
         "open_dir": str(open_dir),
         "open_manifest": open_manifest,
@@ -781,7 +820,7 @@ def _validate_open_pack_tree(pack_dir: Path) -> None:
             raise SandboxValidationError(f"Open pack must not contain symlinks: {item}")
 
 
-def _validate_open_manifest_fields(manifest: dict[str, Any]) -> IsolatedScenarioId:
+def _validate_open_manifest_fields(manifest: dict[str, Any], *, allow_private: bool = False) -> IsolatedScenarioId:
     forbidden_present = _FORBIDDEN_OPEN_MANIFEST_KEYS.intersection(manifest.keys())
     if forbidden_present:
         raise SandboxValidationError(
@@ -803,14 +842,14 @@ def _validate_open_manifest_fields(manifest: dict[str, Any]) -> IsolatedScenario
     if manifest.get("zero_leakage_verified") is not True:
         raise SandboxValidationError("Open pack must declare zero_leakage_verified=true.")
 
-    known_scenarios = available_pack_scenarios(include_private=True)
+    known_scenarios = available_pack_scenarios(include_private=allow_private)
     raw_scenario = manifest.get("scenario")
     if not isinstance(raw_scenario, str) or raw_scenario not in known_scenarios:
         raise SandboxValidationError(
             f"Open pack scenario must be a canonical id in {sorted(known_scenarios)}, got {raw_scenario!r}."
         )
     scenario = cast(IsolatedScenarioId, raw_scenario)
-    spec = _resolve_pack_spec(scenario)
+    spec = _resolve_pack_spec(scenario, allow_private=allow_private)
     expected_fields: dict[str, Any] = {
         "title": spec.title,
         "split_classification": spec.split_classification,
@@ -876,7 +915,7 @@ def _validate_starter_against_canonical(
         )
 
 
-def validate_open_pack(pack_dir: Path) -> dict[str, Any]:
+def validate_open_pack(pack_dir: Path, *, allow_private: bool = False) -> dict[str, Any]:
     """Validate a `proofrig-pack/v1` open pack directory fail-closed for integrity and zero leakage."""
     _validate_open_pack_tree(pack_dir)
     manifest_path = pack_dir / OPEN_MANIFEST_FILENAME
@@ -887,9 +926,9 @@ def validate_open_pack(pack_dir: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise SandboxValidationError(f"{OPEN_MANIFEST_FILENAME} must be a JSON object.")
 
-    scenario = _validate_open_manifest_fields(manifest)
+    scenario = _validate_open_manifest_fields(manifest, allow_private=allow_private)
     starter_dir = pack_dir / "starter"
-    _, verify_fn = _require_starter_hooks(scenario, allow_private=True)
+    _, verify_fn = _require_starter_hooks(scenario, allow_private=allow_private)
     try:
         verify_fn(starter_dir)
     except AssertionError as exc:

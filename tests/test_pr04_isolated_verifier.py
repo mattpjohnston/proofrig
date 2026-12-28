@@ -6,6 +6,7 @@ import ast
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from engine.pr04_fenced_lease_lock import implementations as pr04_impl
 from engine.pr04_fenced_lease_lock import isolated_verifier as pr04_iso
@@ -1094,17 +1096,31 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
 class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
     """Real offline Podman end-to-end tests for PR-04 Track B and Track A isolation."""
 
+    def setUp(self) -> None:
+        self._run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID", "").strip()
+        if not self._run_id:
+            self._run_id = f"pr04-test-{secrets.token_hex(6)}"
+            self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": self._run_id}))
+
     def tearDown(self) -> None:
         runtime_name, runtime_bin = detect_runtime("auto")
         if runtime_name != "podman":
             return
         proc = subprocess.run(
-            [runtime_bin, "ps", "-a", "--filter", "name=proofrig-iso-pr04", "--format", "{{.Names}}"],
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={self._run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert not proc.stdout.strip(), f"Lingering PR-04 containers: {proc.stdout}"
+        assert not proc.stdout.strip(), f"Lingering PR-04 containers for {self._run_id}: {proc.stdout}"
 
     def test_track_b_out_of_container_valid_ablation_and_adversarial(self) -> None:
         cfg = SandboxConfig(timeout_sec=45.0)

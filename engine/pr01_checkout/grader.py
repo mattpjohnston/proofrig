@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import random
-import secrets
 import tempfile
 import time
 import urllib.error
@@ -15,6 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from engine.spec_grading import MutationGradeReport
+from engine.spec_grading import grade_spec_across_mutants as _grade_spec_across_mutants
 
 from .db import BoundedSqlitePool, DbFaultConfig
 from .implementations import (
@@ -69,19 +71,6 @@ class GradedRun:
     impl_name: str
     expected_safe: bool
     telemetry: ObservableTelemetry
-
-
-@dataclass(frozen=True)
-class MutationGradeReport:
-    spec_name: str
-    passed: bool
-    defects_caught: int
-    defects_total: int
-    valid_accepted: int
-    valid_total: int
-    false_approvals: tuple[str, ...]
-    false_rejections: tuple[str, ...]
-    consistent: bool = True
 
 
 def make_visible_schedule() -> WorkloadSchedule:
@@ -454,63 +443,7 @@ def grade_spec_across_mutants(
     rng: random.Random | None = None,
 ) -> MutationGradeReport:
     """Evaluate every (impl, schedule) pair twice in shuffled order without short-circuiting."""
-    base_items: list[tuple[str, GradedRun]] = [
-        (impl_name, run) for impl_name, runs in runs_by_impl.items() for run in runs
-    ]
-    eval_items = base_items + base_items
-    shuffler = rng if rng is not None else secrets.SystemRandom()
-    shuffler.shuffle(eval_items)
-
-    verdicts_by_impl: dict[str, list[bool]] = {impl_name: [] for impl_name in runs_by_impl}
-    seen_verdicts: dict[ObservableTelemetry, bool] = {}
-    consistent = True
-    for impl_name, run in eval_items:
-        # Pass strictly leak-free telemetry (zero impl_name / expected_safe).
-        raw_verdict = spec_fn(run.telemetry)
-        if not isinstance(raw_verdict, bool):
-            raise TypeError(f"Spec must return bool, got {type(raw_verdict).__name__}")
-        accepted = raw_verdict
-        verdicts_by_impl[impl_name].append(accepted)
-        prev = seen_verdicts.get(run.telemetry)
-        if prev is None:
-            seen_verdicts[run.telemetry] = accepted
-        elif prev != accepted:
-            consistent = False
-
-    false_approvals: list[str] = []
-    false_rejections: list[str] = []
-    defects_caught = 0
-    defects_total = 0
-    valid_accepted = 0
-    valid_total = 0
-
-    for impl_name, runs in runs_by_impl.items():
-        expected_safe = runs[0].expected_safe
-        spec_approves = all(verdicts_by_impl[impl_name])
-        if expected_safe:
-            valid_total += 1
-            if spec_approves:
-                valid_accepted += 1
-            else:
-                false_rejections.append(impl_name)
-        else:
-            defects_total += 1
-            if not spec_approves:
-                defects_caught += 1
-            else:
-                false_approvals.append(impl_name)
-
-    return MutationGradeReport(
-        spec_name=spec_name,
-        passed=consistent and (not false_approvals) and (not false_rejections),
-        defects_caught=defects_caught,
-        defects_total=defects_total,
-        valid_accepted=valid_accepted,
-        valid_total=valid_total,
-        false_approvals=tuple(false_approvals),
-        false_rejections=tuple(false_rejections),
-        consistent=consistent,
-    )
+    return _grade_spec_across_mutants(spec_name, spec_fn, runs_by_impl, rng=rng)
 
 
 def _workload_priority(service_cls: type[CheckoutService], schedule: WorkloadSchedule | None) -> int:

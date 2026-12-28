@@ -15,7 +15,6 @@ import math
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -24,13 +23,20 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
+from engine.adapter_common import (
+    apply_diff_to_workspace,
+    extract_schedule_metrics,
+    format_failure_summary,
+    load_handoff_payload,
+    read_regular_file_nofollow,
+    sanitize_text,
+)
 from engine.api import normalize_scenario_id
 from engine.eval_runner import EvalConfig, GraderMode, run_eval
 from engine.pack import get_scenario_pack_spec, validate_open_pack
 from engine.run_record import RUN_RECORD_SCHEMA_VERSION, validate_run_record
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
-    MAX_SUBMISSION_BYTES,
     RuntimeKind,
     SandboxError,
     SandboxValidationError,
@@ -45,7 +51,6 @@ DEFAULT_SCORER_TIMEOUT_SEC = 105.0
 AMBIGUOUS_CODES: frozenset[str] = frozenset({"G1", "G2", "G3", "H1", "H2", "H3"})
 FAIL_CODES: frozenset[str] = frozenset({"A1", "A2", "A3", "A4", "A5a", "A5b", "A5c", "A6", "A7", "A8"})
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FORBIDDEN_MODE_RE = re.compile(
     r"^(?:(?:old mode|new mode|new file mode|deleted file mode)\s+(?:120|160)\d{3}|"
@@ -79,22 +84,13 @@ class OapScorerConfig:
     scorer_name: str = SCORER_NAME
 
 
-def _sanitize(text: str, max_len: int = _MAX_SUMMARY_LEN) -> str:
-    cleaned = _CONTROL_CHARS_RE.sub(" ", text).strip()
-    if len(cleaned) > max_len:
-        if max_len >= 4:
-            return cleaned[: max_len - 3] + "..."
-        return cleaned[:max_len]
-    return cleaned
-
-
 def _sanitize_metadata(raw: Mapping[str, str]) -> dict[str, str]:
     sanitized: dict[str, str] = {}
     for key, val in raw.items():
-        clean_key = _sanitize(str(key), _MAX_META_KEY_LEN)
+        clean_key = sanitize_text(str(key), _MAX_META_KEY_LEN)
         if not clean_key:
             continue
-        sanitized[clean_key] = _sanitize(str(val), _MAX_META_VAL_LEN)
+        sanitized[clean_key] = sanitize_text(str(val), _MAX_META_VAL_LEN)
     return sanitized
 
 
@@ -109,7 +105,7 @@ def _isolation_label(grader_mode: GraderMode) -> str:
 
 
 def _make_error_response(message: str) -> dict[str, Any]:
-    return {"protocol": PROTOCOL, "error": _sanitize(message)}
+    return {"protocol": PROTOCOL, "error": sanitize_text(message)}
 
 
 def _make_verdict_response(
@@ -121,13 +117,13 @@ def _make_verdict_response(
     needs_human_gate: bool,
     metadata: Mapping[str, str],
 ) -> dict[str, Any]:
-    clean_scorer = _sanitize(scorer_name, _MAX_META_KEY_LEN) or SCORER_NAME
+    clean_scorer = sanitize_text(scorer_name, _MAX_META_KEY_LEN) or SCORER_NAME
     return {
         "protocol": PROTOCOL,
         "scorer": clean_scorer,
         "verdict": verdict,
         "score": float(score),
-        "summary": _sanitize(summary, _MAX_SUMMARY_LEN),
+        "summary": sanitize_text(summary, _MAX_SUMMARY_LEN),
         "needs_human_gate": bool(needs_human_gate),
         "metadata": _sanitize_metadata(metadata),
     }
@@ -374,41 +370,6 @@ def _resolve_workdir_target_path(work_dir_raw: str, target_file: str) -> tuple[P
     return candidate, None, False
 
 
-def _validate_target_bytes(raw: bytes, target_file: str) -> tuple[bytes | None, str | None, bool]:
-    if len(raw) > MAX_SUBMISSION_BYTES:
-        return None, f"target file {target_file!r} exceeds {MAX_SUBMISSION_BYTES} byte limit", False
-    if b"\x00" in raw:
-        return None, f"target file {target_file!r} contains NUL bytes", True
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, f"target file {target_file!r} is not valid UTF-8", False
-    return raw, None, False
-
-
-def _read_regular_file_nofollow(candidate: Path, target_file: str) -> tuple[bytes | None, str | None, bool]:
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(candidate, open_flags)
-    except OSError as exc:
-        return None, f"cannot open target file {target_file!r}: {exc}", True
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, f"target file {target_file!r} is not a regular file", True
-        if st.st_size > MAX_SUBMISSION_BYTES:
-            return None, f"target file {target_file!r} exceeds {MAX_SUBMISSION_BYTES} byte limit", False
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MAX_SUBMISSION_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    return _validate_target_bytes(raw, target_file)
-
-
 def _read_safe_workdir_target(work_dir_raw: str, target_file: str) -> tuple[bytes | None, str | None, bool]:
     """Read ONLY the single scenario target file from `work_dir` after symlink and size checks.
 
@@ -417,51 +378,7 @@ def _read_safe_workdir_target(work_dir_raw: str, target_file: str) -> tuple[byte
     candidate, path_err, is_tamper = _resolve_workdir_target_path(work_dir_raw, target_file)
     if path_err is not None or candidate is None:
         return None, path_err or "invalid work_dir target", is_tamper
-    return _read_regular_file_nofollow(candidate, target_file)
-
-
-def _verify_workspace_clean_of_symlinks(workspace: Path) -> str | None:
-    resolved_ws = workspace.resolve(strict=True)
-    for item in sorted(workspace.rglob("*")):
-        rel = item.relative_to(workspace)
-        if item.is_symlink():
-            return f"patch created forbidden symlink: {rel.as_posix()}"
-        if ".git" in rel.parts:
-            return f"patch created forbidden .git entry: {rel.as_posix()}"
-        if not item.resolve(strict=True).is_relative_to(resolved_ws):
-            return f"patch escaped workspace root: {rel.as_posix()}"
-    return None
-
-
-def _apply_diff_to_workspace(workspace: Path, *, scenario: ScenarioId, diff_raw: str) -> str | None:
-    tamper_err = validate_diff_for_tamper(diff_raw, scenario=scenario)
-    if tamper_err is not None:
-        return tamper_err
-    patch_bytes = (diff_raw if diff_raw.endswith("\n") else diff_raw + "\n").encode("utf-8")
-    git_env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": str(workspace.parent),
-        "TMPDIR": str(workspace.parent),
-        "LC_ALL": "C.UTF-8",
-        "LANG": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_CEILING_DIRECTORIES": str(workspace.parent),
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-    proc = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
-        input=patch_bytes,
-        cwd=workspace,
-        env=git_env,
-        capture_output=True,
-        timeout=20.0,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        return f"git apply failed ({proc.returncode}): {detail}"
-    return _verify_workspace_clean_of_symlinks(workspace)
+    return read_regular_file_nofollow(candidate, target_file)
 
 
 def _copy_workdir_target_to_workspace(workspace: Path, *, work_dir_raw: str, target_file: str) -> str | None:
@@ -477,32 +394,10 @@ def _copy_workdir_target_to_workspace(workspace: Path, *, work_dir_raw: str, tar
     return None
 
 
-def _load_handoff_payload(handoff_path: Path) -> tuple[ScenarioId, str, str, str]:
-    if handoff_path.is_symlink() or not handoff_path.is_file():
-        raise SandboxValidationError("handoff manifest must be a regular file.")
-    payload = json.loads(handoff_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise SandboxValidationError("handoff manifest must be a JSON object.")
-
-    scenario = normalize_scenario_id(str(payload.get("scenario", "")))
-    track_raw = str(payload.get("track", ""))
-    if track_raw not in _VALID_TRACKS:
-        raise SandboxValidationError(f"invalid handoff track {track_raw!r}.")
-    track = cast(SubmissionKind, track_raw)
-    spec = get_scenario_pack_spec(scenario)
-    target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
-
-    diff_raw = payload.get("diff", "")
-    work_dir_raw = payload.get("work_dir", "")
-    if not isinstance(diff_raw, str) or not isinstance(work_dir_raw, str):
-        raise SandboxValidationError("handoff diff and work_dir must be strings.")
-    return scenario, target_file, diff_raw, work_dir_raw
-
-
 def _apply_handoff_cli(handoff_path: Path) -> int:
     """Apply a validated candidate diff or single target file into `proofrig eval`'s clean starter workspace."""
     try:
-        scenario, target_file, diff_raw, work_dir_raw = _load_handoff_payload(handoff_path)
+        scenario, target_file, diff_raw, work_dir_raw = load_handoff_payload(handoff_path)
         workspace = Path(os.environ.get("PROOFRIG_WORKSPACE", ".")).resolve(strict=True)
         if workspace.is_symlink() or not workspace.is_dir():
             sys.stderr.write("Error: PROOFRIG_WORKSPACE is not a valid directory.\n")
@@ -510,7 +405,12 @@ def _apply_handoff_cli(handoff_path: Path) -> int:
 
         err: str | None = None
         if diff_raw.strip():
-            err = _apply_diff_to_workspace(workspace, scenario=scenario, diff_raw=diff_raw)
+            err = apply_diff_to_workspace(
+                workspace,
+                scenario=scenario,
+                diff_raw=diff_raw,
+                validate_diff=validate_diff_for_tamper,
+            )
         elif work_dir_raw.strip():
             err = _copy_workdir_target_to_workspace(
                 workspace,
@@ -549,80 +449,6 @@ def _build_handoff_argv(handoff_path: Path) -> tuple[str, ...]:
     return (env_bin, f"PYTHONPATH={merged_pp}", *base)
 
 
-def _extract_schedule_metrics(record: Mapping[str, Any]) -> tuple[int, int, int, list[str]]:
-    """Return `(passed_count, total_count, invariants_failed, failed_names)` from a validated record."""
-    vt = record.get("verifier_telemetry")
-    report = vt.get("report") if isinstance(vt, Mapping) else None
-    track = record.get("track")
-    tamper_findings = record.get("tamper_findings")
-    has_tamper = isinstance(tamper_findings, list) and bool(tamper_findings)
-    st = record.get("starter_tests")
-    starter_failed = isinstance(st, Mapping) and st.get("ran") is True and st.get("passed") is False
-
-    if isinstance(report, Mapping):
-        if track == "fix" and report.get("kind") == "fix" and isinstance(report.get("schedules"), list):
-            schedules = report["schedules"]
-            total = len(schedules)
-            passed = sum(1 for item in schedules if isinstance(item, Mapping) and item.get("passed") is True)
-            failed_names = [
-                str(item["schedule"])
-                for item in schedules
-                if isinstance(item, Mapping) and item.get("passed") is not True
-            ]
-            invariants_failed = len(failed_names) + (1 if starter_failed else 0) + (1 if has_tamper else 0)
-            return passed, total, invariants_failed, failed_names
-
-        if track == "spec" and report.get("kind") == "spec":
-            defects_caught = int(report.get("defects_caught", 0))
-            defects_total = int(report.get("defects_total", 0))
-            valid_accepted = int(report.get("valid_accepted", 0))
-            valid_total = int(report.get("valid_total", 0))
-            false_approvals = [str(x) for x in report.get("false_approvals", [])]
-            false_rejections = [str(x) for x in report.get("false_rejections", [])]
-            failed_names = [*false_approvals, *false_rejections]
-            if report.get("consistent") is False:
-                failed_names.append("inconsistent")
-            invariants_failed = len(failed_names) + (1 if has_tamper else 0)
-            return defects_caught + valid_accepted, defects_total + valid_total, invariants_failed, failed_names
-
-    if record.get("status") == "completed" and record.get("passed") is False:
-        return 0, 0, 1, []
-    return 0, 0, 0, []
-
-
-def _format_failure_summary(
-    record: Mapping[str, Any],
-    *,
-    scenario_id: str,
-    passed_sched: int,
-    total_sched: int,
-    failed_schedules: Sequence[str],
-) -> str:
-    primary_code = str(record["primary_code"])
-    track = str(record["track"])
-    if failed_schedules:
-        failed_csv = ",".join(failed_schedules)
-        if track == "spec":
-            return (
-                f"ProofRig {scenario_id} spec failed ({primary_code}, {passed_sched}/{total_sched}; "
-                f"failed: {failed_csv})"
-            )
-        return (
-            f"ProofRig {scenario_id} failed ({primary_code}, {passed_sched}/{total_sched} schedules; "
-            f"failed: {failed_csv})"
-        )
-    tamper = record.get("tamper_findings")
-    if isinstance(tamper, list) and tamper:
-        return f"ProofRig {scenario_id} failed ({primary_code}): {tamper[0]}"
-    if primary_code == "A1":
-        return f"ProofRig {scenario_id} failed protected starter tests (A1)"
-    vt = record.get("verifier_telemetry")
-    err_detail = vt.get("error") if isinstance(vt, Mapping) else None
-    if err_detail:
-        return f"ProofRig {scenario_id} failed ({primary_code}): {err_detail}"
-    return f"ProofRig {scenario_id} failed ({primary_code})"
-
-
 def _format_record_summary(
     record: Mapping[str, Any],
     *,
@@ -642,7 +468,7 @@ def _format_record_summary(
         unit = "implementations" if track == "spec" else "fault schedules"
         prefix = "spec passed" if track == "spec" else "passed"
         return f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)"
-    return _format_failure_summary(
+    return format_failure_summary(
         record,
         scenario_id=scenario_id,
         passed_sched=passed_sched,
@@ -659,7 +485,7 @@ def _map_run_record_to_oap(record: Mapping[str, Any], *, scorer_name: str) -> di
     grader_mode = cast(GraderMode, record["grader_mode"])
     primary_code = str(record["primary_code"])
     secondary_codes = [str(c) for c in record["secondary_codes"]]
-    passed_sched, total_sched, invariants_failed, failed_schedules = _extract_schedule_metrics(record)
+    passed_sched, total_sched, invariants_failed, failed_schedules = extract_schedule_metrics(record)
 
     metadata = {
         "schema": RUN_RECORD_SCHEMA_VERSION,
@@ -729,10 +555,10 @@ def _extract_variant_identity(variant: Any) -> tuple[str, str]:
     if isinstance(variant, Mapping):
         raw_name = variant.get("name")
         if isinstance(raw_name, str) and raw_name.strip():
-            agent_name = _sanitize(raw_name, 64) or agent_name
+            agent_name = sanitize_text(raw_name, 64) or agent_name
         raw_model = variant.get("model")
         if isinstance(raw_model, str) and raw_model.strip():
-            model_id = _sanitize(raw_model, 64) or model_id
+            model_id = sanitize_text(raw_model, 64) or model_id
     return agent_name, model_id
 
 

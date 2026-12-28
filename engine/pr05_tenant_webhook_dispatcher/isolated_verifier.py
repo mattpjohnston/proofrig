@@ -43,7 +43,7 @@ from engine.sandbox.isolated_verifier import (
     _is_finite_number,
     _launch_pr01_container,
     _LineTooLongError,
-    _managed_uds_relays,
+    _managed_uds_relays_in_tempdir,
     _merge_named_stderr_tails,
     _mkdir_chmod,
     _read_bounded_line,
@@ -66,6 +66,7 @@ from engine.sandbox.runtime import (
     detect_runtime,
     is_selinux_enforcing,
     new_submission_id,
+    oci_mount_tempdir,
     resolve_effective_image,
 )
 
@@ -1207,7 +1208,6 @@ def _run_pr05_phase_container(
     deadline: float,
     cancel_event: threading.Event | None,
 ) -> _Pr05PhaseResult:
-    sock_dir = _mkdir_chmod(phase_root / f"s-{phase_tag}", 0o755)
     ctl_dir = phase_root / f"c-{phase_tag}"
     client = EndpointClient(
         max_workers=16,
@@ -1219,13 +1219,15 @@ def _run_pr05_phase_container(
     endpoint = _HostEndpointServer(client)
     control = _HostControlChannel(endpoint.meta())
     cname = f"proofrig-iso-pr05-{phase_tag}-{secrets.token_hex(6)}"
-    mappings = (
-        (sock_dir / _CONTROL_SOCK_NAME, "127.0.0.1", control.port, None),
-        (sock_dir / _ENDPOINT_SOCK_NAME, "127.0.0.1", endpoint.port, None),
+    endpoints = (
+        (_CONTROL_SOCK_NAME, "127.0.0.1", control.port, None),
+        (_ENDPOINT_SOCK_NAME, "127.0.0.1", endpoint.port, None),
     )
     session: _GuestContainerSession | None = None
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr05_container_args(
                 runtime_bin,
                 container_name=cname,
@@ -1726,39 +1728,39 @@ def grade_pr05_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="p5i-", dir="/tmp"))
-    tmp_root.chmod(0o755)
-    try:
-        work_dir = tmp_root / "w"
-        stage_isolated_pr05_fix_bundle(work_dir, submission_source=validated_source)
+    with oci_mount_tempdir(prefix="p5i-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            work_dir = tmp_root / "w"
+            stage_isolated_pr05_fix_bundle(work_dir, submission_source=validated_source)
 
-        outcomes: list[_Pr05ScheduleOutcome] = []
-        for idx, sched in enumerate(pr05_workload.schedules()):
-            outcome = _run_pr05_schedule_isolated(
-                schedule=sched,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                phase_tag=f"p{idx}",
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
-            outcomes.append(outcome)
-            if (
-                outcome.timed_out
-                or outcome.cancelled
-                or outcome.error is not None
-                or outcome.image_missing
-                or outcome.telemetry is None
-            ):
-                break
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+            outcomes: list[_Pr05ScheduleOutcome] = []
+            for idx, sched in enumerate(pr05_workload.schedules()):
+                outcome = _run_pr05_schedule_isolated(
+                    schedule=sched,
+                    work_dir=work_dir,
+                    tmp_root=tmp_root,
+                    phase_tag=f"p{idx}",
+                    runtime_name=runtime_name,
+                    runtime_bin=runtime_bin,
+                    image=image,
+                    cfg=cfg,
+                    selinux_enforcing=selinux,
+                    run_id=run_id,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                outcomes.append(outcome)
+                if (
+                    outcome.timed_out
+                    or outcome.cancelled
+                    or outcome.error is not None
+                    or outcome.image_missing
+                    or outcome.telemetry is None
+                ):
+                    break
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     return _finalize_pr05_fix_result(
         outcomes=outcomes,

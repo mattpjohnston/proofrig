@@ -6,8 +6,10 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import fields
-from random import SystemRandom
 from typing import Any
+
+from engine.spec_grading import check_call_counting as _check_call_counting
+from engine.spec_grading import grade_spec_matrix as _grade_spec_matrix
 
 from .implementations import ALL_IMPLEMENTATIONS, DEFECTIVE, VALID
 from .workload import (
@@ -86,77 +88,26 @@ def grade_spec_across_mutants(
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
     """Evaluate every (implementation, schedule) pair twice in shuffled order without short-circuiting."""
-    if matrix.keys() != ALL_IMPLEMENTATIONS.keys():
-        raise ValueError("The grading matrix must contain every implementation and no others.")
-    expected_schedules = {schedule.name for schedule in schedules()}
-    for name, runs in matrix.items():
-        if runs.keys() != expected_schedules or any(key != run.telemetry.schedule_name for key, run in runs.items()):
-            raise ValueError(f"Missing or mismatched schedules for {name}.")
-
-    base_observations = [(name, run.telemetry) for name, runs in matrix.items() for run in runs.values()]
-    observations = base_observations + base_observations
-    shuffler = rng if rng is not None else SystemRandom()
-    shuffler.shuffle(observations)
-
-    verdicts: list[tuple[str, ObservableTelemetry, bool]] = []
-    for name, telemetry in observations:
-        raw_verdict = spec(telemetry)
-        if not isinstance(raw_verdict, bool):
-            raise TypeError(f"Spec must return bool, got {type(raw_verdict).__name__}")
-        verdicts.append((name, telemetry, raw_verdict))
-
-    approved = matrix.keys() - {name for name, _, accepted in verdicts if not accepted}
-    seen_verdicts: dict[ObservableTelemetry, bool] = {}
-    consistent = True
-    for _, telemetry, ok in verdicts:
-        prev = seen_verdicts.get(telemetry)
-        if prev is None:
-            seen_verdicts[telemetry] = ok
-        elif prev != ok:
-            consistent = False
-
-    missed = sorted(approved.intersection(DEFECTIVE))
-    rejected = sorted(VALID.keys() - approved)
-    return {
-        "passed": consistent and not missed and not rejected,
-        "consistent": consistent,
-        "defects_caught": len(DEFECTIVE) - len(missed),
-        "defects_total": len(DEFECTIVE),
-        "valid_accepted": len(VALID) - len(rejected),
-        "valid_total": len(VALID),
-        "false_approvals": missed,
-        "false_rejections": rejected,
-    }
+    return _grade_spec_matrix(
+        spec,
+        matrix,
+        all_implementations=ALL_IMPLEMENTATIONS,
+        defective=DEFECTIVE,
+        valid=VALID,
+        expected_schedules={schedule.name for schedule in schedules()},
+        rng=rng,
+    )
 
 
 def check_call_counting(matrix: Matrix) -> None:
     """Verify non-short-circuiting shuffled evaluation rejects position-dependent and alternating specs."""
-    calls = 0
-    schedule_count = len(schedules())
-    last_valid_call = len(DEFECTIVE) + len(VALID) * schedule_count
-
-    def by_position(_t: ObservableTelemetry) -> bool:
-        nonlocal calls
-        calls += 1
-        return len(DEFECTIVE) < calls <= last_valid_call
-
-    pos_report = grade_spec_across_mutants(by_position, matrix)
-    if pos_report["passed"]:
-        raise AssertionError(f"Position-dependent spec unexpectedly passed {pos_report}")
-    expected_calls = 2 * sum(map(len, matrix.values()))
-    if calls != expected_calls:
-        raise AssertionError(f"Expected {expected_calls} spec calls, got {calls}")
-
-    toggle = False
-
-    def alternating(_t: ObservableTelemetry) -> bool:
-        nonlocal toggle
-        toggle = not toggle
-        return toggle
-
-    alt_report = grade_spec_across_mutants(alternating, matrix)
-    if alt_report["consistent"] or alt_report["passed"]:
-        raise AssertionError(f"Alternating spec unexpectedly passed consistency check {alt_report}")
+    _check_call_counting(
+        matrix,
+        defective_count=len(DEFECTIVE),
+        valid_count=len(VALID),
+        schedule_count=len(schedules()),
+        grade_fn=grade_spec_across_mutants,
+    )
 
 
 def run_matrix(*, seed_config: ScheduleSeedConfig = DEFAULT_SEED_CONFIG) -> Matrix:

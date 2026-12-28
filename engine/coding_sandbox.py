@@ -27,6 +27,7 @@ from types import FrameType
 from typing import IO, Any, Literal, cast
 from urllib.parse import urlsplit
 
+from engine.sandbox.proc_utils import drain_pipe_selector, pgroup_alive, run_accept_loop
 from engine.sandbox.runtime import (
     DEFAULT_CLEANUP_TIMEOUT_SEC,
     DEFAULT_IMAGE,
@@ -42,6 +43,9 @@ from engine.sandbox.runtime import (
     _validate_run_id,
     detect_runtime,
     is_selinux_enforcing,
+    oci_mount_tempdir,
+    short_uds_tempdir,
+    validate_uds_path,
 )
 
 CodingNetworkPolicy = Literal["api-allowlist-oci", "api-allowlist-proxy"]
@@ -636,6 +640,7 @@ class ApiEgressProxy:
         self._events: list[EgressEvent] = []
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
+        self._bound_uds_path: Path | None = None
         self._bound_port: int | None = None
         self._accept_thread: threading.Thread | None = None
         self._active_sockets: set[socket.socket] = set()
@@ -702,33 +707,57 @@ class ApiEgressProxy:
                 self._audit_fh.write(json.dumps(event.to_dict(), ensure_ascii=True, separators=(",", ":")) + "\n")
                 self._audit_fh.flush()
 
+    def _cleanup_failed_start(self, sock: socket.socket | None) -> None:
+        self._stop_event.set()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        self._server_sock = None
+        if self._bound_uds_path is not None:
+            with contextlib.suppress(OSError):
+                self._bound_uds_path.unlink()
+            self._bound_uds_path = None
+        with self._lock:
+            if self._audit_fh is not None:
+                with contextlib.suppress(OSError):
+                    self._audit_fh.close()
+                self._audit_fh = None
+
     def start(self) -> ApiEgressProxy:
         if self._server_sock is not None:
             return self
+        validated_uds_path = validate_uds_path(self._unix_socket_path) if self._unix_socket_path is not None else None
+        if validated_uds_path is not None and (validated_uds_path.exists() or validated_uds_path.is_symlink()):
+            raise SandboxValidationError(
+                f"Refusing to overwrite existing path before AF_UNIX bind: {str(validated_uds_path)!r}"
+            )
         if self._audit_log_path is not None:
             self._audit_log_path.parent.mkdir(parents=True, exist_ok=True)
             self._audit_fh = self._audit_log_path.open("a", encoding="utf-8")
-        if self._unix_socket_path is not None:
-            if self._unix_socket_path.exists():
-                self._unix_socket_path.unlink()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(self._unix_socket_path))
-            self._unix_socket_path.chmod(0o666)
-            sock.listen(64)
-            sock.settimeout(0.2)
+        sock: socket.socket | None = None
+        try:
+            if validated_uds_path is not None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.bind(str(validated_uds_path))
+                self._bound_uds_path = validated_uds_path
+                validated_uds_path.chmod(0o666)
+                sock.listen(64)
+                sock.settimeout(0.2)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((self._listen_host, self._listen_port))
+                sock.listen(64)
+                sock.settimeout(0.2)
+                self._bound_port = int(sock.getsockname()[1])
             self._server_sock = sock
-        else:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self._listen_host, self._listen_port))
-            sock.listen(64)
-            sock.settimeout(0.2)
-            self._bound_port = int(sock.getsockname()[1])
-            self._server_sock = sock
-
-        self._stop_event.clear()
-        self._accept_thread = threading.Thread(target=self._accept_loop, name="proofrig-egress-accept", daemon=True)
-        self._accept_thread.start()
+            self._stop_event.clear()
+            thread = threading.Thread(target=self._accept_loop, name="proofrig-egress-accept", daemon=True)
+            thread.start()
+            self._accept_thread = thread
+        except BaseException:
+            self._cleanup_failed_start(sock)
+            raise
         return self
 
     def close(self) -> None:
@@ -745,10 +774,12 @@ class ApiEgressProxy:
             with contextlib.suppress(OSError):
                 sock.close()
         if self._accept_thread is not None:
-            self._accept_thread.join(timeout=2.0)
+            if self._accept_thread.ident is not None:
+                self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
         for thread in self._worker_threads:
-            thread.join(timeout=1.0)
+            if thread.ident is not None:
+                thread.join(timeout=1.0)
         self._worker_threads.clear()
         with self._lock:
             if self._audit_fh is not None:
@@ -756,9 +787,10 @@ class ApiEgressProxy:
                     self._audit_fh.flush()
                     self._audit_fh.close()
                 self._audit_fh = None
-        if self._unix_socket_path is not None:
+        if self._bound_uds_path is not None:
             with contextlib.suppress(OSError):
-                self._unix_socket_path.unlink()
+                self._bound_uds_path.unlink()
+            self._bound_uds_path = None
 
     def __enter__(self) -> ApiEgressProxy:
         return self.start()
@@ -768,16 +800,7 @@ class ApiEgressProxy:
 
     def _accept_loop(self) -> None:
         assert self._server_sock is not None
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._server_sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
-            worker.start()
-            self._worker_threads.append(worker)
+        run_accept_loop(self._server_sock, self._stop_event, self._handle_client, self._worker_threads)
 
     def _track_socket(self, sock: socket.socket) -> None:
         with self._lock:
@@ -1121,16 +1144,7 @@ class LoopbackToUnixBridge:
 
     def _accept_loop(self) -> None:
         assert self._srv is not None
-        while not self._stop_event.is_set():
-            try:
-                client, _ = self._srv.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
-            worker.start()
-            self._workers.append(worker)
+        run_accept_loop(self._srv, self._stop_event, self._handle_client, self._workers)
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1147,48 +1161,18 @@ class LoopbackToUnixBridge:
                 upstream.close()
 
 
-def _pgroup_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _terminate_pgroup(proc: subprocess.Popen[bytes], *, grace_sec: float = 1.5) -> None:
     pgid = proc.pid
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline and (proc.poll() is None or _pgroup_alive(pgid)):
+    while time.monotonic() < deadline and (proc.poll() is None or pgroup_alive(pgid)):
         time.sleep(0.02)
-    if proc.poll() is None or _pgroup_alive(pgid):
+    if proc.poll() is None or pgroup_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=1.0)
-
-
-def _drain_pipe_selector(sel: selectors.BaseSelector, *, timeout: float, max_bytes: int) -> None:
-    for key, _ in sel.select(timeout=max(0.0, timeout)):
-        try:
-            chunk = os.read(key.fd, 8192)
-        except BlockingIOError:
-            continue
-        except OSError:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        if not chunk:
-            with contextlib.suppress(KeyError, ValueError):
-                sel.unregister(key.fd)
-            continue
-        buf = cast(bytearray, key.data)
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            del buf[: len(buf) - max_bytes]
 
 
 def _run_subprocess_bounded(
@@ -1239,14 +1223,14 @@ def _run_subprocess_bounded(
                 exit_code = proc.returncode if proc.returncode is not None else -9
                 break
             if sel.get_map():
-                _drain_pipe_selector(sel, timeout=min(0.05, remaining), max_bytes=max_bytes)
+                drain_pipe_selector(sel, timeout=min(0.05, remaining), max_bytes=max_bytes)
             else:
                 time.sleep(min(0.02, remaining))
     finally:
         _terminate_pgroup(proc, grace_sec=0.3)
         drain_deadline = time.monotonic() + 0.15
         while sel.get_map() and time.monotonic() < drain_deadline:
-            _drain_pipe_selector(sel, timeout=min(0.02, drain_deadline - time.monotonic()), max_bytes=max_bytes)
+            drain_pipe_selector(sel, timeout=min(0.02, drain_deadline - time.monotonic()), max_bytes=max_bytes)
         sel.close()
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -1290,7 +1274,8 @@ def run_agent_with_allowlist_proxy(
         child_env["PROOFRIG_CODING_NETWORK_POLICY"] = "api-allowlist-proxy"
         child_env["PROOFRIG_ALLOWED_API_ENDPOINTS"] = ",".join(canonical)
         if stage_adapters:
-            # Stage only the standalone agent_adapters module so withheld engine packages stay unreachable.
+            # Stage only pure-stdlib agent_adapters.py, proc_utils.py, and stub __init__.py files
+            # so withheld engine packages stay unreachable.
             stage_tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pr-adapter-pkg-")))
             _stage_bridge_dir(stage_tmp, include_agent_adapters=True)
             isolated_pkg = str(stage_tmp / "pypkg")
@@ -1346,18 +1331,28 @@ def _stage_bridge_dir(bridge_dir: Path, *, include_agent_adapters: bool) -> None
     bridge_py.write_text(_CONTAINER_BRIDGE_SCRIPT, encoding="utf-8")
     bridge_py.chmod(0o644)
     if include_agent_adapters:
-        # Stage ONLY the standalone pure-stdlib agent_adapters module (never withheld scenarios or graders).
-        adapter_src = Path(__file__).resolve().parent / "agent_adapters.py"
+        # Stage ONLY pure-stdlib agent_adapters and proc_utils (never runtime, scenarios, or graders).
+        engine_dir = Path(__file__).resolve().parent
+        adapter_src = engine_dir / "agent_adapters.py"
+        proc_utils_src = engine_dir / "sandbox" / "proc_utils.py"
         pkg_dir = bridge_dir / "pypkg" / "engine"
-        pkg_dir.mkdir(parents=True, exist_ok=True)
+        sandbox_pkg_dir = pkg_dir / "sandbox"
+        sandbox_pkg_dir.mkdir(parents=True, exist_ok=True)
         (bridge_dir / "pypkg").chmod(0o755)
         pkg_dir.chmod(0o755)
+        sandbox_pkg_dir.chmod(0o755)
         init_file = pkg_dir / "__init__.py"
         init_file.write_text('"""Isolated standalone adapter package."""\n', encoding="utf-8")
         init_file.chmod(0o644)
-        dst = pkg_dir / "agent_adapters.py"
-        shutil.copyfile(adapter_src, dst)
-        dst.chmod(0o644)
+        sandbox_init = sandbox_pkg_dir / "__init__.py"
+        sandbox_init.write_text('"""Isolated standalone sandbox helper package."""\n', encoding="utf-8")
+        sandbox_init.chmod(0o644)
+        for src, dst in (
+            (adapter_src, pkg_dir / "agent_adapters.py"),
+            (proc_utils_src, sandbox_pkg_dir / "proc_utils.py"),
+        ):
+            shutil.copyfile(src, dst)
+            dst.chmod(0o644)
 
 
 _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
@@ -1620,6 +1615,7 @@ def _managed_uds_egress_proxy(
     startup_timeout_sec: float = 10.0,
 ) -> Generator[Callable[[], tuple[int, int, tuple[dict[str, Any], ...]]]]:
     """Run the UDS egress proxy in-process or under `runcon -t spc_t` when SELinux is enforcing."""
+    validate_uds_path(sock_path)
     if not selinux_enforcing:
         with ApiEgressProxy(
             allowed_endpoints,
@@ -1757,12 +1753,12 @@ def run_agent_in_coding_oci(
     )
 
     t0 = time.perf_counter()
-    # Keep socket temp dir short so AF_UNIX sun_path stays well under the 108-byte Linux limit.
-    with tempfile.TemporaryDirectory(prefix="pr-egress-", dir="/tmp") as tmp_raw:
-        tmp_root = Path(tmp_raw)
+    with (
+        oci_mount_tempdir(prefix="pr-egress-") as tmp_root,
+        short_uds_tempdir(prefix="pf-u-", sock_names=("proxy.sock",)) as sock_dir,
+    ):
         tmp_root.chmod(0o755)
-        sock_dir = tmp_root / "s"
-        sock_dir.mkdir(mode=0o755)
+        sock_dir.chmod(0o755)
         ctl_dir = tmp_root / "c"
         bridge_dir = tmp_root / "b"
         _stage_bridge_dir(bridge_dir, include_agent_adapters=stage_adapters)
@@ -1875,8 +1871,7 @@ def probe_oci_uds_connect(
     timeout_sec: float = 15.0,
 ) -> tuple[bool, str | None]:
     """Check whether a hardened `--network=none` OCI container can connect to the managed host UDS proxy."""
-    with tempfile.TemporaryDirectory(prefix="pr-uds-probe-", dir="/tmp") as tmp_raw:
-        root = Path(tmp_raw)
+    with oci_mount_tempdir(prefix="pr-uds-probe-") as root:
         root.chmod(0o755)
         ws = root / "w"
         ws.mkdir(mode=0o755)

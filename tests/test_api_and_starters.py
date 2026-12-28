@@ -47,6 +47,7 @@ from engine.sandbox.runtime import (
 )
 from litestar.testing import TestClient
 from litestar.types import Receive, Scope, Send
+from tests._helpers import assert_schedule_invariants_consistent
 
 _SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
     ("pr01", "checkout.py"),
@@ -54,16 +55,6 @@ _SCENARIO_FIX_FILES: tuple[tuple[str, str], ...] = (
     ("pr03", "fanout.py"),
 )
 _SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
-
-
-def _assert_schedule_invariants_consistent(schedules: list[dict[str, Any]]) -> None:
-    assert schedules
-    for sched in schedules:
-        invs = sched.get("invariants")
-        assert isinstance(invs, dict), sched
-        assert invs, sched
-        assert all(isinstance(k, str) and isinstance(v, bool) for k, v in invs.items()), invs
-        assert all(invs.values()) is bool(sched["passed"]), (sched["schedule"], sched["passed"], invs)
 
 
 def _http_get_bytes(url: str, *, timeout: float = 30.0) -> tuple[int, bytes, dict[str, str]]:
@@ -1343,7 +1334,7 @@ class GraderApiAndStartersTests(unittest.TestCase):
             report = cast(dict[str, Any], payload["report"])
             assert report["isolation_mode"] == "out-of-container", report
             assert report["verdict_sha256"], report
-            _assert_schedule_invariants_consistent(cast(list[dict[str, Any]], report["schedules"]))
+            assert_schedule_invariants_consistent(cast(list[dict[str, Any]], report["schedules"]))
             return sub_id
 
         # Run starter fixes sequentially inside this worker so one sandbox test

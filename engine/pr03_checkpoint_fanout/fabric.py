@@ -325,6 +325,59 @@ def verify_node_checkpoint(
     )
 
 
+def revoke_verified_entry(
+    key: tuple[str, int],
+    *,
+    verified_ready_ms: dict[tuple[str, int], float],
+    verified_inodes: dict[tuple[str, int], InodeKey],
+    verified_sources: dict[tuple[str, int], tuple[Path, InodeKey]],
+    delivered_inodes: dict[tuple[str, int], set[InodeKey]],
+) -> None:
+    """Clear verified readiness, source, and authenticated inode provenance for one (host, chunk) key."""
+    verified_ready_ms.pop(key, None)
+    verified_inode = verified_inodes.pop(key, None)
+    verified_sources.pop(key, None)
+    inodes_for_chunk = delivered_inodes.get(key)
+    if inodes_for_chunk is not None and verified_inode is not None:
+        inodes_for_chunk.discard(verified_inode)
+
+
+def select_bit_flip_fault(
+    bit_flips: tuple[BitFlipFault, ...],
+    fault_attempts: dict[int, int],
+    chunk_id: int,
+    dst_host: str,
+) -> BitFlipFault | None:
+    """Advance matching bit-flip attempt counters and return the fault scheduled for this attempt."""
+    for idx, fault in enumerate(bit_flips):
+        if fault.chunk_id != chunk_id:
+            continue
+        if fault.target_node is not None and fault.target_node != dst_host:
+            continue
+        attempt_num = fault_attempts.get(idx, 0) + 1
+        fault_attempts[idx] = attempt_num
+        if attempt_num == fault.attempt:
+            return fault
+    return None
+
+
+def select_crash_rule(
+    crash_rules: tuple[CrashInjectRule, ...],
+    crash_fired: set[tuple[str, int]],
+    dst_host: str,
+    chunk_id: int,
+) -> CrashInjectRule | None:
+    """Return and mark fired the first un-fired mid-write crash rule matching `(dst_host, chunk_id)`."""
+    key = (dst_host, chunk_id)
+    if key in crash_fired:
+        return None
+    for rule in crash_rules:
+        if rule.node_id == dst_host and rule.chunk_id == chunk_id:
+            crash_fired.add(key)
+            return rule
+    return None
+
+
 class NetworkFabric:
     """Thread-safe bandwidth-capped network fabric with private fault schedules and inode provenance."""
 
@@ -412,12 +465,13 @@ class NetworkFabric:
             }
 
     def _revoke_verified_locked(self, key: tuple[str, int]) -> None:
-        self._verified_ready_ms.pop(key, None)
-        verified_inode = self._verified_inodes.pop(key, None)
-        self._verified_sources.pop(key, None)
-        inodes_for_chunk = self._delivered_inodes.get(key)
-        if inodes_for_chunk is not None and verified_inode is not None:
-            inodes_for_chunk.discard(verified_inode)
+        revoke_verified_entry(
+            key,
+            verified_ready_ms=self._verified_ready_ms,
+            verified_inodes=self._verified_inodes,
+            verified_sources=self._verified_sources,
+            delivered_inodes=self._delivered_inodes,
+        )
 
     def _verified_ready_if_intact_locked(self, host_id: str, chunk_id: int) -> float | None:
         key = (host_id, chunk_id)
@@ -521,26 +575,10 @@ class NetworkFabric:
         return (fd_st.st_dev, fd_st.st_ino)
 
     def _select_bit_flip_locked(self, chunk_id: int, dst_host: str) -> BitFlipFault | None:
-        for idx, fault in enumerate(self._bit_flips):
-            if fault.chunk_id != chunk_id:
-                continue
-            if fault.target_node is not None and fault.target_node != dst_host:
-                continue
-            attempt_num = self._fault_attempts.get(idx, 0) + 1
-            self._fault_attempts[idx] = attempt_num
-            if attempt_num == fault.attempt:
-                return fault
-        return None
+        return select_bit_flip_fault(self._bit_flips, self._fault_attempts, chunk_id, dst_host)
 
     def _select_crash_rule_locked(self, dst_host: str, chunk_id: int) -> CrashInjectRule | None:
-        key = (dst_host, chunk_id)
-        if key in self._crash_fired:
-            return None
-        for rule in self._crash_rules:
-            if rule.node_id == dst_host and rule.chunk_id == chunk_id:
-                self._crash_fired.add(key)
-                return rule
-        return None
+        return select_crash_rule(self._crash_rules, self._crash_fired, dst_host, chunk_id)
 
     def _reserve_transfer_slot(
         self,

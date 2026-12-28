@@ -34,6 +34,9 @@ source-exclude = [
   "apps/**",
   "docs/**",
   "engine/pr0[4-9]_*/**",
+  "engine/pr[1-9][0-9]_*/**",
+  "engine/sandbox/guest_pr0[4-9]_*.py",
+  "engine/sandbox/guest_pr[1-9][0-9]_*.py",
   "packaging/**",
   "scenarios/**",
   "scripts/**",
@@ -42,6 +45,9 @@ source-exclude = [
 ]
 wheel-exclude = [
   "engine/pr0[4-9]_*/**",
+  "engine/pr[1-9][0-9]_*/**",
+  "engine/sandbox/guest_pr0[4-9]_*.py",
+  "engine/sandbox/guest_pr[1-9][0-9]_*.py",
 ]
 
 [tool.ruff]

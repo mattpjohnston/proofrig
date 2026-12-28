@@ -32,7 +32,9 @@ _JS_OBJECT_KEY_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|([\{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*:)',
 )
 _FORBIDDEN_ARCHIVE_PREFIXES = ("tests/", "apps/", "docs/", "scenarios/", "packaging/", "scripts/", "tools/")
-_PRIVATE_SCENARIO_ARCHIVE_RE = re.compile(r"^engine/pr0[4-9]_")
+_PRIVATE_SCENARIO_ARCHIVE_RE = re.compile(
+    r"^(?:engine/pr(?:0[4-9]|[1-9][0-9])_|engine/sandbox/guest_pr(?:0[4-9]|[1-9][0-9])_)"
+)
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -110,11 +112,18 @@ class DistributionContractTests(unittest.TestCase):
         backend_cfg = uv_cfg["build-backend"]
         assert backend_cfg["module-root"] == ""
         assert backend_cfg["module-name"] == "engine"
+        private_excludes = (
+            "engine/pr0[4-9]_*/**",
+            "engine/pr[1-9][0-9]_*/**",
+            "engine/sandbox/guest_pr0[4-9]_*.py",
+            "engine/sandbox/guest_pr[1-9][0-9]_*.py",
+        )
         excluded = set(backend_cfg["source-exclude"])
-        for required_exclude in ("tests/**", "apps/**", "docs/**", "engine/pr0[4-9]_*/**"):
+        for required_exclude in ("tests/**", "apps/**", "docs/**", *private_excludes):
             assert required_exclude in excluded
         wheel_excluded = set(backend_cfg.get("wheel-exclude", []))
-        assert "engine/pr0[4-9]_*/**" in wheel_excluded
+        for required_exclude in private_excludes:
+            assert required_exclude in wheel_excluded
 
     def test_private_scenarios_excluded_from_wheel_and_sdist(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-private-exclude-") as tmp:
@@ -129,7 +138,7 @@ class DistributionContractTests(unittest.TestCase):
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
 
-            for pkg_name in ("pr04_dummy", "pr05_dummy", "pr06_dummy"):
+            for pkg_name in ("pr04_dummy", "pr05_dummy", "pr06_dummy", "pr07_dummy", "pr10_dummy"):
                 pkg_dir = stage_src / "engine" / pkg_name
                 pkg_dir.mkdir(parents=True, exist_ok=True)
                 (pkg_dir / "__init__.py").write_text('"""Dummy private scenario."""\n', encoding="utf-8")
@@ -137,6 +146,11 @@ class DistributionContractTests(unittest.TestCase):
                 nested = pkg_dir / "nested"
                 nested.mkdir(parents=True, exist_ok=True)
                 (nested / "payload.py").write_text("NESTED_SECRET = True\n", encoding="utf-8")
+
+            sandbox_dir = stage_src / "engine" / "sandbox"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            for guest_name in ("guest_pr04_runner.py", "guest_pr10_runner.py"):
+                (sandbox_dir / guest_name).write_text("PRIVATE_RUNNER = 'withheld'\n", encoding="utf-8")
 
             sdist_out = tmp_path / "dist-sdist"
             wheel_out = tmp_path / "dist-wheel"

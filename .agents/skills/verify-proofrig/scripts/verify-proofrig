@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -23,6 +24,7 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 STATE_FILE = "state.json"
@@ -30,6 +32,10 @@ WEB_BUILD = REPO_ROOT / "apps/web/.cloudflare/output/v1"
 WEB_BUNDLE = WEB_BUILD / "workers/default/bundle/index.js"
 WEB_CFG = WEB_BUILD / "workers/default/worker.config.json"
 WEB_ASSETS = WEB_BUILD / "workers/default/assets/assets"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_API_READY_RE = re.compile(r"ProofRig grader API listening on (http://127\.0\.0\.1:(\d+)) \(Ctrl-C to stop\)")
+_WEB_READY_RE = re.compile(r"Local:\s+(http://127\.0\.0\.1:(\d+))(?:/|[ \t\r\n])")
+_VITE_PORT_IN_USE_RE = re.compile(r"Port \d+ is already in use")
 
 PW_RUNNER_JS = r"""
 const fs = require("node:fs");
@@ -288,7 +294,10 @@ def proc_stat(pid: int) -> tuple[int, int, int] | None:
     return None
 
 
-def pgid_member_pids(pgid: int, min_ticks: int) -> list[int]:
+def pgid_member_pids(pgid: int, expected_ticks: int) -> list[int]:
+    leader_st = proc_stat(pgid)
+    if leader_st is not None and leader_st[0] == pgid and leader_st[1] == pgid and leader_st[2] != expected_ticks:
+        return []
     out = [
         int(entry.name)
         for entry in Path("/proc").iterdir()
@@ -296,7 +305,7 @@ def pgid_member_pids(pgid: int, min_ticks: int) -> list[int]:
         and (st := proc_stat(int(entry.name))) is not None
         and st[0] == pgid
         and st[1] == pgid
-        and st[2] >= min_ticks
+        and (st[2] == expected_ticks if int(entry.name) == pgid else st[2] >= expected_ticks)
     ]
     return sorted(out)
 
@@ -347,18 +356,65 @@ def is_port_free(port: int) -> bool:
     return False
 
 
-def allocate_port(requested: int, exclude: set[int]) -> int:
-    if requested != 0:
-        if requested in exclude or not is_port_free(requested):
-            fail(f"port {requested} is already in use or duplicated", port=requested)
-        return requested
-    for _ in range(32):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = int(sock.getsockname()[1])
-        if port not in exclude and is_port_free(port):
-            return port
-    fail("failed to allocate a free localhost TCP port")
+def _validate_explicit_port(port: int, *, label: str, exclude: set[int] | None = None) -> None:
+    if port < 0 or port > 65535:
+        fail(f"{label} port {port} is out of range (0..65535)", port=port)
+    if port != 0 and ((exclude and port in exclude) or not is_port_free(port)):
+        fail(f"{label} port {port} is already in use or duplicated", port=port)
+
+
+def _parse_url_port(text: str, pattern: re.Pattern[str]) -> int | None:
+    clean = _ANSI_ESCAPE_RE.sub("", text)
+    match = pattern.search(clean)
+    if match is None:
+        return None
+    port = int(match.group(2))
+    return port if 1 <= port <= 65535 else None
+
+
+def _is_valid_base_url(url: str) -> bool:
+    if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.hostname) and port is not None and 1 <= port <= 65535
+
+
+def _remaining_timeout(deadline: float, cap_s: float) -> float | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return None
+    return min(cap_s, remaining)
+
+
+def _wait_for_process_port(
+    name: str,
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    pattern: re.Pattern[str],
+    deadline: float,
+    *,
+    peer_proc: subprocess.Popen[bytes] | None = None,
+    peer_name: str | None = None,
+    peer_log: Path | None = None,
+) -> tuple[int | None, str | None]:
+    while True:
+        if proc.poll() is not None:
+            return None, f"{name} exited during startup (code {proc.returncode}): {tail_file(log_path)}"
+        if peer_proc is not None and peer_proc.poll() is not None:
+            assert peer_name is not None
+            assert peer_log is not None
+            return None, f"{peer_name} exited during startup (code {peer_proc.returncode}): {tail_file(peer_log)}"
+        if time.monotonic() >= deadline:
+            return None, f"timed out waiting for {name} listening URL: {tail_file(log_path)}"
+        if log_path.is_file():
+            port = _parse_url_port(log_path.read_text(encoding="utf-8", errors="replace"), pattern)
+            if port is not None:
+                return port, None
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
 
 def write_state(run_dir: Path, state: dict[str, Any]) -> None:
@@ -553,47 +609,339 @@ def tail_file(path: Path, lines: int = 25) -> str:
     return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
 
-def _wait_for_ready(
+def _stop_unregistered_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.5)):
+        if proc.poll() is not None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, sig)
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and proc.poll() is None:
+            time.sleep(0.05)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=0.1)
+
+
+def _wait_for_api_ready(
+    state: dict[str, Any],
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    deadline: float,
+) -> str | None:
+    api_port = int(state["api_port"])
+    while True:
+        if proc.poll() is not None:
+            return f"api exited during startup (code {proc.returncode}): {tail_file(log_path)}"
+        timeout = _remaining_timeout(deadline, 2.5)
+        if timeout is None:
+            return f"timed out waiting for api health at {state['api_url']}"
+        code, _, body = http_request("GET", f"{state['api_url']}/api/health", timeout=timeout)
+        if time.monotonic() >= deadline:
+            return f"timed out waiting for api health at {state['api_url']}"
+        if (
+            code == 200
+            and b'"ok":true' in body.replace(b" ", b"")
+            and bool(port_owner_pids(api_port, state["processes"]["api"]))
+        ):
+            if time.monotonic() >= deadline:
+                return f"timed out waiting for api health at {state['api_url']}"
+            return None
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+
+def _http_get_within_deadline(url: str, cap_s: float, deadline: float) -> tuple[int, str, bytes] | None:
+    timeout = _remaining_timeout(deadline, cap_s)
+    if timeout is None:
+        return None
+    res = http_request("GET", url, timeout=timeout)
+    return None if time.monotonic() >= deadline else res
+
+
+def _wait_for_web_and_bridge_ready(
     state: dict[str, Any],
     procs: dict[str, subprocess.Popen[bytes]],
     logs: dict[str, Path],
-    timeout_s: float,
-) -> tuple[bool, bool, bool, str | None]:
-    deadline = time.monotonic() + timeout_s
-    api_port, web_port = int(state["api_port"]), int(state["web_port"])
-    api_ok, web_ok, bridge_ok = False, False, False
-    while time.monotonic() < deadline:
+    deadline: float,
+) -> str | None:
+    web_port = int(state["web_port"])
+    web_ok, bridge_ok = False, False
+    while True:
         for name in ("api", "web"):
             if procs[name].poll() is not None:
-                msg = f"{name} exited during startup (code {procs[name].returncode}): {tail_file(logs[name])}"
-                return api_ok, web_ok, bridge_ok, msg
-        if not api_ok:
-            code, _, body = http_request("GET", f"{state['api_url']}/api/health", timeout=2.5)
-            api_ok = (
-                code == 200
-                and b'"ok":true' in body.replace(b" ", b"")
-                and bool(port_owner_pids(api_port, state["processes"]["api"]))
-            )
+                return f"{name} exited during startup (code {procs[name].returncode}): {tail_file(logs[name])}"
         if not web_ok:
-            code, _, body = http_request("GET", f"{state['web_url']}/", timeout=2.5)
+            resp = _http_get_within_deadline(f"{state['web_url']}/", 2.5, deadline)
+            if resp is None:
+                return f"timed out waiting for web/bridge readiness (web={web_ok}, bridge={bridge_ok})"
+            code, _, body = resp
             web_ok = (
                 code == 200
                 and b"ProofRig" in body
                 and b"Would you ship" in body
                 and bool(port_owner_pids(web_port, state["processes"]["web"]))
             )
-        if api_ok and web_ok and not bridge_ok:
-            code, _, body = http_request("GET", f"{state['web_url']}/api/starter/pr01", timeout=5.0)
+            if time.monotonic() >= deadline:
+                return f"timed out waiting for web/bridge readiness (web={web_ok}, bridge={bridge_ok})"
+        if web_ok and not bridge_ok:
+            resp = _http_get_within_deadline(f"{state['web_url']}/api/starter/pr01", 5.0, deadline)
+            if resp is None:
+                return f"timed out waiting for web/bridge readiness (web={web_ok}, bridge={bridge_ok})"
+            code, _, body = resp
             bridge_ok = code == 200 and body[:2] == b"\x1f\x8b"
-        if api_ok and web_ok and bridge_ok:
-            return True, True, True, None
-        time.sleep(0.25)
-    return (
-        api_ok,
-        web_ok,
-        bridge_ok,
-        f"timed out after {timeout_s}s (api={api_ok}, web={web_ok}, bridge={bridge_ok})",
+        if web_ok and bridge_ok:
+            if time.monotonic() >= deadline:
+                return f"timed out waiting for web/bridge readiness (web={web_ok}, bridge={bridge_ok})"
+            return None
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+
+def _spawn_service(
+    name: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    run_dir: Path,
+    state: dict[str, Any],
+    procs: dict[str, subprocess.Popen[bytes]],
+    logs: dict[str, Path],
+    stop_all: Any,
+    on_signal: Any,
+    deadline: float,
+    allow_port_in_use_retry: bool = False,
+) -> subprocess.Popen[bytes] | None:
+    pending_signals: list[int] = []
+
+    def _defer_signal(signum: int, _frame: Any) -> None:
+        pending_signals.append(signum)
+
+    prev_int = signal.signal(signal.SIGINT, _defer_signal)
+    prev_term = signal.signal(signal.SIGTERM, _defer_signal)
+    try:
+        if time.monotonic() >= deadline:
+            stop_all("failed")
+            fail(f"timed out before starting {name}", api_log=tail_file(logs["api"]), web_log=tail_file(logs["web"]))
+        fh = logs[name].open("wb")
+        try:
+            if time.monotonic() >= deadline:
+                stop_all("failed")
+                fail(
+                    f"timed out before starting {name}",
+                    api_log=tail_file(logs["api"]),
+                    web_log=tail_file(logs["web"]),
+                )
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fh, stderr=fh, start_new_session=True)
+            procs[name] = proc
+        finally:
+            fh.close()
+        st = proc_stat(proc.pid)
+        if not st:
+            rc = proc.poll()
+            log_text = tail_file(logs[name])
+            if (
+                allow_port_in_use_retry
+                and not pending_signals
+                and rc is not None
+                and bool(_VITE_PORT_IN_USE_RE.search(log_text))
+                and time.monotonic() < deadline
+            ):
+                procs.pop(name, None)
+                return None
+            stop_all("failed")
+            code_part = f" (code {rc})" if rc is not None else ""
+            extra: dict[str, Any] = {"api_log": tail_file(logs["api"])}
+            if name == "web":
+                extra["web_log"] = log_text
+            fail(f"{name} exited during startup{code_part}: {log_text}", **extra)
+        state["processes"][name] = {
+            "pid": proc.pid,
+            "pgid": st[0],
+            "sid": st[1],
+            "start_ticks": st[2],
+            "log": str(logs[name]),
+        }
+        write_state(run_dir, state)
+    except SystemExit:
+        raise
+    except BaseException:
+        if name in procs and name not in state["processes"]:
+            _stop_unregistered_proc(procs[name])
+        raise
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+    if pending_signals:
+        on_signal(pending_signals[0], None)
+    return proc
+
+
+def _start_api_service(
+    *,
+    run_dir: Path,
+    state: dict[str, Any],
+    procs: dict[str, subprocess.Popen[bytes]],
+    logs: dict[str, Path],
+    requested_api_port: int,
+    requested_web_port: int,
+    sandbox_run_id: str,
+    deadline: float,
+    stop_all: Any,
+    on_signal: Any,
+) -> int:
+    api_cmd = [
+        str(REPO_ROOT / ".venv/bin/python"),
+        "-m",
+        "engine.cli",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(requested_api_port),
+    ]
+    api_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PROOFRIG_SANDBOX_RUN_ID": sandbox_run_id}
+    api_proc = _spawn_service(
+        "api",
+        api_cmd,
+        REPO_ROOT,
+        api_env,
+        run_dir=run_dir,
+        state=state,
+        procs=procs,
+        logs=logs,
+        stop_all=stop_all,
+        on_signal=on_signal,
+        deadline=deadline,
     )
+    assert api_proc is not None
+    api_port, err = _wait_for_process_port("api", api_proc, logs["api"], _API_READY_RE, deadline)
+    if err or api_port is None:
+        stop_all("failed")
+        fail(err or "failed to determine api listening port", api_log=tail_file(logs["api"]))
+    if requested_api_port not in {0, api_port}:
+        stop_all("failed")
+        fail(
+            f"api bound port {api_port}, expected requested port {requested_api_port}",
+            api_port=api_port,
+            requested_api_port=requested_api_port,
+        )
+    if requested_web_port != 0 and requested_web_port == api_port:
+        stop_all("failed")
+        fail(
+            f"web port {requested_web_port} collides with bound api port {api_port}",
+            api_port=api_port,
+            web_port=requested_web_port,
+        )
+    state["api_port"] = api_port
+    state["api_url"] = f"http://127.0.0.1:{api_port}"
+    write_state(run_dir, state)
+    err = _wait_for_api_ready(state, api_proc, logs["api"], deadline)
+    if err:
+        stop_all("failed")
+        fail(err, api_log=tail_file(logs["api"]))
+    return api_port
+
+
+def _start_web_service(
+    *,
+    run_dir: Path,
+    state: dict[str, Any],
+    procs: dict[str, subprocess.Popen[bytes]],
+    logs: dict[str, Path],
+    api_port: int,
+    requested_web_port: int,
+    deadline: float,
+    stop_all: Any,
+    on_signal: Any,
+) -> None:
+    web_cmd = [
+        str(REPO_ROOT / "apps/web/node_modules/.bin/vite"),
+        "preview",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(requested_web_port),
+        *(("--strictPort",) if requested_web_port != 0 else ()),
+        "--bypass-lock",
+    ]
+    web_env = {
+        **os.environ,
+        "X_LOCAL_EXPLORER": "false",
+        "X_LOCAL_OBSERVABILITY": "false",
+        "PROOFRIG_GRADER_URL": state["api_url"],
+    }
+    max_attempts = 3 if requested_web_port == 0 else 1
+    web_port: int | None = None
+    err: str | None = None
+    for attempt in range(max_attempts):
+        if time.monotonic() >= deadline:
+            stop_all("failed")
+            fail(
+                "timed out before starting web preview",
+                api_log=tail_file(logs["api"]),
+                web_log=tail_file(logs["web"]),
+            )
+        web_proc = _spawn_service(
+            "web",
+            web_cmd,
+            REPO_ROOT / "apps/web",
+            web_env,
+            run_dir=run_dir,
+            state=state,
+            procs=procs,
+            logs=logs,
+            stop_all=stop_all,
+            on_signal=on_signal,
+            deadline=deadline,
+            allow_port_in_use_retry=requested_web_port == 0 and attempt + 1 < max_attempts,
+        )
+        if web_proc is None:
+            continue
+        web_port, err = _wait_for_process_port(
+            "web",
+            web_proc,
+            logs["web"],
+            _WEB_READY_RE,
+            deadline,
+            peer_proc=procs["api"],
+            peer_name="api",
+            peer_log=logs["api"],
+        )
+        if not err and web_port is not None:
+            break
+        can_retry = (
+            requested_web_port == 0
+            and attempt + 1 < max_attempts
+            and web_proc.poll() is not None
+            and bool(_VITE_PORT_IN_USE_RE.search(tail_file(logs["web"])))
+            and time.monotonic() < deadline
+        )
+        if can_retry:
+            stop_managed_proc(state["processes"].pop("web", None))
+            procs.pop("web", None)
+            continue
+        stop_all("failed")
+        fail(
+            err or "failed to determine web listening port",
+            api_log=tail_file(logs["api"]),
+            web_log=tail_file(logs["web"]),
+        )
+    assert web_port is not None
+    if web_port == api_port or requested_web_port not in {0, web_port}:
+        stop_all("failed")
+        fail(
+            f"web bound unexpected or colliding port {web_port} (api={api_port}, requested={requested_web_port})",
+            api_port=api_port,
+            web_port=web_port,
+        )
+    state["web_port"] = web_port
+    state["web_url"] = f"http://127.0.0.1:{web_port}"
+    write_state(run_dir, state)
+    err = _wait_for_web_and_bridge_ready(state, procs, logs, deadline)
+    if err:
+        stop_all("failed")
+        fail(err, api_log=tail_file(logs["api"]), web_log=tail_file(logs["web"]))
 
 
 def cmd_launch(args: argparse.Namespace) -> NoReturn:
@@ -603,9 +951,15 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     fresh = check_build_freshness()
     if not fresh["fresh"]:
         fail("web build is missing or stale; rebuild with 'pnpm --dir apps/web run build' before launch", build=fresh)
+    requested_api_port = int(args.api_port)
+    requested_web_port = int(args.web_port)
+    _validate_explicit_port(requested_api_port, label="api")
+    _validate_explicit_port(
+        requested_web_port,
+        label="web",
+        exclude={requested_api_port} if requested_api_port != 0 else None,
+    )
     engine_snapshot = compute_engine_hashes()
-    api_port = allocate_port(args.api_port, set())
-    web_port = allocate_port(args.web_port, {api_port})
     scratch, evidence, sandbox_run_id = run_dir / "scratch", run_dir / "evidence", f"pfrig-v-{secrets.token_hex(5)}"
     for sub in (scratch / "logs", scratch / "work", evidence):
         sub.mkdir(parents=True, exist_ok=True)
@@ -617,22 +971,29 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
         "evidence_dir": str(evidence),
         "sandbox_run_id": sandbox_run_id,
         "container_runtimes": working_runtimes(sandbox_run_id),
-        "api_url": f"http://127.0.0.1:{api_port}",
-        "web_url": f"http://127.0.0.1:{web_port}",
-        "api_port": api_port,
-        "web_port": web_port,
+        "api_url": f"http://127.0.0.1:{requested_api_port}" if requested_api_port != 0 else "",
+        "web_url": f"http://127.0.0.1:{requested_web_port}" if requested_web_port != 0 else "",
+        "api_port": requested_api_port,
+        "web_port": requested_web_port,
         "build": fresh,
         "engine": engine_snapshot,
         "processes": {},
     }
     write_state(run_dir, state)
+    logs = {"api": scratch / "logs/api.log", "web": scratch / "logs/web.log"}
+    procs: dict[str, subprocess.Popen[bytes]] = {}
 
     def stop_all(status: str) -> None:
-        stop_managed_proc(state["processes"].get("web"))
-        stop_managed_proc(state["processes"].get("api"))
+        for name in ("web", "api"):
+            rec = state["processes"].get(name)
+            stop_managed_proc(rec)
+            proc = procs.get(name)
+            if proc is not None and proc.poll() is None:
+                _stop_unregistered_proc(proc)
         cleanup_sandbox_containers(sandbox_run_id)
         state["status"] = status
-        write_state(run_dir, state)
+        with contextlib.suppress(OSError):
+            write_state(run_dir, state)
 
     def on_signal(signum: int, _frame: Any) -> None:
         stop_all("interrupted")
@@ -640,70 +1001,38 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
-    logs = {"api": scratch / "logs/api.log", "web": scratch / "logs/web.log"}
-    api_cmd = [
-        str(REPO_ROOT / ".venv/bin/python"),
-        "-m",
-        "engine.cli",
-        "serve",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(api_port),
-    ]
-    web_cmd = [
-        str(REPO_ROOT / "apps/web/node_modules/.bin/vite"),
-        "preview",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(web_port),
-        "--strictPort",
-        "--bypass-lock",
-    ]
-    specs = [
-        (
-            "api",
-            api_cmd,
-            REPO_ROOT,
-            {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PROOFRIG_SANDBOX_RUN_ID": sandbox_run_id},
-        ),
-        (
-            "web",
-            web_cmd,
-            REPO_ROOT / "apps/web",
-            {
-                **os.environ,
-                "X_LOCAL_EXPLORER": "false",
-                "X_LOCAL_OBSERVABILITY": "false",
-                "PROOFRIG_GRADER_URL": state["api_url"],
-            },
-        ),
-    ]
-    procs: dict[str, subprocess.Popen[bytes]] = {}
-    for name, cmd, cwd, env in specs:
-        with logs[name].open("wb") as fh:
-            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fh, stderr=fh, start_new_session=True)
-        st = proc_stat(proc.pid)
-        if not st:
-            stop_all("failed")
-            fail(f"{name} exited immediately after spawn", log=tail_file(logs[name]))
-        procs[name] = proc
-        state["processes"][name] = {
-            "pid": proc.pid,
-            "pgid": st[0],
-            "sid": st[1],
-            "start_ticks": st[2],
-            "log": str(logs[name]),
-        }
+    deadline = time.monotonic() + float(args.timeout_s)
+    try:
+        api_port = _start_api_service(
+            run_dir=run_dir,
+            state=state,
+            procs=procs,
+            logs=logs,
+            requested_api_port=requested_api_port,
+            requested_web_port=requested_web_port,
+            sandbox_run_id=sandbox_run_id,
+            deadline=deadline,
+            stop_all=stop_all,
+            on_signal=on_signal,
+        )
+        _start_web_service(
+            run_dir=run_dir,
+            state=state,
+            procs=procs,
+            logs=logs,
+            api_port=api_port,
+            requested_web_port=requested_web_port,
+            deadline=deadline,
+            stop_all=stop_all,
+            on_signal=on_signal,
+        )
+        state["status"] = "ready"
         write_state(run_dir, state)
-
-    _, _, _, err = _wait_for_ready(state, procs, logs, float(args.timeout_s))
-    if err:
+    except SystemExit:
+        raise
+    except BaseException as exc:
         stop_all("failed")
-        fail(err, api_log=tail_file(logs["api"]), web_log=tail_file(logs["web"]))
-    state["status"] = "ready"
-    write_state(run_dir, state)
+        fail(f"startup failed: {exc}", api_log=tail_file(logs["api"]), web_log=tail_file(logs["web"]))
     emit({"ok": True, **state})
 
 
@@ -730,34 +1059,52 @@ def evaluate_engine_state(state: Mapping[str, Any], engine_root: Path | None = N
     return matched, summary
 
 
+def _proc_alive_matching(rec: Mapping[str, Any]) -> bool:
+    if "pid" not in rec or "start_ticks" not in rec:
+        return False
+    st = proc_stat(int(rec["pid"]))
+    return st is not None and st[2] == int(rec["start_ticks"])
+
+
 def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state, fresh = load_state(run_dir), check_build_freshness()
     engine_hashes_match, engine_diag = evaluate_engine_state(state)
-    api_rec, web_rec = state["processes"].get("api", {}), state["processes"].get("web", {})
-    api_port, web_port = int(state["api_port"]), int(state["web_port"])
-    api_owners, web_owners = port_owner_pids(api_port, api_rec), port_owner_pids(web_port, web_rec)
-    api_code, _, api_body = http_request("GET", f"{state['api_url']}/api/health", timeout=3.0)
-    api_health: dict[str, Any] = {"http_status": api_code}
-    if api_code == 200:
-        try:
-            api_health = json.loads(api_body)
-        except json.JSONDecodeError:
-            api_health["error"] = "non-JSON"
-    web_status, _, web_body = http_request("GET", f"{state['web_url']}/", timeout=3.0)
-    proxy_status, proxy_ctype, proxy_body = http_request("GET", f"{state['web_url']}/api/starter/pr01", timeout=5.0)
-    proxy_ok = proxy_status == 200 and "gzip" in proxy_ctype and proxy_body[:2] == b"\x1f\x8b"
-    api_st, web_st = proc_stat(int(api_rec["pid"])), proc_stat(int(web_rec["pid"]))
+    procs_rec = state.get("processes", {})
+    api_rec = procs_rec.get("api", {}) if isinstance(procs_rec, Mapping) else {}
+    web_rec = procs_rec.get("web", {}) if isinstance(procs_rec, Mapping) else {}
+    api_port, web_port = int(state.get("api_port") or 0), int(state.get("web_port") or 0)
+    api_url, web_url = str(state.get("api_url") or ""), str(state.get("web_url") or "")
+    api_url_valid = _is_valid_base_url(api_url) and api_port > 0
+    web_url_valid = _is_valid_base_url(web_url) and web_port > 0
+    api_owners = port_owner_pids(api_port, api_rec) if api_port > 0 else []
+    web_owners = port_owner_pids(web_port, web_rec) if web_port > 0 else []
+    if api_url_valid:
+        api_code, _, api_body = http_request("GET", f"{api_url}/api/health", timeout=3.0)
+        api_health: dict[str, Any] = {"http_status": api_code}
+        if api_code == 200:
+            try:
+                api_health = json.loads(api_body)
+            except json.JSONDecodeError:
+                api_health["error"] = "non-JSON"
+    else:
+        api_code, api_health = 0, {"http_status": 0, "error": "missing or invalid api_url"}
+    if web_url_valid:
+        web_status, _, web_body = http_request("GET", f"{web_url}/", timeout=3.0)
+        proxy_status, proxy_ctype, proxy_body = http_request("GET", f"{web_url}/api/starter/pr01", timeout=5.0)
+        proxy_ok = proxy_status == 200 and "gzip" in proxy_ctype and proxy_body[:2] == b"\x1f\x8b"
+    else:
+        web_status, web_body, proxy_status, proxy_ok = 0, b"", 0, False
     checks = {
         "build_fresh": bool(fresh["fresh"]),
         "build_sha_matches": fresh.get("bundle_sha256") == state["build"].get("bundle_sha256"),
         "engine_hashes_match": engine_hashes_match,
-        "api_alive": api_st is not None and api_st[2] == int(api_rec["start_ticks"]),
+        "api_alive": _proc_alive_matching(api_rec),
         "api_port_owned": bool(api_owners),
         "api_health_ok": (
             api_code == 200 and api_health.get("ok") is True and api_health.get("scenarios") == ["pr01", "pr02", "pr03"]
         ),
-        "web_alive": web_st is not None and web_st[2] == int(web_rec["start_ticks"]),
+        "web_alive": _proc_alive_matching(web_rec),
         "web_port_owned": bool(web_owners),
         "web_root_ok": web_status == 200 and b"ProofRig" in web_body and b"Would you ship" in web_body,
         "web_starter_proxy_ok": proxy_ok,
@@ -766,8 +1113,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     payload: dict[str, Any] = {
         "ok": ok,
         "run_dir": str(run_dir),
-        "api_url": state["api_url"],
-        "web_url": state["web_url"],
+        "api_url": api_url,
+        "web_url": web_url,
         "checks": checks,
         "api_health": api_health,
         "api_port_owners": api_owners,
@@ -966,7 +1313,10 @@ def cmd_cli(args: argparse.Namespace) -> NoReturn:
 def cmd_api(args: argparse.Namespace) -> NoReturn:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
-    url = f"{state['api_url'] if args.target == 'api' else state['web_url']}{args.path}"
+    base_url = str(state.get("api_url" if args.target == "api" else "web_url") or "")
+    if not _is_valid_base_url(base_url):
+        fail(f"missing or invalid {args.target}_url in state: {base_url!r}")
+    url = f"{base_url}{args.path}"
     body = args.body_json.encode("utf-8") if args.body_json is not None else None
     status, ctype, raw = http_request(args.method.upper(), url, body=body, timeout=float(args.timeout_s))
     failures = (

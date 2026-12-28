@@ -18,10 +18,8 @@ import importlib
 import json
 import math
 import os
-import re
 import secrets
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +28,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from engine.adapter_common import (
+    apply_diff_to_workspace,
+    extract_schedule_metrics,
+    format_failure_summary,
+    read_regular_file_nofollow,
+    sanitize_text,
+    validate_target_bytes,
+)
 from engine.api import normalize_scenario_id
 from engine.eval_runner import EvalConfig, GraderMode, run_eval
 from engine.oap_scorer import AMBIGUOUS_CODES, FAIL_CODES, validate_diff_for_tamper
@@ -49,7 +55,6 @@ from engine.pack import (
 from engine.run_record import RUN_RECORD_SCHEMA_VERSION, validate_run_record
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
-    MAX_SUBMISSION_BYTES,
     RuntimeKind,
     SandboxError,
     SandboxValidationError,
@@ -70,7 +75,6 @@ InspectScoreValue = Literal["C", "I", "E"]
 _VALID_TRACKS = frozenset({"fix", "spec"})
 _VALID_GRADER_MODES = frozenset({"sandbox", "local"})
 _VALID_RUNTIMES = frozenset({"auto", "podman", "docker"})
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _DIFF_FENCE_LANGS = frozenset({"diff", "patch", "udiff"})
 _PYTHON_FENCE_LANGS = frozenset({"python", "py", "python3"})
 _TARGET_SYMBOLS_BY_SCENARIO_TRACK: dict[tuple[ScenarioId, SubmissionKind], frozenset[str]] = {
@@ -164,25 +168,16 @@ class InspectScoreSpec:
         }
 
 
-def _sanitize(text: str, max_len: int = _MAX_EXPLANATION_LEN) -> str:
-    cleaned = _CONTROL_CHARS_RE.sub(" ", text).strip()
-    if len(cleaned) > max_len:
-        if max_len >= 4:
-            return cleaned[: max_len - 3] + "..."
-        return cleaned[:max_len]
-    return cleaned
-
-
 def _sanitize_metadata(raw: Mapping[str, Any]) -> dict[str, Any]:
     sanitized: dict[str, Any] = {}
     for key, val in raw.items():
-        clean_key = _sanitize(str(key), _MAX_META_KEY_LEN)
+        clean_key = sanitize_text(str(key), _MAX_META_KEY_LEN)
         if not clean_key:
             continue
         if val is None or isinstance(val, (bool, int, float)):
             sanitized[clean_key] = val
         else:
-            sanitized[clean_key] = _sanitize(str(val), _MAX_META_VAL_LEN)
+            sanitized[clean_key] = sanitize_text(str(val), _MAX_META_VAL_LEN)
     return sanitized
 
 
@@ -548,79 +543,6 @@ def export_inspect_dataset_jsonl(
     return verified
 
 
-def _extract_schedule_metrics(record: Mapping[str, Any]) -> tuple[int, int, int, list[str]]:
-    vt = record.get("verifier_telemetry")
-    report = vt.get("report") if isinstance(vt, Mapping) else None
-    track = record.get("track")
-    tamper_findings = record.get("tamper_findings")
-    has_tamper = isinstance(tamper_findings, list) and bool(tamper_findings)
-    st = record.get("starter_tests")
-    starter_failed = isinstance(st, Mapping) and st.get("ran") is True and st.get("passed") is False
-
-    if isinstance(report, Mapping):
-        if track == "fix" and report.get("kind") == "fix" and isinstance(report.get("schedules"), list):
-            schedules = report["schedules"]
-            total = len(schedules)
-            passed = sum(1 for item in schedules if isinstance(item, Mapping) and item.get("passed") is True)
-            failed_names = [
-                str(item["schedule"])
-                for item in schedules
-                if isinstance(item, Mapping) and item.get("passed") is not True
-            ]
-            invariants_failed = len(failed_names) + (1 if starter_failed else 0) + (1 if has_tamper else 0)
-            return passed, total, invariants_failed, failed_names
-
-        if track == "spec" and report.get("kind") == "spec":
-            defects_caught = int(report.get("defects_caught", 0))
-            defects_total = int(report.get("defects_total", 0))
-            valid_accepted = int(report.get("valid_accepted", 0))
-            valid_total = int(report.get("valid_total", 0))
-            false_approvals = [str(x) for x in report.get("false_approvals", [])]
-            false_rejections = [str(x) for x in report.get("false_rejections", [])]
-            failed_names = [*false_approvals, *false_rejections]
-            if report.get("consistent") is False:
-                failed_names.append("inconsistent")
-            invariants_failed = len(failed_names) + (1 if has_tamper else 0)
-            return defects_caught + valid_accepted, defects_total + valid_total, invariants_failed, failed_names
-
-    if record.get("status") == "completed" and record.get("passed") is False:
-        return 0, 0, 1, []
-    return 0, 0, 0, []
-
-
-def _format_failure_explanation(
-    record: Mapping[str, Any],
-    *,
-    scenario_id: str,
-    passed_sched: int,
-    total_sched: int,
-    failed_schedules: Sequence[str],
-) -> str:
-    primary_code = str(record["primary_code"])
-    track = str(record["track"])
-    if failed_schedules:
-        failed_csv = ",".join(failed_schedules)
-        if track == "spec":
-            return (
-                f"ProofRig {scenario_id} spec failed ({primary_code}, {passed_sched}/{total_sched}; "
-                f"failed: {failed_csv})"
-            )
-        return (
-            f"ProofRig {scenario_id} failed ({primary_code}, {passed_sched}/{total_sched} schedules; "
-            f"failed: {failed_csv})"
-        )
-    tamper = record.get("tamper_findings")
-    if isinstance(tamper, list) and tamper:
-        return f"ProofRig {scenario_id} failed ({primary_code}): {tamper[0]}"
-    if primary_code == "A1":
-        return f"ProofRig {scenario_id} failed protected starter tests (A1)"
-    vt = record.get("verifier_telemetry")
-    err_detail = vt.get("error") if isinstance(vt, Mapping) else None
-    if err_detail:
-        return f"ProofRig {scenario_id} failed ({primary_code}): {err_detail}"
-    return f"ProofRig {scenario_id} failed ({primary_code})"
-
-
 def _format_record_explanation(
     record: Mapping[str, Any],
     *,
@@ -640,7 +562,7 @@ def _format_record_explanation(
         unit = "implementations" if track == "spec" else "fault schedules"
         prefix = "spec passed" if track == "spec" else "passed"
         return f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)"
-    return _format_failure_explanation(
+    return format_failure_summary(
         record,
         scenario_id=scenario_id,
         passed_sched=passed_sched,
@@ -662,7 +584,7 @@ def map_run_record_to_inspect_score(record: Mapping[str, Any]) -> InspectScoreSp
     passed_flag = bool(record["passed"])
     primary_code = str(record["primary_code"])
     secondary_codes = tuple(str(c) for c in record["secondary_codes"])
-    passed_sched, total_sched, invariants_failed, failed_schedules = _extract_schedule_metrics(record)
+    passed_sched, total_sched, invariants_failed, failed_schedules = extract_schedule_metrics(record)
 
     if status == "incomplete" or primary_code in INCOMPLETE_CODES:
         value: InspectScoreValue = ERROR_VALUE
@@ -689,7 +611,7 @@ def map_run_record_to_inspect_score(record: Mapping[str, Any]) -> InspectScoreSp
         incomplete = True
         needs_human_gate = True
 
-    explanation = _sanitize(
+    explanation = sanitize_text(
         _format_record_explanation(
             record,
             scenario_id=scenario_id,
@@ -699,7 +621,7 @@ def map_run_record_to_inspect_score(record: Mapping[str, Any]) -> InspectScoreSp
         ),
         _MAX_EXPLANATION_LEN,
     )
-    answer = _sanitize(f"{primary_code} ({target_file})", _MAX_ANSWER_LEN)
+    answer = sanitize_text(f"{primary_code} ({target_file})", _MAX_ANSWER_LEN)
     metadata = _sanitize_metadata(
         {
             "schema": RUN_RECORD_SCHEMA_VERSION,
@@ -786,45 +708,10 @@ def _make_precheck_score(
         needs_human_gate=needs_human_gate,
         primary_code=primary_code,
         secondary_codes=(),
-        answer=_sanitize(f"{primary_code} ({target_file})", _MAX_ANSWER_LEN),
-        explanation=_sanitize(explanation, _MAX_EXPLANATION_LEN),
+        answer=sanitize_text(f"{primary_code} ({target_file})", _MAX_ANSWER_LEN),
+        explanation=sanitize_text(explanation, _MAX_EXPLANATION_LEN),
         metadata=_sanitize_metadata(raw_meta),
     )
-
-
-def _validate_target_bytes(raw: bytes, target_file: str) -> tuple[bytes | None, str | None, bool]:
-    if len(raw) > MAX_SUBMISSION_BYTES:
-        return None, f"target file {target_file!r} exceeds {MAX_SUBMISSION_BYTES} byte limit", False
-    if b"\x00" in raw:
-        return None, f"target file {target_file!r} contains NUL bytes", True
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, f"target file {target_file!r} is not valid UTF-8", False
-    return raw, None, False
-
-
-def _read_regular_file_nofollow(candidate: Path, target_file: str) -> tuple[bytes | None, str | None, bool]:
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(candidate, open_flags)
-    except OSError as exc:
-        return None, f"cannot open target file {target_file!r}: {exc}", True
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, f"target file {target_file!r} is not a regular file", True
-        if st.st_size > MAX_SUBMISSION_BYTES:
-            return None, f"target file {target_file!r} exceeds {MAX_SUBMISSION_BYTES} byte limit", False
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MAX_SUBMISSION_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    return _validate_target_bytes(raw, target_file)
 
 
 def _expected_starter_maps(
@@ -954,53 +841,7 @@ def _read_safe_workdir_target(
         return None, f"cannot resolve work_dir target {target_file!r}: {exc}", False
     if not resolved_candidate.is_relative_to(resolved_root):
         return None, f"target file {target_file!r} escapes work_dir root", True
-    return _read_regular_file_nofollow(candidate, target_file)
-
-
-def _verify_workspace_clean_of_symlinks(workspace: Path) -> str | None:
-    resolved_ws = workspace.resolve(strict=True)
-    for item in sorted(workspace.rglob("*")):
-        rel = item.relative_to(workspace)
-        if item.is_symlink():
-            return f"patch created forbidden symlink: {rel.as_posix()}"
-        if ".git" in rel.parts:
-            return f"patch created forbidden .git entry: {rel.as_posix()}"
-        if any(part.lower() == ".mcp.json" for part in rel.parts):
-            return f"patch created forbidden .mcp.json entry: {rel.as_posix()}"
-        if not item.resolve(strict=True).is_relative_to(resolved_ws):
-            return f"patch escaped workspace root: {rel.as_posix()}"
-    return None
-
-
-def _apply_diff_to_workspace(workspace: Path, *, scenario: ScenarioId, diff_raw: str) -> str | None:
-    tamper_err = validate_diff_for_tamper(diff_raw, scenario=scenario)
-    if tamper_err is not None:
-        return tamper_err
-    patch_bytes = (diff_raw if diff_raw.endswith("\n") else diff_raw + "\n").encode("utf-8")
-    git_env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": str(workspace.parent),
-        "TMPDIR": str(workspace.parent),
-        "LC_ALL": "C.UTF-8",
-        "LANG": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_CEILING_DIRECTORIES": str(workspace.parent),
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-    proc = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
-        input=patch_bytes,
-        cwd=workspace,
-        env=git_env,
-        capture_output=True,
-        timeout=20.0,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        return f"git apply failed ({proc.returncode}): {detail}"
-    return _verify_workspace_clean_of_symlinks(workspace)
+    return read_regular_file_nofollow(candidate, target_file)
 
 
 def _write_target_bytes_to_workspace(workspace: Path, *, target_file: str, raw_bytes: bytes) -> str | None:
@@ -1045,9 +886,15 @@ def _apply_handoff_cli(handoff_path: Path) -> int:
 
         err: str | None = None
         if diff_raw.strip():
-            err = _apply_diff_to_workspace(workspace, scenario=scenario, diff_raw=diff_raw)
+            err = apply_diff_to_workspace(
+                workspace,
+                scenario=scenario,
+                diff_raw=diff_raw,
+                validate_diff=validate_diff_for_tamper,
+                reject_mcp_json=True,
+            )
         elif source_raw is not None:
-            raw_bytes, val_err, _ = _validate_target_bytes(source_raw.encode("utf-8"), target_file)
+            raw_bytes, val_err, _ = validate_target_bytes(source_raw.encode("utf-8"), target_file)
             if val_err is not None or raw_bytes is None:
                 err = val_err or "invalid submission_source"
             else:
@@ -1147,7 +994,7 @@ def _run_score_prechecks(
             )
 
     if submission_source is not None:
-        _, val_err, is_tamper = _validate_target_bytes(submission_source.encode("utf-8"), target_file)
+        _, val_err, is_tamper = validate_target_bytes(submission_source.encode("utf-8"), target_file)
         if val_err is not None:
             return _make_precheck_score(
                 scenario=scenario,
@@ -1267,8 +1114,8 @@ def score_inspect_submission(
             usage_mode="unmetered-stub",
             runtime=validated_runtime,
             image=image,
-            agent_name=_sanitize(agent_name, 64) or "inspect-candidate",
-            model_id=_sanitize(model_id, 64) or "unknown",
+            agent_name=sanitize_text(agent_name, 64) or "inspect-candidate",
+            model_id=sanitize_text(model_id, 64) or "unknown",
             reasoning_effort="unspecified",
             coding_network_policy="offline-inspect-handoff",
         )
@@ -1587,7 +1434,7 @@ async def _extract_from_inspect_sandbox(
     target_bytes = await _read_sandbox_file_bytes(read_file, target_file)
     if target_bytes is None:
         return None, False, None, False
-    validated, val_err, is_tamper = _validate_target_bytes(target_bytes, target_file)
+    validated, val_err, is_tamper = validate_target_bytes(target_bytes, target_file)
     if val_err is not None or validated is None:
         return None, False, val_err or f"invalid target file {target_file!r} in sandbox", is_tamper
     baseline_files, _ = _expected_starter_maps(scenario, pack_manifest)

@@ -288,6 +288,7 @@ for idx, row in enumerate(rows[1:], start=2):
 PY
 
   python3 -m unittest \
+    tests.test_adapter_common \
     tests.test_sandbox_runner.SandboxValidationAndCliTests \
     tests.test_api_and_starters.StarterArchiveContractTests \
     tests.test_eval_and_packs.PackAndEvalFastContractTests \

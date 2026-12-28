@@ -1,28 +1,17 @@
 # Shrink-only baseline of existing cross-file duplicate Python function bodies.
 # Format: <16-hex-body-hash> <relative/path.py>::<qualname>
 # Delete entries as duplicates are removed. Never add new entries here.
-051460ca7a919d7b engine/oap_scorer.py::_format_failure_summary
 3434fb8ac8f2bdd2 engine/coding_sandbox.py::_drain_pipe_selector
 3e5db9343a614484 tests/test_isolated_verifier.py::_assert_isolated_invariants_consistent
 4459325cdf646a25 engine/pr01_checkout/stripe_mock.py::StripeMockServer.__init__.Handler._send_json
-4941f7c0ed4b8646 engine/inspect_adapter.py::_sanitize
-4941f7c0ed4b8646 engine/oap_scorer.py::_sanitize
 5122da2aaa886b44 engine/sandbox/isolated_verifier.py::_HostPr03FabricServer._select_bit_flip_locked
 54f9934a5f438027 tests/test_pr04_fenced_lease.py::_make_fixed_candidate_named_lease_manager.CandidateFixedLeaseManager.renew_lease
-5fbe13f018cd002f engine/oap_scorer.py::_read_regular_file_nofollow
-68d42b0ecbbd624d engine/inspect_adapter.py::_extract_schedule_metrics
-68d42b0ecbbd624d engine/oap_scorer.py::_extract_schedule_metrics
 7dfdd12c325dae3e engine/sandbox/isolated_verifier.py::UdsToTcpRelay._accept_loop
 7f933fe4896bd640 engine/coding_sandbox.py::_pgroup_alive
 7f933fe4896bd640 scripts/run_sandbox_tests.py::_process_group_alive
 8ee91a41f9b05bcc engine/sandbox/isolated_verifier.py::_HostPr03FabricServer._select_crash_rule_locked
-8fe9dacb04743459 engine/public_release.py::_all_forbidden_leak_tokens
-963fc8e4ae2e9fa9 engine/oap_scorer.py::_apply_diff_to_workspace
 a3185f4903592c01 engine/pr06_wal_compaction_snapshot/grader.py::grade_spec_across_mutants
 b50742715d6517e4 engine/pr04_fenced_lease_lock/grader.py::check_call_counting
-ba3f9bfeaefe85b6 engine/oap_scorer.py::_verify_workspace_clean_of_symlinks
 caac51cfecbd0902 engine/sandbox/isolated_verifier.py::_HostPr03FabricServer._revoke_verified_locked
 dce2ffd33343aa70 engine/pr03_checkpoint_fanout/grader.py::grade_spec_across_mutants
-dde14e6990519d03 engine/oap_scorer.py::_validate_target_bytes
 e6210790672c4c31 engine/pr04_fenced_lease_lock/grader.py::grade_spec_across_mutants
-f5e9a91cf65be3f1 engine/oap_scorer.py::_load_handoff_payload

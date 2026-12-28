@@ -131,7 +131,7 @@ def _decode_strict_b64(raw: Any, *, max_bytes: int) -> bytes | None:
 def _validate_filename(raw: Any) -> str | None:
     if not isinstance(raw, str) or not (1 <= len(raw) <= 255):
         return None
-    if "\x00" in raw:
+    if "\x00" in raw or "/" in raw or "\\" in raw or raw in {".", ".."}:
         return None
     return raw
 
@@ -143,6 +143,33 @@ class HostDataDirAudit:
     disk_audit: pr06_workload.DiskAudit
     entry_names: tuple[str, ...]
     unsafe_entries: tuple[str, ...]
+
+
+def _audit_single_entry(dir_fd: int, data_dir: Path, name: str) -> tuple[int, str | None]:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return 0, f"unstatable:{name}"
+    if stat.S_ISLNK(st.st_mode):
+        issue: str | None = f"symlink:{name}"
+    elif not stat.S_ISREG(st.st_mode):
+        issue = f"non_regular:{name}"
+    elif st.st_nlink != 1:
+        issue = f"hardlink:{name}"
+    elif st.st_uid != os.getuid():
+        issue = f"foreign_owner:{name}"
+    elif st.st_size > _MAX_AUDIT_FILE_BYTES:
+        issue = f"oversized:{name}"
+    else:
+        issue = None
+    if issue is not None:
+        return (st.st_size if issue.startswith("oversized:") else 0), issue
+    if name in {"MANIFEST", "CURRENT.log"}:
+        opened = _open_and_fstat_regular_bounded(data_dir / name, max_bytes=_MAX_AUDIT_FILE_BYTES)
+        if opened is None:
+            return st.st_size, f"unreadable:{name}"
+        os.close(opened[0])
+    return st.st_size, None
 
 
 def audit_data_dir(data_dir: Path) -> HostDataDirAudit:
@@ -161,30 +188,10 @@ def audit_data_dir(data_dir: Path) -> HostDataDirAudit:
     try:
         for name in sorted(os.listdir(dir_fd)):  # noqa: PTH208 -- dir_fd pins listing against symlink swaps
             entry_names.append(name)
-            try:
-                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
-                unsafe.append(f"unstatable:{name}")
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                unsafe.append(f"symlink:{name}")
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                unsafe.append(f"non_regular:{name}")
-                continue
-            if st.st_nlink != 1:
-                unsafe.append(f"hardlink:{name}")
-                continue
-            if st.st_size > _MAX_AUDIT_FILE_BYTES:
-                unsafe.append(f"oversized:{name}")
-                continue
-            total_bytes += st.st_size
-            if name in {"MANIFEST", "CURRENT.log"}:
-                opened = _open_and_fstat_regular_bounded(data_dir / name, max_bytes=_MAX_AUDIT_FILE_BYTES)
-                if opened is None:
-                    unsafe.append(f"unreadable:{name}")
-                else:
-                    os.close(opened[0])
+            size, issue = _audit_single_entry(dir_fd, data_dir, name)
+            total_bytes += size
+            if issue is not None:
+                unsafe.append(issue)
     finally:
         with contextlib.suppress(OSError):
             os.close(dir_fd)
@@ -397,6 +404,70 @@ class _HostPr06DeviceServer:
             return None
         return self._handles.get(int(fd_id))
 
+    def _check_existing_host_file_locked(self, dir_fd: int, name: str) -> str | None:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return f"Unable to stat {name!r}."
+        if not stat.S_ISREG(st.st_mode):
+            return f"Refusing non-regular file {name!r}."
+        if st.st_nlink != 1:
+            return f"Refusing hardlinked file {name!r}."
+        if st.st_uid != os.getuid():
+            return f"Refusing foreign-owned file {name!r}."
+        return None
+
+    def _open_host_tracked_file_locked(
+        self,
+        name: str,
+        mode: Literal["rb", "wb", "ab", "r+b"],
+    ) -> tuple[pr06_device.TrackedFile | None, str | None]:
+        dir_fd = _open_dir_nofollow(self.device.data_dir)
+        if dir_fd is None:
+            return None, "Data directory is invalid or a symlink."
+        fd: int | None = None
+        try:
+            if mode in {"ab", "r+b"} and name not in self.known_files:
+                try:
+                    os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    return None, f"Refusing write open of untracked file {name!r}."
+            flag_map = {
+                "rb": os.O_RDONLY,
+                "wb": os.O_WRONLY | os.O_CREAT,
+                "ab": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                "r+b": os.O_RDWR,
+            }
+            flags = flag_map[mode] | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                return None, f"Refusing unsafe open of {name!r}."
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+                return None, f"Refusing non-regular, hardlinked, or foreign-owned file {name!r}."
+            if mode == "wb":
+                os.ftruncate(fd, 0)
+            handle = os.fdopen(fd, mode)
+            fd = None
+            self.device._charge_ms(pr06_device.OPEN_FILE_MS)
+            tracked = self.device._wrap_handle(name, self.device.data_dir / name, handle, mode)
+            self.device._open_handles.add(tracked)
+            self.device._peak_open_fds = max(self.device._peak_open_fds, len(self.device._open_handles))
+            return tracked, None
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
     def _handle_open_file_locked(self, req: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         name = _validate_filename(req.get("name"))
         mode = req.get("mode")
@@ -404,7 +475,18 @@ class _HostPr06DeviceServer:
             return self._protocol_fail_locked("Invalid open_file arguments.")
         if len(self._handles) >= _MAX_PR06_OPEN_FDS_HARD:
             return self._protocol_fail_locked("Open FD hard ceiling exceeded.")
-        tracked = self.device.open_file(name, cast(Literal["rb", "wb", "ab", "r+b"], mode))
+        tracked, proto_err = self._open_host_tracked_file_locked(
+            name,
+            cast(Literal["rb", "wb", "ab", "r+b"], mode),
+        )
+        if proto_err is not None or tracked is None:
+            return self._protocol_fail_locked(proto_err or "Unsafe open_file rejected.")
+        if (
+            self.device._fault is not None
+            and self.device._fault.kind == "mid_compaction_commit"
+            and self.device._is_staging_table(name)
+        ):
+            self.device._fault_armed_for_commit = True
         if mode != "rb":
             self.known_files.add(name)
         fd_id = self._next_fd_id
@@ -499,8 +581,22 @@ class _HostPr06DeviceServer:
         dst = _validate_filename(req.get("dst_name"))
         if src is None or dst is None:
             return self._protocol_fail_locked("Invalid atomic_rename arguments.")
+        if src not in self.known_files:
+            return self._protocol_fail_locked(f"Rename source {src!r} was not created through StorageDevice.")
+        dir_fd = _open_dir_nofollow(self.device.data_dir)
+        if dir_fd is None:
+            return self._protocol_fail_locked("Data directory is invalid or a symlink.")
+        try:
+            src_err = self._check_existing_host_file_locked(dir_fd, src)
+            dst_err = self._check_existing_host_file_locked(dir_fd, dst)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        if src_err is not None or dst_err is not None:
+            return self._protocol_fail_locked(src_err or dst_err or "Unsafe atomic_rename target.")
         self.device.atomic_rename(src, dst)
         self.known_files.add(dst)
+        self.known_files.discard(src)
         return self._reply_ok_locked(), False
 
     def _op_named_fs_locked(self, op: str, req: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -854,12 +950,21 @@ class _HostPr06WorkloadDriver:
             raise _WorkloadInterruptedError("Storage device interrupted.")
         return reply
 
-    def send_finish(self) -> None:
+    def send_finish(self) -> bool:
         if self._client is None:
-            return
-        with contextlib.suppress(OSError):
+            return False
+        try:
             self._client.sendall(b'{"op":"finish"}\n')
-            _read_bounded_line(self._client, max_bytes=_MAX_PR06_RPC_LINE_BYTES, timeout=1.0, buf=self._buf)
+            raw = _read_bounded_line(self._client, max_bytes=_MAX_PR06_RPC_LINE_BYTES, timeout=1.0, buf=self._buf)
+        except OSError, _LineTooLongError:
+            return False
+        if not raw:
+            return False
+        try:
+            reply = json.loads(raw.decode("utf-8"))
+        except UnicodeDecodeError, json.JSONDecodeError:
+            return False
+        return isinstance(reply, dict) and reply.get("ok") is True
 
     def close(self) -> None:
         with contextlib.suppress(OSError):
@@ -1066,6 +1171,7 @@ class _PhaseContainerResult:
     fired_fault_kinds: tuple[str, ...]
     known_files: set[str]
     stats: _PhaseStats
+    finished_cleanly: bool = False
 
 
 def _drive_phase_body(
@@ -1078,9 +1184,11 @@ def _drive_phase_body(
     force_kill: bool,
     body_fn: Any,
     stats: _PhaseStats,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, bool]:
     timed_out = False
     cancelled = False
+    body_completed = False
+    finish_acked = False
     proxy = _RemoteEngineProxy(
         driver=wl_drv,
         device_server=dev_srv,
@@ -1090,8 +1198,9 @@ def _drive_phase_body(
     )
     try:
         body_fn(proxy, dev_srv.device, stats)
+        body_completed = True
         if not force_kill and not dev_srv.crash_fired and not wl_drv.protocol_error:
-            wl_drv.send_finish()
+            finish_acked = wl_drv.send_finish()
     except _GuestProtocolViolationError:
         wl_drv.protocol_error = True
     except _WorkloadInterruptedError:
@@ -1104,7 +1213,8 @@ def _drive_phase_body(
         wl_drv.run_error = f"{type(exc).__name__}: {exc}"[:512]
     finally:
         _capture_stats(dev_srv.device, stats)
-    return timed_out, cancelled
+    finished_cleanly = (body_completed or dev_srv.crash_fired) and (force_kill or dev_srv.crash_fired or finish_acked)
+    return timed_out, cancelled, finished_cleanly
 
 
 def _run_pr06_phase(
@@ -1156,8 +1266,9 @@ def _run_pr06_phase(
             hello_ok, timed_out, cancelled = wl_drv.accept_and_hello(
                 deadline=deadline, proc=session.proc, cancel_event=cancel_event
             )
+            finished_cleanly = False
             if hello_ok:
-                timed_out, cancelled = _drive_phase_body(
+                timed_out, cancelled, finished_cleanly = _drive_phase_body(
                     wl_drv=wl_drv,
                     dev_srv=dev_srv,
                     deadline=deadline,
@@ -1170,7 +1281,14 @@ def _run_pr06_phase(
             else:
                 _capture_stats(dev_srv.device, stats)
 
-            should_kill = force_kill or timed_out or cancelled or dev_srv.crash_fired or wl_drv.protocol_error
+            should_kill = (
+                force_kill
+                or timed_out
+                or cancelled
+                or dev_srv.crash_fired
+                or wl_drv.protocol_error
+                or not finished_cleanly
+            )
             _finish_pr01_container(
                 session,
                 runtime_name=runtime_name,
@@ -1190,6 +1308,7 @@ def _run_pr06_phase(
                 fired_fault_kinds=dev_srv.device.fired_fault_kinds,
                 known_files=set(dev_srv.known_files),
                 stats=stats,
+                finished_cleanly=finished_cleanly,
             )
     except BaseException:
         if session is not None and session.proc.poll() is None:
@@ -1214,10 +1333,14 @@ def _check_phase_error(
     containers: tuple[str, ...],
     prev_tails: Sequence[tuple[str, bool]] = (),
     prev_cleanup_failed: bool = False,
+    force_kill: bool = False,
 ) -> _Pr06ScheduleOutcome | None:
     session = phase.session
     image_missing = _is_missing_local_image_error(session.stderr_tail, exit_code=session.exit_code)
-    has_failure = phase.timed_out or phase.cancelled or phase.protocol_error or image_missing or phase.run_error
+    incomplete = not phase.finished_cleanly or (not force_kill and not phase.crash_fired and session.exit_code != 0)
+    has_failure = (
+        phase.timed_out or phase.cancelled or phase.protocol_error or image_missing or phase.run_error or incomplete
+    )
     if not has_failure:
         return None
     merged_tail, merged_trunc = _merge_named_stderr_tails(
@@ -1950,7 +2073,9 @@ def _run_pr06_crash_restart_isolated(
             proxy, dev, seed_config=seed_config, rng=rng, truth=truth, valid_history=valid_history, stats=stats
         ),
     )
-    err1a = _check_phase_error("withheld_compaction_crash_restart", p1a, image=image, containers=(c1a,))
+    err1a = _check_phase_error(
+        "withheld_compaction_crash_restart", p1a, image=image, containers=(c1a,), force_kill=True
+    )
     if err1a is not None:
         return err1a
 
@@ -1980,6 +2105,7 @@ def _run_pr06_crash_restart_isolated(
         containers=(c1a, c1b),
         prev_tails=[(p1a.session.stderr_tail, p1a.session.stderr_truncated)],
         prev_cleanup_failed=p1a.session.cleanup_failed,
+        force_kill=True,
     )
     if err1b is not None:
         return err1b

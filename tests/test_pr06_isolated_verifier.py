@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from engine.pr06_wal_compaction_snapshot import grader as pr06_grader
 from engine.pr06_wal_compaction_snapshot import isolated_verifier as pr06_iso
@@ -279,6 +280,72 @@ class Pr06IsolatedVerifierContractTests(unittest.TestCase):
             sym_dir.symlink_to(data_dir)
             assert pr06_iso.audit_data_dir(sym_dir).unsafe_entries == ("data_dir_invalid_or_symlink",)
 
+            # Foreign UID entries rejected by audit_data_dir.
+            with mock.patch(
+                "engine.pr06_wal_compaction_snapshot.isolated_verifier.os.getuid", return_value=os.getuid() + 1
+            ):
+                foreign_audit = pr06_iso.audit_data_dir(data_dir)
+            assert "foreign_owner:wal.log" in foreign_audit.unsafe_entries
+
+    def test_early_exit_fifo_open_and_untracked_rename_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr06_fail_closed_") as tmp:
+            data_dir = Path(tmp)
+            # Early guest exit (finished_cleanly=False or nonzero exit_code) must never pass.
+            fake_session = pr06_iso._GuestContainerSession(
+                container_name="fake",
+                proc=mock.MagicMock(),
+                stdout_sink=[],
+                stderr_sink=[],
+                reader_errors=[],
+                started_threads=[],
+                stderr_tail="",
+                stderr_truncated=False,
+                exit_code=0,
+                cleanup_failed=False,
+            )
+            incomplete_phase = pr06_iso._PhaseContainerResult(
+                session=fake_session,
+                implementation="StorageEngine",
+                protocol_error=False,
+                run_error=None,
+                timed_out=False,
+                cancelled=False,
+                crash_fired=False,
+                fired_fault_kinds=(),
+                known_files=set(),
+                stats=pr06_iso._PhaseStats(),
+                finished_cleanly=False,
+            )
+            err = pr06_iso._check_phase_error(
+                "visible_dev", incomplete_phase, image=DEFAULT_IMAGE, containers=("fake",)
+            )
+            assert err is not None
+            assert err.passed is False
+
+            # Opening a guest FIFO via device server must fail with protocol_error without blocking.
+            fifo = data_dir / "guest_fifo"
+            os.mkfifo(fifo)
+            srv = pr06_iso._HostPr06DeviceServer(data_dir)
+            try:
+                reply, close_now = srv._handle_open_file_locked({"name": "guest_fifo", "mode": "rb"})
+                assert reply["ok"] is False
+                assert close_now is True
+                assert srv.protocol_error is True
+
+                # Direct guest file not created via StorageDevice cannot be renamed into known_files.
+                sneaky = data_dir / "direct.tmp"
+                sneaky.write_bytes(b"bypass")
+                srv.protocol_error = False
+                ren_reply, ren_close = srv._op_atomic_rename_locked(
+                    {"src_name": "direct.tmp", "dst_name": "sst_000001.sst"}
+                )
+                assert ren_reply["ok"] is False
+                assert ren_close is True
+                assert srv.protocol_error is True
+                assert "sst_000001.sst" not in srv.known_files
+            finally:
+                srv.close()
+
     def _assert_raw_triggers_protocol_error(self, data_dir: Path, payload: bytes) -> None:
         srv = pr06_iso._HostPr06DeviceServer(data_dir)
         cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -316,15 +383,15 @@ class Pr06IsolatedVerifierContractTests(unittest.TestCase):
             self._assert_raw_triggers_protocol_error(data_dir, b"{not-json\n")
             self._assert_raw_triggers_protocol_error(data_dir, b"A" * (pr06_iso._MAX_PR06_RPC_LINE_BYTES + 64) + b"\n")
 
-            # 3. Path escape returns ValueError without crashing server or writing outside data_dir.
+            # 3. Path escape fails closed with ProtocolError without crashing server or writing outside data_dir.
             srv4 = pr06_iso._HostPr06DeviceServer(data_dir)
             cli4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 cli4.connect(("127.0.0.1", srv4.port))
                 reply4 = _send_and_recv_json(cli4, {"op": "open_file", "name": "../escape.txt", "mode": "wb"})
                 assert reply4["ok"] is False
-                assert reply4["error_type"] == "ValueError"
-                assert srv4.protocol_error is False
+                assert reply4["error_type"] == "ProtocolError"
+                assert srv4.protocol_error is True
             finally:
                 cli4.close()
                 srv4.close()

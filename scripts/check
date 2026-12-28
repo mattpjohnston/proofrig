@@ -166,9 +166,11 @@ run_policy_and_static_python() {
   bash scripts/check-repo-pstack.sh .
   bash tools/newbot-lint.sh --repo .
 
-  ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
-  ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
-  ty check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ruff check --no-cache docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ruff format --no-cache --check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+  ty check docs/venture/model engine tests scripts/run_sandbox_tests.py scripts/analyze_release1.py scripts/check_python_dup_bodies.py scripts/test_check_python_dup_bodies.py .agents/skills/verify-proofrig/scripts/verify-proofrig
+
+  python3 scripts/check_python_dup_bodies.py
 
   python3 docs/venture/model/chaos_check.py | diff -u docs/venture/model/chaos_check.txt -
   python3 docs/venture/model/economics.py | diff -u docs/venture/model/economics.txt -
@@ -220,7 +222,8 @@ PY
     tests.test_multilingual_sandbox.MultilingualSandboxContractTests \
     tests.test_factory_scoring.FactoryScoringContractTests \
     tests.test_release1_analysis.Release1AnalysisContractTests \
-    tests.test_verify_proofrig.VerifyProofrigContractTests
+    tests.test_verify_proofrig.VerifyProofrigContractTests \
+    scripts.test_check_python_dup_bodies
 }
 
 run_web_lane() {

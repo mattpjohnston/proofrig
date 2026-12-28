@@ -291,7 +291,7 @@ class VerifyProofrigContractTests(unittest.TestCase):
         web_port: int,
         api_script: str,
         web_script: str,
-        timeout_s: int = 10,
+        timeout_s: float = 10,
         port_free: bool = True,
     ) -> tuple[int, dict[str, Any], list[tuple[list[str], dict[str, str]]]]:
         real_popen = subprocess.Popen
@@ -519,6 +519,791 @@ class VerifyProofrigContractTests(unittest.TestCase):
             assert "web boom line" in payload_web["web_log"]
             assert len(spawned_web) == 2
             assert json.loads((run_web / "state.json").read_text(encoding="utf-8"))["status"] == "failed"
+
+    def test_launch_timeout_and_unexpected_bound_port_stop_started_processes(self) -> None:
+        mod = _load_helper_module()
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch-fail-") as tmp:
+            root = Path(tmp)
+
+            # 1. API startup timeout fails cleanly and stops the API process without starting web.
+            run_api_to = root / "api-timeout"
+            code_api_to, payload_api_to, spawned_api_to = self._run_launch_with_stubs(
+                mod,
+                run_api_to,
+                api_port=0,
+                web_port=0,
+                api_script="import time; time.sleep(30)\n",
+                web_script="import time; time.sleep(30)\n",
+                timeout_s=0.4,
+            )
+            assert code_api_to == 1
+            assert payload_api_to["ok"] is False
+            assert "timed out waiting for api listening URL" in payload_api_to["error"]
+            assert len(spawned_api_to) == 1
+            api_to_state = json.loads((run_api_to / "state.json").read_text(encoding="utf-8"))
+            assert api_to_state["status"] == "failed"
+            assert mod.live_managed_pids(api_to_state["processes"]["api"]) == []
+
+            # 2. Web startup timeout fails cleanly and stops both API and web processes.
+            run_web_to = root / "web-timeout"
+            api_ready = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49108 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            code_web_to, payload_web_to, spawned_web_to = self._run_launch_with_stubs(
+                mod,
+                run_web_to,
+                api_port=0,
+                web_port=0,
+                api_script=api_ready,
+                web_script="import time; time.sleep(30)\n",
+                timeout_s=2.0,
+            )
+            assert code_web_to == 1
+            assert payload_web_to["ok"] is False
+            assert "timed out waiting for web listening URL" in payload_web_to["error"]
+            assert len(spawned_web_to) == 2
+            web_to_state = json.loads((run_web_to / "state.json").read_text(encoding="utf-8"))
+            assert web_to_state["status"] == "failed"
+            assert mod.live_managed_pids(web_to_state["processes"]["api"]) == []
+            assert mod.live_managed_pids(web_to_state["processes"]["web"]) == []
+
+            # 3. API binding a different port than requested fails closed and stops the API process.
+            run_api_mismatch = root / "api-mismatch"
+            api_wrong = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49111 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            code_am, payload_am, spawned_am = self._run_launch_with_stubs(
+                mod,
+                run_api_mismatch,
+                api_port=49110,
+                web_port=0,
+                api_script=api_wrong,
+                web_script="import time; time.sleep(30)\n",
+            )
+            assert code_am == 1
+            assert payload_am["ok"] is False
+            assert "api bound port 49111, expected requested port 49110" in payload_am["error"]
+            assert len(spawned_am) == 1
+            am_state = json.loads((run_api_mismatch / "state.json").read_text(encoding="utf-8"))
+            assert am_state["status"] == "failed"
+            assert mod.live_managed_pids(am_state["processes"]["api"]) == []
+
+            # 4. Web binding a different port than requested fails closed and stops both processes.
+            run_web_mismatch = root / "web-mismatch"
+            api_ok = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49110 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            web_wrong = "import time\nprint('  Local:   http://127.0.0.1:49113/', flush=True)\ntime.sleep(30)\n"
+            code_wm, payload_wm, spawned_wm = self._run_launch_with_stubs(
+                mod,
+                run_web_mismatch,
+                api_port=49110,
+                web_port=49112,
+                api_script=api_ok,
+                web_script=web_wrong,
+            )
+            assert code_wm == 1
+            assert payload_wm["ok"] is False
+            assert "web bound unexpected or colliding port 49113" in payload_wm["error"]
+            assert len(spawned_wm) == 2
+            wm_state = json.loads((run_web_mismatch / "state.json").read_text(encoding="utf-8"))
+            assert wm_state["status"] == "failed"
+            assert mod.live_managed_pids(wm_state["processes"]["api"]) == []
+            assert mod.live_managed_pids(wm_state["processes"]["web"]) == []
+
+    def test_launch_popen_oserror_and_deferred_signal_stop_children(self) -> None:
+        mod = _load_helper_module()
+        real_popen = subprocess.Popen
+        real_proc_stat = mod.proc_stat
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        archive_bytes = _make_gzip_tar({"proofrig-pr01-starter/checkout.py": b"pass\n"})
+        api_ready = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:49120 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            if url.endswith("/api/starter/pr01"):
+                return 200, "application/gzip", archive_bytes
+            return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch-sig-") as tmp:
+            root = Path(tmp)
+
+            # 1. Vite Popen raising OSError stops the already-started API process cleanly.
+            run_oserr = root / "vite-oserror"
+
+            def _popen_oserror(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+                if "preview" in cmd:
+                    raise OSError("vite missing")
+                return real_popen([sys.executable, "-c", api_ready], **kwargs)
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                    mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                    mock.patch.object(mod.subprocess, "Popen", side_effect=_popen_oserror),
+                ):
+                    code_oe, payload_oe = _invoke_helper_fn(
+                        mod.cmd_launch,
+                        argparse.Namespace(run_dir=str(run_oserr), api_port=0, web_port=0, timeout_s=5),
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            assert code_oe == 1
+            assert payload_oe["ok"] is False
+            assert "vite missing" in payload_oe["error"]
+            oe_state = json.loads((run_oserr / "state.json").read_text(encoding="utf-8"))
+            assert oe_state["status"] == "failed"
+            assert mod.live_managed_pids(oe_state["processes"]["api"]) == []
+
+            # 2. SIGINT delivered between Popen and proc_stat() is deferred until registration and stops the child.
+            run_sig = root / "deferred-sigint"
+            sent = {"done": False}
+
+            def _stat_sending_sigint(pid: int) -> tuple[int, int, int] | None:
+                if not sent["done"]:
+                    sent["done"] = True
+                    os.kill(os.getpid(), signal.SIGINT)
+                return real_proc_stat(pid)
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(mod, "proc_stat", side_effect=_stat_sending_sigint),
+                    mock.patch.object(
+                        mod.subprocess,
+                        "Popen",
+                        side_effect=lambda _cmd, **kw: real_popen([sys.executable, "-c", api_ready], **kw),
+                    ),
+                ):
+                    code_sig, payload_sig = _invoke_helper_fn(
+                        mod.cmd_launch,
+                        argparse.Namespace(run_dir=str(run_sig), api_port=0, web_port=0, timeout_s=5),
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            assert sent["done"] is True
+            assert code_sig == 128 + signal.SIGINT
+            assert payload_sig["ok"] is False
+            sig_state = json.loads((run_sig / "state.json").read_text(encoding="utf-8"))
+            assert sig_state["status"] == "interrupted"
+            assert mod.live_managed_pids(sig_state["processes"]["api"]) == []
+
+    def test_parse_web_port_pid_reuse_and_doctor_empty_urls(self) -> None:
+        mod = _load_helper_module()
+        # 1. Truncated web log line must not match until trailing slash, whitespace, or newline arrives.
+        assert mod._parse_url_port("  Local:   http://127.0.0.1:462", mod._WEB_READY_RE) is None
+        assert mod._parse_url_port("  Local:   http://127.0.0.1:46234/", mod._WEB_READY_RE) == 46234
+        assert mod._parse_url_port("  Local:   http://127.0.0.1:46234\n", mod._WEB_READY_RE) == 46234
+
+        # 2. Reused PGID leader with mismatched start_ticks must be rejected.
+        fake_proc_dir = mock.MagicMock()
+        fake_entries = [mock.MagicMock(name="5000"), mock.MagicMock(name="5001")]
+        fake_entries[0].name = "5000"
+        fake_entries[1].name = "5001"
+        fake_proc_dir.iterdir.return_value = fake_entries
+
+        def _fake_stat(pid: int) -> tuple[int, int, int] | None:
+            return {5000: (5000, 5000, 200), 5001: (5000, 5000, 205)}.get(pid)
+
+        with (
+            mock.patch.object(mod, "proc_stat", side_effect=_fake_stat),
+            mock.patch.object(mod, "Path", return_value=fake_proc_dir),
+        ):
+            assert mod.pgid_member_pids(5000, 100) == []
+            assert mod.pgid_member_pids(5000, 200) == [5000, 5001]
+
+        # 3. doctor emits structured failure JSON when URLs are empty after a failed ephemeral launch.
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-doc-empty-") as tmp:
+            run_doc = Path(tmp) / "doctor-empty"
+            run_doc.mkdir()
+            fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+            mod.write_state(
+                run_doc,
+                {
+                    "schema": "proofrig.verify_state/1",
+                    "status": "failed",
+                    "api_url": "",
+                    "web_url": "",
+                    "api_port": 0,
+                    "web_port": 0,
+                    "build": fake_build,
+                    "engine": {"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    "processes": {},
+                },
+            )
+            with (
+                mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                mock.patch.object(
+                    mod,
+                    "compute_engine_hashes",
+                    return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                ),
+            ):
+                doc_code, doc_payload = _invoke_helper_fn(mod.cmd_doctor, argparse.Namespace(run_dir=str(run_doc)))
+            assert doc_code == 1
+            assert doc_payload["ok"] is False
+            assert doc_payload["checks"]["api_health_ok"] is False
+            assert doc_payload["checks"]["web_root_ok"] is False
+            assert doc_payload["checks"]["web_starter_proxy_ok"] is False
+            assert doc_payload["api_health"]["error"] == "missing or invalid api_url"
+
+    def test_launch_peer_exit_expired_deadline_and_vite_port_retry(self) -> None:
+        mod = _load_helper_module()
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch-edge-") as tmp:
+            root = Path(tmp)
+
+            # 1. API crash during web URL wait fails immediately instead of hanging for web timeout.
+            run_peer = root / "peer-exit"
+            api_crash = (
+                "import sys, time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49121 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(0.3)\n"
+                "print('api crashed mid-web', file=sys.stderr, flush=True)\n"
+                "sys.exit(7)\n"
+            )
+            code_pe, payload_pe, _ = self._run_launch_with_stubs(
+                mod,
+                run_peer,
+                api_port=0,
+                web_port=0,
+                api_script=api_crash,
+                web_script="import time; time.sleep(30)\n",
+                timeout_s=10.0,
+            )
+            assert code_pe == 1
+            assert payload_pe["ok"] is False
+            assert "api exited during startup (code 7)" in payload_pe["error"]
+            assert "api crashed mid-web" in payload_pe["api_log"]
+
+            # 2. Expired deadline never passes readiness even when logs and HTTP return valid responses.
+            log_file = root / "api.log"
+            log_file.write_text("ProofRig grader API listening on http://127.0.0.1:49122 (Ctrl-C to stop)\n")
+            live_proc = mock.MagicMock()
+            live_proc.poll.return_value = None
+            with mock.patch.object(mod.time, "monotonic", return_value=100.0):
+                port, err = mod._wait_for_process_port("api", live_proc, log_file, mod._API_READY_RE, 99.0)
+                assert port is None
+                assert err is not None
+                assert "timed out" in err
+                fake_state = {
+                    "api_port": 49122,
+                    "api_url": "http://127.0.0.1:49122",
+                    "web_port": 49123,
+                    "web_url": "http://127.0.0.1:49123",
+                    "processes": {"api": {"pid": 1, "pgid": 1, "start_ticks": 1}},
+                }
+                api_err = mod._wait_for_api_ready(fake_state, live_proc, log_file, 99.0)
+                assert api_err is not None
+                assert "timed out" in api_err
+                web_err = mod._wait_for_web_and_bridge_ready(
+                    fake_state, {"api": live_proc, "web": live_proc}, {"api": log_file, "web": log_file}, 99.0
+                )
+                assert web_err is not None
+                assert "timed out" in web_err
+
+            # 3. Vite --port 0 retries when Vite exits with 'Port <n> is already in use'.
+            run_retry = root / "vite-retry"
+            marker = root / "retried"
+            api_ok = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49124 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            web_retry = (
+                "import pathlib, sys, time\n"
+                f"m = pathlib.Path({str(marker)!r})\n"
+                "if not m.exists():\n"
+                "    m.write_text('1')\n"
+                "    print('Error: Port 49125 is already in use', flush=True)\n"
+                "    sys.exit(1)\n"
+                "print('  Local:   http://127.0.0.1:49126/', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            code_rt, payload_rt, spawned_rt = self._run_launch_with_stubs(
+                mod,
+                run_retry,
+                api_port=0,
+                web_port=0,
+                api_script=api_ok,
+                web_script=web_retry,
+                timeout_s=10.0,
+            )
+            try:
+                assert code_rt == 0, payload_rt
+                assert payload_rt["web_port"] == 49126
+                assert len(spawned_rt) == 3
+            finally:
+                if (run_retry / "state.json").is_file():
+                    _invoke_helper_fn(mod.cmd_cleanup, argparse.Namespace(run_dir=str(run_retry)))
+
+    def test_stop_unregistered_proc_and_log_close_error(self) -> None:
+        mod = _load_helper_module()
+        real_popen = subprocess.Popen
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        api_ready = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:49130 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        # 1. _stop_unregistered_proc terminates a live child process.
+        unreg = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        assert unreg.poll() is None
+        mod._stop_unregistered_proc(unreg)
+        assert unreg.poll() is not None
+
+        # 2. Log-file close() OSError right after Popen stops the just-spawned process.
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-codex2a-") as tmp:
+            run_close = Path(tmp) / "log-close-err"
+            spawned_close: list[subprocess.Popen[Any]] = []
+            real_open = Path.open
+
+            class _FailCloseFile:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def fileno(self) -> int:
+                    return self._inner.fileno()
+
+                def close(self) -> None:
+                    self._inner.close()
+                    raise OSError("disk close error")
+
+                def __getattr__(self, attr: str) -> Any:
+                    return getattr(self._inner, attr)
+
+            def _open_wrap(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(self_path, *args, **kwargs)
+                return _FailCloseFile(fh) if self_path.name == "api.log" and args and args[0] == "wb" else fh
+
+            def _popen_cap(_cmd: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                p = real_popen([sys.executable, "-c", api_ready], **kw)
+                spawned_close.append(p)
+                return p
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(Path, "open", new=_open_wrap),
+                    mock.patch.object(mod.subprocess, "Popen", side_effect=_popen_cap),
+                ):
+                    c_err, p_err = _invoke_helper_fn(
+                        mod.cmd_launch, argparse.Namespace(run_dir=str(run_close), api_port=0, web_port=0, timeout_s=5)
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            assert c_err == 1
+            assert "disk close error" in p_err["error"]
+            assert len(spawned_close) == 1
+            assert spawned_close[0].poll() is not None
+
+    def test_final_write_state_error_stops_started_services(self) -> None:
+        mod = _load_helper_module()
+        real_popen = subprocess.Popen
+        real_write_state = mod.write_state
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        archive_bytes = _make_gzip_tar({"proofrig-pr01-starter/checkout.py": b"pass\n"})
+        api_ready = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:49130 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        web_ready = "import time\nprint('  Local:   http://127.0.0.1:49131/', flush=True)\ntime.sleep(30)\n"
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            if url.endswith("/api/starter/pr01"):
+                return 200, "application/gzip", archive_bytes
+            return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-codex2aa-") as tmp:
+            run_ws = Path(tmp) / "final-write-err"
+
+            def _fail_ready_write(rd: Path, st: dict[str, Any]) -> None:
+                if st.get("status") == "ready":
+                    raise OSError("final state write failed")
+                real_write_state(rd, st)
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                    mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                    mock.patch.object(mod, "write_state", side_effect=_fail_ready_write),
+                    mock.patch.object(
+                        mod.subprocess,
+                        "Popen",
+                        side_effect=lambda cmd, **kw: real_popen(
+                            [sys.executable, "-c", api_ready if "engine.cli" in cmd else web_ready], **kw
+                        ),
+                    ),
+                ):
+                    c_ws, p_ws = _invoke_helper_fn(
+                        mod.cmd_launch, argparse.Namespace(run_dir=str(run_ws), api_port=0, web_port=0, timeout_s=5)
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            assert c_ws == 1
+            assert "final state write failed" in p_ws["error"]
+            ws_state = json.loads((run_ws / "state.json").read_text(encoding="utf-8"))
+            assert ws_state["status"] == "failed"
+            assert mod.live_managed_pids(ws_state["processes"]["api"]) == []
+            assert mod.live_managed_pids(ws_state["processes"]["web"]) == []
+
+    def test_deadline_enforcement_across_checks_and_spawn(self) -> None:
+        mod = _load_helper_module()
+        archive_bytes = _make_gzip_tar({"proofrig-pr01-starter/checkout.py": b"pass\n"})
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            if url.endswith("/api/starter/pr01"):
+                return 200, "application/gzip", archive_bytes
+            return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+        with mock.patch.object(mod.time, "monotonic", return_value=10.0):
+            assert abs(float(mod._remaining_timeout(10.01, 2.5)) - 0.01) < 1e-6
+            assert mod._remaining_timeout(10.0, 2.5) is None
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-codex2b-") as tmp:
+            root = Path(tmp)
+            clock = {"now": 10.0}
+
+            def _slow_owners(_port: int, _rec: dict[str, Any]) -> list[int]:
+                clock["now"] = 20.0
+                return [os.getpid()]
+
+            log_file = root / "slow.log"
+            log_file.write_text("ok\n")
+            live_proc = mock.MagicMock()
+            live_proc.poll.return_value = None
+            fake_state = {
+                "api_port": 49130,
+                "api_url": "http://127.0.0.1:49130",
+                "web_port": 49131,
+                "web_url": "http://127.0.0.1:49131",
+                "processes": {
+                    "api": {"pid": 1, "pgid": 1, "start_ticks": 1},
+                    "web": {"pid": 2, "pgid": 2, "start_ticks": 2},
+                },
+            }
+            with (
+                mock.patch.object(mod.time, "monotonic", side_effect=lambda: clock["now"]),
+                mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                mock.patch.object(mod, "port_owner_pids", side_effect=_slow_owners),
+            ):
+                api_slow_err = mod._wait_for_api_ready(fake_state, live_proc, log_file, 15.0)
+                assert api_slow_err is not None
+                assert "timed out" in api_slow_err
+                clock["now"] = 10.0
+                web_slow_err = mod._wait_for_web_and_bridge_ready(
+                    fake_state, {"api": live_proc, "web": live_proc}, {"api": log_file, "web": log_file}, 15.0
+                )
+                assert web_slow_err is not None
+                assert "timed out" in web_slow_err
+
+                clock["now"] = 10.0
+
+                def _slow_bridge_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+                    if url.endswith("/api/starter/pr01"):
+                        clock["now"] = 20.0
+                        return 200, "application/gzip", archive_bytes
+                    return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+                with (
+                    mock.patch.object(mod, "http_request", side_effect=_slow_bridge_http),
+                    mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                ):
+                    bridge_slow_err = mod._wait_for_web_and_bridge_ready(
+                        fake_state, {"api": live_proc, "web": live_proc}, {"api": log_file, "web": log_file}, 15.0
+                    )
+                assert bridge_slow_err is not None
+                assert "web=True, bridge=False" in bridge_slow_err
+
+            # Delayed log-file open crossing deadline fails before calling Popen.
+            real_open = Path.open
+            clock["now"] = 10.0
+            spawn_calls: list[list[str]] = []
+
+            def _slow_open(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+                if self_path.name == "web.log" and args and args[0] == "wb":
+                    clock["now"] = 20.0
+                return real_open(self_path, *args, **kwargs)
+
+            with (
+                mock.patch.object(mod.time, "monotonic", side_effect=lambda: clock["now"]),
+                mock.patch.object(Path, "open", new=_slow_open),
+                mock.patch.object(
+                    mod.subprocess, "Popen", side_effect=lambda cmd, **_kw: spawn_calls.append(list(cmd))
+                ),
+            ):
+                sc, sp = _invoke_helper_fn(
+                    lambda _a: mod._spawn_service(
+                        "web",
+                        ["vite", "preview"],
+                        root,
+                        {},
+                        run_dir=root,
+                        state={"processes": {}},
+                        procs={},
+                        logs={"api": log_file, "web": root / "web.log"},
+                        stop_all=lambda _s: None,
+                        on_signal=lambda _s, _f: None,
+                        deadline=15.0,
+                    ),
+                    argparse.Namespace(),
+                )
+            assert sc == 1
+            assert "timed out before starting web" in sp["error"]
+            assert spawn_calls == []
+
+    def test_malformed_urls_rejected_by_doctor_and_api(self) -> None:
+        mod = _load_helper_module()
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-badurl-") as tmp:
+            root = Path(tmp)
+            for idx, bad_url in enumerate(
+                ("http://[", "http://127.0.0.1:bad", "http://a b:80", "http://127.0.0.1:80\n")
+            ):
+                run_bad = root / f"bad-url-{idx}"
+                run_bad.mkdir()
+                mod.write_state(
+                    run_bad,
+                    {
+                        "schema": "proofrig.verify_state/1",
+                        "status": "failed",
+                        "api_url": bad_url,
+                        "web_url": bad_url,
+                        "api_port": 8787,
+                        "web_port": 4173,
+                        "build": fake_build,
+                        "engine": {"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                        "processes": {},
+                    },
+                )
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                ):
+                    dc, dp = _invoke_helper_fn(mod.cmd_doctor, argparse.Namespace(run_dir=str(run_bad)))
+                assert dc == 1
+                assert dp["ok"] is False
+                assert dp["checks"]["api_health_ok"] is False
+                ac, ap = _invoke_helper_fn(
+                    mod.cmd_api,
+                    argparse.Namespace(run_dir=str(run_bad), target="api", path="/api/health"),
+                )
+                assert ac == 1
+                assert ap["ok"] is False
+                assert "invalid api_url" in ap["error"]
+
+    def test_pre_stat_vite_port_in_use_retry_succeeds(self) -> None:
+        mod = _load_helper_module()
+        real_popen = subprocess.Popen
+        real_proc_stat = mod.proc_stat
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        archive_bytes = _make_gzip_tar({"proofrig-pr01-starter/checkout.py": b"pass\n"})
+        api_ready = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:49130 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        web_ready = "import time\nprint('  Local:   http://127.0.0.1:49131/', flush=True)\ntime.sleep(30)\n"
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            if url.endswith("/api/starter/pr01"):
+                return 200, "application/gzip", archive_bytes
+            return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-codex2c-") as tmp:
+            run_pre_retry = Path(tmp) / "pre-stat-retry"
+            stat_calls = {"web_first": True}
+            pre_retry_pids: dict[str, int] = {}
+            web_count = {"n": 0}
+
+            def _pre_stat_mock(pid: int) -> tuple[int, int, int] | None:
+                if stat_calls["web_first"] and pid == pre_retry_pids.get("web1"):
+                    stat_calls["web_first"] = False
+                    return None
+                return real_proc_stat(pid)
+
+            def _popen_pre_retry(cmd: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                if "engine.cli" in cmd:
+                    return real_popen([sys.executable, "-c", api_ready], **kw)
+                web_count["n"] += 1
+                if web_count["n"] == 1:
+                    fail_src = "import sys; print('Port 49200 is already in use', flush=True); sys.exit(1)"
+                    p = real_popen([sys.executable, "-c", fail_src], **kw)
+                    pre_retry_pids["web1"] = p.pid
+                    p.wait(timeout=2.0)
+                    return p
+                return real_popen([sys.executable, "-c", web_ready], **kw)
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                    mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                    mock.patch.object(mod, "proc_stat", side_effect=_pre_stat_mock),
+                    mock.patch.object(mod.subprocess, "Popen", side_effect=_popen_pre_retry),
+                ):
+                    c_pr, p_pr = _invoke_helper_fn(
+                        mod.cmd_launch,
+                        argparse.Namespace(run_dir=str(run_pre_retry), api_port=0, web_port=0, timeout_s=10),
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            try:
+                assert c_pr == 0, p_pr
+                assert web_count["n"] == 2
+                assert p_pr["web_port"] == 49131
+            finally:
+                if (run_pre_retry / "state.json").is_file():
+                    _invoke_helper_fn(mod.cmd_cleanup, argparse.Namespace(run_dir=str(run_pre_retry)))
+
+    def test_vite_port_in_use_stops_after_three_spawns(self) -> None:
+        mod = _load_helper_module()
+        real_popen = subprocess.Popen
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+        api_ready = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:49130 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            return 200, "text/html", b""
+
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-codex2d-") as tmp:
+            run_exhaust = Path(tmp) / "exhaust-retry"
+            exhaust_count = {"n": 0}
+
+            def _popen_exhaust(cmd: list[str], **kw: Any) -> subprocess.Popen[Any]:
+                if "engine.cli" in cmd:
+                    return real_popen([sys.executable, "-c", api_ready], **kw)
+                exhaust_count["n"] += 1
+                fail_src = "import sys; print('Port 49200 is already in use', flush=True); sys.exit(1)"
+                p = real_popen([sys.executable, "-c", fail_src], **kw)
+                p.wait(timeout=2.0)
+                return p
+
+            prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                    mock.patch.object(mod, "working_runtimes", return_value=[]),
+                    mock.patch.object(
+                        mod,
+                        "cleanup_sandbox_containers",
+                        return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "compute_engine_hashes",
+                        return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
+                    ),
+                    mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                    mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                    mock.patch.object(mod.subprocess, "Popen", side_effect=_popen_exhaust),
+                ):
+                    c_ex, p_ex = _invoke_helper_fn(
+                        mod.cmd_launch,
+                        argparse.Namespace(run_dir=str(run_exhaust), api_port=0, web_port=0, timeout_s=10),
+                    )
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+            assert c_ex == 1
+            assert p_ex["ok"] is False
+            assert exhaust_count["n"] == 3
+            ex_state = json.loads((run_exhaust / "state.json").read_text(encoding="utf-8"))
+            assert mod.live_managed_pids(ex_state["processes"]["api"]) == []
 
 
 if __name__ == "__main__":

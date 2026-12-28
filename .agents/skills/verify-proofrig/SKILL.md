@@ -15,13 +15,13 @@ VERIFY=.agents/skills/verify-proofrig/scripts/verify-proofrig
 
 ## Launch
 
-Ensure dependencies are installed (`uv sync --locked`, `pnpm --dir apps/web install --frozen-lockfile`) and build a fresh web production bundle before launching. The helper refuses a missing or stale build, refuses a non-empty `--run-dir`, and refuses occupied explicit ports:
+Ensure dependencies are installed with `uv sync --locked` and `pnpm --dir apps/web install --frozen-lockfile`. Build a fresh web production bundle before launching. The helper refuses a missing or stale build, a non-empty `--run-dir`, and occupied explicit ports:
 
 ```bash
 pnpm --dir apps/web run build
 ```
 
-Pick a fresh, nonexistent or empty temporary run directory under `/tmp` and launch both the local Grader HTTP API (`python -m engine.cli serve`) and the built web preview (`apps/web/node_modules/.bin/vite preview --host 127.0.0.1 --port 0 --bypass-lock` by default, or `--port <port> --strictPort --bypass-lock` when an explicit port is passed):
+Pick a fresh, nonexistent or empty temporary run directory under `/tmp` and launch both the local Grader HTTP API and the built web preview. The API runs `python -m engine.cli serve`. The web preview runs `apps/web/node_modules/.bin/vite preview --host 127.0.0.1 --port 0 --bypass-lock` by default, or passes `--port <port> --strictPort --bypass-lock` when you supply an explicit port:
 
 ```bash
 RUN_DIR="/tmp/proofrig-verify-$(date +%s)-$$"
@@ -32,7 +32,7 @@ What `launch` enforces:
 
 - Refuses any non-empty `--run-dir` or non-directory path.
 - Refuses a missing or stale web production build under `apps/web/.cloudflare/output/v1/`.
-- Checks that any explicit API or web ports are free and distinct, starts each server with `--port 0` when unset so the OS binds an ephemeral port, reads each bound port from the startup log, and points the web preview at this run's grader with `PROOFRIG_GRADER_URL`.
+- Checks that any explicit API or web ports are free and distinct. Starts the Grader API with `--port 0` when unset so the OS binds an ephemeral port directly. Starts the web preview with `--port 0` when unset, avoiding port probing in `verify-proofrig` itself. Pinned Vite 8.4.5 probes and closes an ephemeral socket internally before rebinding on `--port 0`, so `launch` retries Vite up to 2 times if it exits with `Port <n> is already in use`. Reads each bound port from the startup log and points the web preview at this run's grader with `PROOFRIG_GRADER_URL`.
 - Writes `$RUN_DIR/state.json` atomically before spawning and updates it with PIDs, PGIDs, session IDs, `/proc/<pid>/stat` start ticks, build SHA-256, `engine/` file SHA-256 hashes, and a unique `PROOFRIG_SANDBOX_RUN_ID` before waiting for readiness.
 - Waits until `GET /api/health` on the Grader API returns HTTP `200` with `"ok": true`, `GET /` on the web preview returns HTTP `200` containing `ProofRig` and `Would you ship`, both listening sockets are owned by this run's process groups via `/proc/net/tcp{,6}` and `/proc/<pid>/fd`, and `GET /api/starter/pr01` through the web preview returns a valid gzip archive.
 - Stops only the processes and labeled containers it started if startup fails or receives `SIGINT` or `SIGTERM`.

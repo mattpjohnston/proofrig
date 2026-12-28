@@ -1235,8 +1235,8 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pr4-neg-ver-") as tmp:
             state = pr04_iso._HostPr04State(sched, Path(tmp) / "store")
             try:
-                # Seed a synthetic negative stored version so cur.version - expected_ver underflows int64
-                # unless write_unfenced clamps the lag with max(0, cur.version - expected_ver).
+                # Seed a synthetic negative stored version so cur.version - expected_ver falls below
+                # SQLite's signed 64-bit integer range unless write_unfenced clamps with max(0, ...).
                 state.store.read_state(sched.resource_id)
                 state.store._conn.execute(
                     "UPDATE resources SET version = ?, balance_cents = 0 WHERE resource_id = ?",

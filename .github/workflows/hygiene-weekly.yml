@@ -1,8 +1,6 @@
 name: Hygiene Weekly
 
 on:
-  schedule:
-    - cron: "15 4 * * 0"
   workflow_dispatch:
 
 permissions:
@@ -14,7 +12,7 @@ concurrency:
 
 jobs:
   weekly:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -23,15 +21,12 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-          cache-dependency-glob: uv.lock
       - uses: pnpm/action-setup@v6
         with:
           version: 12.30.1
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Install Python 3.14 and web dependencies
         run: |
           uv python install 3.14

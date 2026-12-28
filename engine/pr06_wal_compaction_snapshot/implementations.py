@@ -88,7 +88,16 @@ class LeveledMvccEngine(StorageEngine):
         self._pinned_table_refs = {}
         self._snapshot_tables = {}
         self._retired_pending = {}
+        had_wal = self.device.exists("wal.log")
         super().open()
+        if not had_wal:
+            self.device.sync_dir()
+
+    def _reset_wal(self) -> None:
+        had_wal = self.device.exists("wal.log")
+        super()._reset_wal()
+        if not had_wal:
+            self.device.sync_dir()
 
     def _encode_wal_record(self, entry: VersionEntry) -> bytes:
         key_bytes = entry.key.encode("utf-8")
@@ -360,7 +369,7 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
     def has_pending_compaction(self) -> bool:
         return self._pending_seg_job is not None
 
-    def _append_current_commit(self) -> None:
+    def _build_current_commit_frame(self) -> bytes:
         self._generation += 1
         commit_obj = {
             "generation": self._generation,
@@ -369,13 +378,33 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
             "next_seq": self._seq_no,
             "segments": [seg.to_dict() for seg in sorted(self._segments.values(), key=lambda s: (s.tier, s.seg_id))],
         }
-        frame = _encode_current_commit(commit_obj)
+        return _encode_current_commit(commit_obj)
+
+    def _append_current_commit(self) -> None:
+        frame = self._build_current_commit_frame()
         with self.device.open_file("CURRENT.log", "ab") as fh:
             fh.write(frame)
             fh.sync()
 
-    def _index_segment_file(self, seg_id: int, filename: str, *, truncate_corrupt_tail: bool) -> tuple[list[str], int]:
+    def _checkpoint_current_log(self) -> None:
+        frame = self._build_current_commit_frame()
+        with self.device.open_file("CURRENT.log.tmp", "wb") as fh:
+            fh.write(frame)
+            fh.sync()
+        self.device.atomic_rename("CURRENT.log.tmp", "CURRENT.log")
+        self.device.sync_dir()
+
+    def _index_segment_file(
+        self,
+        seg_id: int,
+        filename: str,
+        *,
+        truncate_corrupt_tail: bool,
+        expected_meta: SegmentMeta | None = None,
+    ) -> tuple[list[str], int]:
         if not self.device.exists(filename):
+            if not truncate_corrupt_tail:
+                self._recovery_clean = False
             return [], 0
         with self.device.open_file(filename, "rb") as fh:
             raw = fh.read()
@@ -406,6 +435,11 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
             with self.device.open_file(filename, "r+b") as fh:
                 fh.truncate(valid_end)
                 fh.sync(wal=True)
+        elif not truncate_corrupt_tail:
+            size_mismatch = expected_meta is not None and len(raw) != expected_meta.size_bytes
+            count_mismatch = expected_meta is not None and len(keys) != expected_meta.entry_count
+            if valid_end < len(raw) or size_mismatch or count_mismatch:
+                self._recovery_clean = False
         return keys, valid_end
 
     def _insert_keydir(self, key: str, item: KeyDirEntry) -> None:
@@ -444,7 +478,8 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
         self._retired_segments = {}
         self._pending_seg_job = None
 
-        if self.device.exists("CURRENT.log"):
+        had_current = self.device.exists("CURRENT.log")
+        if had_current:
             with self.device.open_file("CURRENT.log", "rb") as fh:
                 raw = fh.read()
             latest, valid_end = _parse_current_log(raw)
@@ -468,10 +503,17 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
             self._next_seg_id = 2
             self._active_seg_id = 1
             self._append_current_commit()
+            self.device.sync_dir()
 
         for seg in sorted(self._segments.values(), key=lambda s: s.seg_id):
-            self._index_segment_file(seg.seg_id, seg.filename, truncate_corrupt_tail=False)
+            self._index_segment_file(
+                seg.seg_id,
+                seg.filename,
+                truncate_corrupt_tail=False,
+                expected_meta=seg,
+            )
         active_name = self._seg_filename(self._active_seg_id)
+        had_active = self.device.exists(active_name)
         self._active_keys, self._active_bytes = self._index_segment_file(
             self._active_seg_id,
             active_name,
@@ -479,6 +521,8 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
         )
         self._sweep_orphan_segments()
         self._active_seg_handle = self.device.open_file(active_name, "ab")
+        if not had_active:
+            self.device.sync_dir()
         self._is_open = True
 
     def close(self) -> None:
@@ -544,7 +588,11 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
         self._active_bytes = 0
         with self.device.background_io():
             self._append_current_commit()
-        self._active_seg_handle = self.device.open_file(self._seg_filename(self._active_seg_id), "ab")
+        new_active_name = self._seg_filename(self._active_seg_id)
+        had_new_active = self.device.exists(new_active_name)
+        self._active_seg_handle = self.device.open_file(new_active_name, "ab")
+        if not had_new_active:
+            self.device.sync_dir()
 
     def _maybe_tier_compact(self) -> None:
         if self._pending_seg_job is not None:
@@ -691,6 +739,7 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
             fh.write(buf)
             fh.sync()
         self.device.atomic_rename(tmp_name, final_name)
+        self.device.sync_dir()
         keys = [e.key for e in job.kept_entries]
         job.new_segment = SegmentMeta(
             seg_id=new_id,
@@ -709,7 +758,10 @@ class SizeTieredSegmentedLogEngine(StorageEngine):
             self._segments.pop(sid, None)
         if job.new_segment is not None:
             self._segments[job.new_segment.seg_id] = job.new_segment
-        self._append_current_commit()
+        if job.full or self._generation % 8 == 0:
+            self._checkpoint_current_log()
+        else:
+            self._append_current_commit()
 
         affected_keys = {k for k, v in self._keydir.items() if any(item.seg_id in source_ids for item in v)}
         for key in affected_keys:

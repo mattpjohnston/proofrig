@@ -57,6 +57,11 @@ class FaultInjectingStorageDevice(StorageDevice):
         super().__init__(data_dir)
         self._fault: CrashFault | None = None
         self._fault_armed_for_commit = False
+        self._fired_fault_kinds: list[str] = []
+
+    @property
+    def fired_fault_kinds(self) -> tuple[str, ...]:
+        return tuple(self._fired_fault_kinds)
 
     def _is_table_file(self, name: str) -> bool:
         return name.endswith((".sst", ".seg"))
@@ -101,6 +106,7 @@ class FaultInjectingStorageDevice(StorageDevice):
             handle.write(torn_bytes)
             handle.flush()
             self._record_write(len(torn_bytes))
+            self._fired_fault_kinds.append("torn_wal_write")
             raise SimulatedCrashError(f"Simulated power loss during log append to {tracked.name}.")
 
         if fault.kind == "mid_compaction_commit" and self._fault_armed_for_commit:
@@ -111,6 +117,7 @@ class FaultInjectingStorageDevice(StorageDevice):
                 handle.write(raw[:cut])
                 handle.flush()
                 self._record_write(cut)
+                self._fired_fault_kinds.append("mid_compaction_commit")
                 raise SimulatedCrashError("Simulated crash during in-place MANIFEST overwrite.")
             if tracked.name == "CURRENT.log" and "a" in tracked._mode:
                 self._fault = None
@@ -119,6 +126,7 @@ class FaultInjectingStorageDevice(StorageDevice):
                 handle.write(raw[:cut])
                 handle.flush()
                 self._record_write(cut)
+                self._fired_fault_kinds.append("mid_compaction_commit")
                 raise SimulatedCrashError("Simulated crash during CURRENT.log commit append.")
 
     def open_file(self, name: str, mode: Literal["rb", "wb", "ab", "r+b"]) -> TrackedFile:
@@ -132,11 +140,12 @@ class FaultInjectingStorageDevice(StorageDevice):
             fault is not None
             and fault.kind == "mid_compaction_commit"
             and self._fault_armed_for_commit
-            and dst_name == "MANIFEST"
+            and dst_name in {"MANIFEST", "CURRENT.log"}
         ):
             self._fault = None
             self._fault_armed_for_commit = False
-            raise SimulatedCrashError("Simulated crash before atomic MANIFEST rename.")
+            self._fired_fault_kinds.append("mid_compaction_commit")
+            raise SimulatedCrashError(f"Simulated crash before atomic {dst_name} rename.")
         super().atomic_rename(src_name, dst_name)
 
 
@@ -183,8 +192,8 @@ class ScheduleSeedConfig:
             (self.storm_key_count >= 500, "storm_key_count must be at least 500."),
             (0 < self.storm_delete_count <= 200, "storm_delete_count must be in (0, 200]."),
             (
-                0 < self.storm_overwrite_count <= self.storm_key_count - self.storm_delete_count,
-                "storm_overwrite_count exceeds available non-deleted keys.",
+                0 < self.storm_overwrite_count <= 480 - self.storm_delete_count,
+                "storm_overwrite_count exceeds available non-deleted keys in the first 480-key sampling pool.",
             ),
             (
                 200 < self.storm_snapshot_1_seq < self.storm_snapshot_2_seq <= self.storm_key_count,
@@ -208,6 +217,16 @@ def derive_seed_config(cycle_salt: str) -> ScheduleSeedConfig:
         raise ValueError("cycle_salt must be non-empty.")
     digest = hmac.new(cycle_salt.encode("utf-8"), b"pr06-seed/v1", hashlib.sha256).digest()
     rng = random.Random(int.from_bytes(digest[:8], "big"))
+    storm_key_count = rng.randint(585, 615)
+    storm_overwrite_count = rng.randint(172, 188)
+    storm_delete_count = rng.randint(114, 126)
+    wave_a = (2 * (storm_overwrite_count + storm_delete_count)) // 5
+    while True:
+        writes_after_full = (storm_key_count - 200) + wave_a
+        remainder = writes_after_full % 256
+        if 16 <= remainder <= 248:
+            break
+        storm_key_count = storm_key_count + 1 if storm_key_count < 615 else 585
     return ScheduleSeedConfig(
         version="pr06-seed/v1",
         cycle_salt=cycle_salt,
@@ -215,9 +234,9 @@ def derive_seed_config(cycle_salt: str) -> ScheduleSeedConfig:
         visible_key_count=120,
         visible_overwrite_count=20,
         visible_delete_count=10,
-        storm_key_count=rng.randint(585, 615),
-        storm_overwrite_count=rng.randint(172, 188),
-        storm_delete_count=rng.randint(114, 126),
+        storm_key_count=storm_key_count,
+        storm_overwrite_count=storm_overwrite_count,
+        storm_delete_count=storm_delete_count,
         storm_snapshot_1_seq=rng.randint(212, 232),
         storm_snapshot_2_seq=rng.randint(402, 422),
         crash_initial_keys=rng.randint(442, 458),
@@ -730,6 +749,11 @@ def _run_storm_schedule(
             latest_mismatches += lat_end
             stats.stalled_ops += stall_end
 
+            # Fail liveness when compaction runs synchronously or skips concurrent full-compaction interleaving.
+            # Do not require partial_started here because M4 and M5 intentionally skip partial L0 compaction.
+            if not mut.full_started or mut.fg_ops_during_pending == 0:
+                stats.stalled_ops += 1
+
             engine.close()
             _capture_device_stats(device, stats)
         finally:
@@ -767,40 +791,7 @@ def _run_storm_schedule(
         )
 
 
-def _inject_phase1_crash_and_torn_wal(
-    engine: StorageEngine,
-    device: FaultInjectingStorageDevice,
-    seed_config: ScheduleSeedConfig,
-    victim_key: str,
-) -> None:
-    device.arm_fault(CrashFault(kind="mid_compaction_commit", truncate_fraction=0.45))
-    try:
-        if engine.start_compaction(full=True, flush_memtable=False):
-            while engine.step_compaction():
-                pass
-    except SimulatedCrashError:
-        pass
-    finally:
-        device.clear_fault()
-
-    uncommitted_val = _make_value(seed_config, "cr_uncommitted", victim_key, 99)
-    device.arm_fault(
-        CrashFault(
-            kind="torn_wal_write",
-            truncate_fraction=0.55,
-            corrupt_tail_byte=True,
-            append_truncated_tail=True,
-        )
-    )
-    try:
-        engine.put(victim_key, uncommitted_val)
-    except SimulatedCrashError:
-        pass
-    finally:
-        device.clear_fault()
-
-
-def _crash_phase1(
+def _crash_phase1_torn_wal(
     impl_cls: type[StorageEngine],
     data_dir: Path,
     seed_config: ScheduleSeedConfig,
@@ -851,11 +842,61 @@ def _crash_phase1(
             if idx == flushed_part - 1:
                 engine.flush()
 
-        _inject_phase1_crash_and_torn_wal(engine, device, seed_config, rng.choice(live_pool[:60]))
+        victim_key = rng.choice(live_pool[:60])
+        uncommitted_val = _make_value(seed_config, "cr_uncommitted", victim_key, 99)
+        device.arm_fault(
+            CrashFault(
+                kind="torn_wal_write",
+                truncate_fraction=0.55,
+                corrupt_tail_byte=True,
+                append_truncated_tail=True,
+            )
+        )
+        try:
+            engine.put(victim_key, uncommitted_val)
+        except SimulatedCrashError:
+            pass
+        finally:
+            device.clear_fault()
+        if "torn_wal_write" not in device.fired_fault_kinds:
+            raise AssertionError("torn_wal_write fault did not fire during Phase 1a.")
         _capture_device_stats(device, stats)
     finally:
         device.force_close_all()
     return stats
+
+
+def _crash_phase1_mid_compaction(
+    impl_cls: type[StorageEngine],
+    data_dir: Path,
+) -> tuple[_PhaseStats, bool]:
+    """Reopen fresh after torn WAL and inject a mid-compaction crash on that clean instance."""
+    stats = _PhaseStats()
+    recovery_ok = True
+    device = FaultInjectingStorageDevice(data_dir)
+    engine = impl_cls(data_dir, device)
+    try:
+        try:
+            engine.open()
+            recovery_ok = engine.recovery_clean
+        except Exception:
+            recovery_ok = False
+        if engine.is_open:
+            device.arm_fault(CrashFault(kind="mid_compaction_commit", truncate_fraction=0.45))
+            try:
+                if engine.start_compaction(full=True, flush_memtable=False):
+                    while engine.step_compaction():
+                        pass
+            except SimulatedCrashError:
+                pass
+            finally:
+                device.clear_fault()
+            if "mid_compaction_commit" not in device.fired_fault_kinds:
+                raise AssertionError("mid_compaction_commit fault did not fire during Phase 1b.")
+        _capture_device_stats(device, stats)
+    finally:
+        device.force_close_all()
+    return stats, recovery_ok
 
 
 def _audit_recovered_truth(
@@ -874,6 +915,7 @@ def _audit_recovered_truth(
         if expected is None:
             if got is not None:
                 resurrected += 1
+                lost_committed += 1
         elif got is None:
             lost_committed += 1
         elif got != expected:
@@ -940,7 +982,7 @@ def _run_crash_restart_schedule(
 
     with tempfile.TemporaryDirectory(prefix="pr06_crash_") as tmpdir:
         data_dir = Path(tmpdir)
-        phase1 = _crash_phase1(
+        phase1a = _crash_phase1_torn_wal(
             impl_cls,
             data_dir,
             seed_config,
@@ -948,13 +990,14 @@ def _run_crash_restart_schedule(
             truth=truth,
             valid_history=valid_history,
         )
+        phase1b, phase1b_recovery_ok = _crash_phase1_mid_compaction(impl_cls, data_dir)
 
         resurrected = 0
         snap_mismatches = 0
         latest_mismatches = 0
         lost_committed = 0
         corrupted_reads = 0
-        recovery_ok = True
+        recovery_ok = phase1b_recovery_ok
         phase2 = _PhaseStats()
 
         device2 = FaultInjectingStorageDevice(data_dir)
@@ -962,7 +1005,7 @@ def _run_crash_restart_schedule(
         try:
             try:
                 engine2.open()
-                recovery_ok = engine2.recovery_clean
+                recovery_ok = phase1b_recovery_ok and engine2.recovery_clean
             except Exception:
                 recovery_ok = False
                 lost_committed = sum(1 for v in truth.values() if v is not None)
@@ -987,8 +1030,8 @@ def _run_crash_restart_schedule(
 
         audit = audit_data_dir(data_dir)
         live_bytes = _logical_live_bytes(truth)
-        total_written = phase1.bytes_written + phase2.bytes_written
-        total_ingested = phase1.ingested_bytes + phase2.ingested_bytes
+        total_written = phase1a.bytes_written + phase1b.bytes_written + phase2.bytes_written
+        total_ingested = phase1a.ingested_bytes + phase2.ingested_bytes
         telemetry = ObservableTelemetry(
             schedule_name="withheld_compaction_crash_restart",
             is_crash_restart=True,
@@ -1000,12 +1043,15 @@ def _run_crash_restart_schedule(
             recovery_succeeded=recovery_ok,
             final_live_disk_ratio=round(audit.total_disk_bytes / live_bytes, 4),
             write_amplification=round(total_written / max(1, total_ingested), 4),
-            max_tables_probed_per_get=max(phase1.max_probes, phase2.max_probes),
-            peak_open_fds=max(phase1.peak_fds, phase2.peak_fds),
+            max_tables_probed_per_get=max(phase1a.max_probes, phase1b.max_probes, phase2.max_probes),
+            peak_open_fds=max(phase1a.peak_fds, phase1b.peak_fds, phase2.peak_fds),
             leaked_fds=phase2.leaked_fds,
-            stalled_ops=phase1.stalled_ops + phase2.stalled_ops,
+            stalled_ops=phase1a.stalled_ops + phase1b.stalled_ops + phase2.stalled_ops,
             orphan_sst_files_after_gc=len(audit.orphan_files),
-            elapsed_virtual_ms=round(phase1.elapsed_ms + REBOOT_OVERHEAD_MS + phase2.elapsed_ms, 2),
+            elapsed_virtual_ms=round(
+                phase1a.elapsed_ms + REBOOT_OVERHEAD_MS + phase1b.elapsed_ms + REBOOT_OVERHEAD_MS + phase2.elapsed_ms,
+                2,
+            ),
         )
         return WorkloadRun(
             telemetry=telemetry,

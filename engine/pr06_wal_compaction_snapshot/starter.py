@@ -25,14 +25,10 @@ after closing readers, and clean reopen.
 
 ## Observed production issues
 
-1. Partial compaction of upper levels can resurrect deleted keys when older values remain
-   in deeper levels.
-2. Concurrent compaction can discard superseded key versions or unlink table files still
-   needed by active snapshots.
-3. Unbounded rewrite amplification, unmerged flush tables, leaked file handles on snapshot
-   close, or coarse global compaction locks can violate disk, read-probe, FD, or latency budgets.
-4. Abrupt crashes during WAL append or manifest updates can corrupt recovery or leave
-   unreferenced staging and superseded table files on disk.
+1. Deleted keys occasionally reappear in point lookups after sustained write and compaction traffic.
+2. Long-running read snapshots sometimes observe newer writes or read errors while compaction runs.
+3. Disk footprint, lookup probe count, open file handles, or foreground write latency can degrade under load.
+4. Abrupt restarts during writes or compaction can leave recovery failing or extra temporary files on disk.
 
 ## Files
 
@@ -179,21 +175,34 @@ def main() -> None:
             live.pop(key, None)
             ingested += len(key.encode("utf-8"))
 
+        deleted_keys = [f"item_{idx + 20:05d}" for idx in range(10)]
         engine.compact(full=True)
-        for key, expected in live.items():
-            if engine.get(key) != expected:
-                raise RuntimeError(f"Mismatch reading {key}.")
         engine.close()
+
+        device2 = StorageDevice(data_dir)
+        engine2 = StorageEngine(data_dir, device2)
+        engine2.open()
+        for key, expected in live.items():
+            if engine2.get(key) != expected:
+                raise RuntimeError(f"Mismatch reading {key} after reopen.")
+        for key in deleted_keys:
+            if engine2.get(key) is not None:
+                raise RuntimeError(f"Deleted key {key} reappeared after reopen.")
+        engine2.close()
 
         disk_bytes = sum(p.stat().st_size for p in data_dir.iterdir() if p.is_file())
         live_bytes = sum(len(k.encode("utf-8")) + len(v) for k, v in live.items())
         disk_ratio = disk_bytes / max(1, live_bytes)
-        write_amp = device.total_bytes_written / max(1, ingested)
+        write_amp = (device.total_bytes_written + device2.total_bytes_written) / max(1, ingested)
+        max_probes = max(device.max_tables_probed_per_get, device2.max_tables_probed_per_get)
+        peak_fds = max(device.peak_open_fds, device2.peak_open_fds)
+        leaked_fds = device.leaked_fds + device2.leaked_fds
+        elapsed_ms = device.now_ms + device2.now_ms
         sys.stdout.write(
             f"live_keys={len(live)} disk_ratio={disk_ratio:.2f} "
-            f"write_amp={write_amp:.2f} max_probes={device.max_tables_probed_per_get} "
-            f"peak_fds={device.peak_open_fds} leaked_fds={device.leaked_fds} "
-            f"elapsed_ms={device.now_ms:.1f}\\n"
+            f"write_amp={write_amp:.2f} max_probes={max_probes} "
+            f"peak_fds={peak_fds} leaked_fds={leaked_fds} "
+            f"elapsed_ms={elapsed_ms:.1f}\\n"
         )
 
 

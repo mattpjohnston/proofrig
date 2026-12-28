@@ -475,6 +475,85 @@ class Pr06StarterExportTests(unittest.TestCase):
 
             starter.verify_zero_leakage(dest)
 
+    def test_v2_missing_or_corrupt_sealed_segment_fails_clean_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr06_v2_sealed_") as tmp:
+            data_dir = Path(tmp)
+            dev1 = FaultInjectingStorageDevice(data_dir)
+            eng1 = SizeTieredSegmentedLogEngine(data_dir, dev1)
+            eng1.open()
+            for idx in range(70):
+                eng1.put(f"k_{idx:04d}", f"v_{idx:04d}_".encode() * 12)
+            eng1.flush()
+            sealed = sorted(eng1._segments.values(), key=lambda s: s.seg_id)[0]
+            eng1.close()
+
+            seg_path = data_dir / sealed.filename
+            original_bytes = seg_path.read_bytes()
+            seg_path.unlink()
+            dev2 = FaultInjectingStorageDevice(data_dir)
+            eng2 = SizeTieredSegmentedLogEngine(data_dir, dev2)
+            eng2.open()
+            assert eng2.recovery_clean is False
+            eng2.close()
+
+            seg_path.write_bytes(original_bytes[:-5])
+            dev3 = FaultInjectingStorageDevice(data_dir)
+            eng3 = SizeTieredSegmentedLogEngine(data_dir, dev3)
+            eng3.open()
+            assert eng3.recovery_clean is False
+            eng3.close()
+
+    def test_v2_current_log_stays_bounded_across_repeated_full_compactions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr06_v2_cur_") as tmp:
+            data_dir = Path(tmp)
+            dev = FaultInjectingStorageDevice(data_dir)
+            eng = SizeTieredSegmentedLogEngine(data_dir, dev)
+            eng.open()
+            for idx in range(80):
+                eng.put(f"k_{idx:04d}", f"v_{idx:04d}_".encode() * 16)
+            eng.compact(full=True)
+            baseline_size = (data_dir / "CURRENT.log").stat().st_size
+            for _ in range(15):
+                eng.compact(full=True)
+            final_size = (data_dir / "CURRENT.log").stat().st_size
+            eng.close()
+            assert final_size <= baseline_size + 256, (baseline_size, final_size)
+
+    def test_storm_bounds_rotation_sync_compaction_and_resurrected_delete_durability(self) -> None:
+        _expect_raises(ValueError, lambda: ScheduleSeedConfig(storm_overwrite_count=400))
+
+        storm_sched = next(s for s in schedules() if s.name == "withheld_snapshot_tombstone_storm")
+        for idx in range(50):
+            cfg = derive_seed_config(f"salt-boundary-{idx:03d}")
+            run = run_blackbox_workload(LeveledMvccEngine, storm_sched, seed_config=cfg)
+            assert run.concurrent_partial_compaction_started is True, cfg
+            assert run.concurrent_full_compaction_started is True, cfg
+            assert run.foreground_ops_during_pending_compaction > 0, cfg
+
+        class _SyncCompactionEngine(LeveledMvccEngine):
+            def start_compaction(self, *, full: bool = False, flush_memtable: bool = True) -> bool:
+                started = super().start_compaction(full=full, flush_memtable=flush_memtable)
+                while self.step_compaction():
+                    pass
+                return started
+
+        sync_run = run_blackbox_workload(_SyncCompactionEngine, storm_sched)
+        assert sync_run.telemetry.stalled_ops > 0, sync_run.telemetry
+
+        class _DropDeleteInCrashEngine(LeveledMvccEngine):
+            def delete(self, key: str) -> int:
+                # Pretend the delete succeeded once flushed without actually writing a tombstone.
+                _ = key
+                self._seq_no += 1
+                return self._seq_no
+
+        crash_sched = next(s for s in schedules() if s.name == "withheld_compaction_crash_restart")
+        del_run = run_blackbox_workload(_DropDeleteInCrashEngine, crash_sched)
+        # All pre-crash deleted keys (100) count in both resurrected_keys and lost_committed_writes;
+        # the remaining 5 come from post-recovery checks.
+        assert del_run.telemetry.resurrected_keys == ScheduleSeedConfig().crash_delete_count + 5, del_run.telemetry
+        assert del_run.telemetry.lost_committed_writes == ScheduleSeedConfig().crash_delete_count, del_run.telemetry
+
 
 if __name__ == "__main__":
     unittest.main()

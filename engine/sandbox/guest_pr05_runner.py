@@ -1,8 +1,9 @@
 """Standalone stdlib-only Track A guest runner for isolated webhook dispatcher grading.
 
 Mounts only the zero-leakage starter interface modules (`queue_store.py`, `endpoint_client.py`),
-the submitted `dispatcher.py`, a writable `/data` directory for `/data/queue.db`, and a read-only
-host UDS directory containing `control.sock` and `endpoint.sock`. Contains zero engine imports.
+the submitted `dispatcher.py`, `guest_common.py`, this guest runner, a writable `/data`
+directory for `/data/queue.db`, and a read-only host UDS directory containing `control.sock`
+and `endpoint.sock`. Contains zero engine imports.
 """
 
 from __future__ import annotations

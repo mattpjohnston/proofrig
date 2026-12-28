@@ -1,9 +1,10 @@
 """Standalone stdlib-only Track A guest runner for PR-01 out-of-container grading.
 
-Mounts ONLY the zero-leakage PR-01 starter runtime (`db.py`, `service_base.py`),
-the submitted `checkout.py`, a writable `/data` directory for SQLite, and a
-read-only host UDS directory (`stripe.sock`, `control.sock`, `fault.sock`).
-Contains zero `engine/`, grader, or `stripe_mock` imports.
+Mounts ONLY the zero-leakage starter runtime (`db.py`, `service_base.py`),
+the submitted `checkout.py`, `guest_common.py`, this guest runner, a
+writable `/data` directory for SQLite, and a read-only host UDS directory
+(`stripe.sock`, `control.sock`, `fault.sock`). Contains zero `engine/`, grader,
+or `stripe_mock` imports.
 """
 
 from __future__ import annotations

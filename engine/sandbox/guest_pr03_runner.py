@@ -1,9 +1,10 @@
 """Standalone stdlib-only Track A guest runner for isolated checkpoint fan-out grading.
 
 Mounts ONLY the zero-leakage starter interface modules (`fabric.py`, `resources.py`),
-the submitted `fanout.py`, a writable `/data` directory containing per-worker
-directories (origin checkpoint stays strictly on the host), and a read-only
-host UDS directory containing `fabric.sock`. Contains zero engine imports.
+the submitted `fanout.py`, `guest_common.py`, this guest runner, a writable
+`/data` directory containing per-worker directories (origin checkpoint stays
+strictly on the host), and a read-only host UDS directory containing
+`fabric.sock`. Contains zero engine imports.
 """
 
 from __future__ import annotations

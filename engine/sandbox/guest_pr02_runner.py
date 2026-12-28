@@ -1,8 +1,9 @@
 """Standalone stdlib-only Track A guest runner for isolated KV scheduler grading.
 
 Mounts ONLY the zero-leakage starter modules (`kv_cache.py`, `scheduler.py`),
-the submitted candidate module (`submitted_scheduler.py`), and a read-only
-host UDS directory containing `device.sock`. Contains zero engine imports.
+the submitted candidate module (`submitted_scheduler.py`), `guest_common.py`,
+this guest runner, and a read-only host UDS directory containing
+`device.sock`. Contains zero engine imports.
 """
 
 from __future__ import annotations

@@ -29,6 +29,7 @@ from unittest import mock
 
 import engine.api as api_mod
 import engine.cli as cli_mod
+import engine.sandbox.isolated_verifier as isolated_verifier_mod
 import engine.sandbox.runtime as sandbox_runtime_mod
 from engine.api import MAX_HTTP_BODY_BYTES, GraderApiServer, create_app
 from engine.sandbox.runtime import (
@@ -726,6 +727,32 @@ class StarterArchiveContractTests(unittest.TestCase):
         asyncio.run(_verify())
 
     def test_sandbox_cancellation_during_preparation_skips_container_launch(self) -> None:
+        # 1. Default out-of-container mode aborts before image inspect or container launch.
+        iso_cancel = threading.Event()
+
+        def _iso_detect_then_cancel(_choice: object = None) -> tuple[str, str]:
+            iso_cancel.set()
+            return ("podman", "/usr/bin/podman")
+
+        with (
+            mock.patch.object(isolated_verifier_mod, "detect_runtime", side_effect=_iso_detect_then_cancel),
+            mock.patch.object(isolated_verifier_mod.subprocess, "Popen") as iso_popen_mock,
+            sandbox_cancellation_scope(iso_cancel),
+        ):
+            iso_caught: SandboxError | None = None
+            try:
+                grade_submission_in_sandbox(
+                    scenario="pr02",
+                    submission_kind="spec",
+                    submission_source="def check(t): return False\n",
+                )
+            except SandboxError as exc:
+                iso_caught = exc
+            assert iso_caught is not None
+            assert "cancelled" in str(iso_caught).lower()
+            assert iso_popen_mock.call_count == 0
+
+        # 2. Explicit in-container fallback also aborts before container launch.
         cancel_event = threading.Event()
 
         def _detect_then_cancel(_choice: object = None) -> tuple[str, str]:
@@ -743,6 +770,7 @@ class StarterArchiveContractTests(unittest.TestCase):
                     scenario="pr02",
                     submission_kind="spec",
                     submission_source="def check(t): return False\n",
+                    isolation_mode="in-container",
                 )
             except SandboxError as exc:
                 caught = exc
@@ -1034,16 +1062,18 @@ class StarterArchiveContractTests(unittest.TestCase):
     def test_cli_image_precedence_and_human_report_formatting(self) -> None:
         # 1. Explicit --image beats PROOFRIG_SANDBOX_IMAGE; omitted --image respects env then DEFAULT_IMAGE.
         seen_configs: list[SandboxConfig] = []
+        seen_modes: list[str] = []
 
         def _capture_grade(**kwargs: Any) -> SandboxGradeResult:
             cfg = cast(SandboxConfig, kwargs["config"])
             seen_configs.append(cfg)
+            seen_modes.append(str(kwargs.get("isolation_mode", "")))
             return SandboxGradeResult(
                 scenario="pr01",
                 submission_kind="spec",
                 runtime="podman",
                 image=resolve_effective_image(cfg),
-                container_name="proofrig-grade-deadbeef00001111",
+                container_name="proofrig-iso-spec-deadbeef00001111",
                 ok=True,
                 passed=True,
                 timed_out=False,
@@ -1091,6 +1121,7 @@ class StarterArchiveContractTests(unittest.TestCase):
                 assert resolve_effective_image(seen_configs[0]) == "localhost/flag-img:v1"
                 assert seen_configs[1].allow_env_image_override is True
                 assert resolve_effective_image(seen_configs[1]) == "localhost/env-img:test"
+                assert seen_modes[:2] == ["out-of-container", "out-of-container"]
 
             with (
                 mock.patch.dict(os.environ, {}, clear=False),
@@ -1306,9 +1337,12 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert payload["passed"] is False, payload
             sub_id = str(payload.get("submission_id", ""))
             assert _SUBMISSION_ID_RE.fullmatch(sub_id), payload
-            assert isinstance(payload.get("container_name"), str), payload
-            assert payload["container_name"], payload
+            container_name = payload.get("container_name")
+            assert isinstance(container_name, str), payload
+            assert container_name.startswith("proofrig-iso-"), payload
             report = cast(dict[str, Any], payload["report"])
+            assert report["isolation_mode"] == "out-of-container", report
+            assert report["verdict_sha256"], report
             _assert_schedule_invariants_consistent(cast(list[dict[str, Any]], report["schedules"]))
             return sub_id
 
@@ -1373,7 +1407,9 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert verdict["ok"] is True
             assert verdict["passed"] is True
             assert _SUBMISSION_ID_RE.fullmatch(str(verdict.get("submission_id", ""))), verdict
-            assert verdict["container_name"], verdict
+            assert verdict["container_name"].startswith("proofrig-iso-"), verdict
+            assert verdict["report"]["isolation_mode"] == "out-of-container", verdict
+            assert verdict["report"]["verdict_sha256"], verdict
             assert verdict["report"]["defects_caught"] == 11
             assert verdict["report"]["valid_accepted"] == 2
 
@@ -1412,7 +1448,7 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert fix_proc.returncode == 1, fix_proc.stdout + fix_proc.stderr
             assert fix_proc.stderr == ""
             assert "submission_id=sub-" in fix_proc.stdout
-            assert "container=proofrig-grade-" in fix_proc.stdout
+            assert "container=proofrig-iso-" in fix_proc.stdout
             assert "Implementation:" in fix_proc.stdout
             assert "Failed invariants:" in fix_proc.stdout
             assert "Telemetry:" in fix_proc.stdout
@@ -1535,6 +1571,34 @@ class GraderApiAndStartersTests(unittest.TestCase):
             assert pr02_payload["report"]["isolation_mode"] == "out-of-container", pr02_payload
             assert pr02_payload["report"]["verdict_sha256"], pr02_payload
 
+            # 5. Explicit --isolation-mode in-container remains available as a local-debug fallback.
+            fallback_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr02",
+                    "--kind",
+                    "spec",
+                    "--file",
+                    str(pr02_spec),
+                    "--isolation-mode",
+                    "in-container",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            assert fallback_proc.returncode == 0, fallback_proc.stdout + fallback_proc.stderr
+            fallback_payload = json.loads(fallback_proc.stdout)
+            assert fallback_payload["ok"] is True
+            assert fallback_payload["passed"] is True
+            assert fallback_payload["container_name"].startswith("proofrig-grade-"), fallback_payload
+
     def test_fixtures_serve_all_scenarios(self) -> None:
         def _fetch_fixture(scenario: str) -> None:
             status, raw, _ = _http_get_bytes(f"{self.server.base_url}/api/scenarios/{scenario}/fixture", timeout=60.0)
@@ -1632,6 +1696,9 @@ class CheckoutApp(CheckoutService):
         assert status == 200
         assert payload["ok"] is True, payload
         assert payload["passed"] is True, payload
+        report = cast(dict[str, Any], payload["report"])
+        assert report["isolation_mode"] == "out-of-container", payload
+        assert report["verdict_sha256"], payload
 
     def test_sigterm_aborts_and_removes_running_sandbox_container(self) -> None:
         _, runtime_bin = detect_runtime()
@@ -1661,7 +1728,7 @@ class CheckoutApp(CheckoutService):
             caller = threading.Thread(target=_fire, daemon=True)
             caller.start()
 
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline and proc.poll() is None:
                 ps = subprocess.run(
                     [
@@ -1675,14 +1742,14 @@ class CheckoutApp(CheckoutService):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=5.0,
+                    timeout=15.0,
                     check=False,
                 )
                 names = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
                 if names:
                     found_container = names[0]
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
 
             assert found_container is not None, "Expected real OCI sandbox container to start before SIGTERM."
             t_sig = time.monotonic()

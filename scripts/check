@@ -211,6 +211,7 @@ PY
     tests.test_api_and_starters.StarterArchiveContractTests \
     tests.test_eval_and_packs.PackAndEvalFastContractTests \
     tests.test_pr01_hardening \
+    tests.test_pr05_webhook_dispatcher \
     tests.test_pr06_wal_compaction \
     tests.test_oap_scorer.OapScorerContractTests \
     tests.test_release1_preflight.Release1PreflightFastTests \
@@ -221,7 +222,8 @@ PY
     tests.test_multilingual_sandbox.MultilingualSandboxContractTests \
     tests.test_factory_scoring.FactoryScoringContractTests \
     tests.test_release1_analysis.Release1AnalysisContractTests \
-    tests.test_verify_proofrig.VerifyProofrigContractTests
+    tests.test_verify_proofrig.VerifyProofrigContractTests \
+    tests.test_pr04_fenced_lease
 }
 
 run_web_lane() {

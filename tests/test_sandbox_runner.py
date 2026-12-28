@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -27,7 +28,9 @@ from engine.pr01_checkout.implementations import (
     SafeOutboxService,
 )
 from engine.pr01_checkout.stripe_mock import StripeMockServer
+from engine.pr02_llm_batcher import implementations as pr02_impl
 from engine.pr03_checkpoint_fanout import grader as pr03_grader
+from engine.pr03_checkpoint_fanout import implementations as pr03_impl
 from engine.sandbox import (
     DEFAULT_IMAGE,
     SANDBOX_RUN_LABEL_KEY,
@@ -47,6 +50,8 @@ from scripts.run_sandbox_tests import (
     FAST_CONTRACT_TARGETS,
     discover_test_ids,
 )
+from tests.test_isolated_verifier import _build_standalone_pr02_source, _build_standalone_pr03_source
+from tests.test_oap_scorer import PR01_DURABLE_OUTBOX_CHECKOUT, PR01_RAM_ONLY_CHECKOUT
 
 _SUBMISSION_ID_RE = re.compile(r"^sub-[0-9a-f]{16}$")
 
@@ -123,36 +128,32 @@ def check(t):
 HANG_FIX = """
 import sys
 import time
-from engine.pr01_checkout.implementations import SafeOutboxService
+from service_base import CheckoutService
 
 
-class LearnerCheckoutService(SafeOutboxService):
+class LearnerCheckoutService(CheckoutService):
     name = "hanging_checkout"
 
     def checkout(self, order_id, amount_cents):
+        _ = (order_id, amount_cents)
         sys.stderr.write("HANG_WORKLOAD_STARTED\\n")
         sys.stderr.flush()
         time.sleep(60)
-        return super().checkout(order_id, amount_cents)
+        return 200, {"order_id": order_id, "status": "PAID", "charge_id": "ch_late"}
+
+    def flush_background(self):
+        time.sleep(60)
 """
 
-VALID_PR01_FIX = """
-from engine.pr01_checkout.implementations import SafeOutboxService
+VALID_PR01_FIX = PR01_DURABLE_OUTBOX_CHECKOUT.replace('name = "checkout_app"', 'name = "learner_outbox_fix"')
 
-
-class LearnerCheckoutService(SafeOutboxService):
-    name = "learner_outbox_fix"
-"""
-
-IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX = """
-from engine.pr01_checkout.implementations import SafeOutboxService, InMemoryReconLostOnCrashService
-
-_ref = SafeOutboxService
-
-
-class MyBuggyAttempt(InMemoryReconLostOnCrashService):
-    name = "my_buggy_attempt"
-"""
+IMPORTED_CLASS_BEFORE_LOCAL_DEFECTIVE_FIX = PR01_RAM_ONLY_CHECKOUT.replace(
+    'name = "checkout_app"',
+    'name = "my_buggy_attempt"',
+).replace(
+    "class CheckoutApp(CheckoutService):",
+    "_ref = CheckoutService\n\n\nclass MyBuggyAttempt(CheckoutService):",
+)
 
 COMPLETE_PR02_SPEC = """
 def check(t):
@@ -171,13 +172,7 @@ def check(t):
     )
 """
 
-VALID_PR02_FIX = """
-from engine.pr02_llm_batcher.implementations import Recompute
-
-
-class LearnerScheduler(Recompute):
-    pass
-"""
+VALID_PR02_FIX = _build_standalone_pr02_source(pr02_impl.Recompute)
 
 COMPLETE_PR03_SPEC = """
 def check(t):
@@ -194,13 +189,7 @@ def check(t):
     )
 """
 
-VALID_PR03_FIX = """
-from engine.pr03_checkpoint_fanout.implementations import PipelinedTreeAtomicFanout
-
-
-class LearnerFanout(PipelinedTreeAtomicFanout):
-    name = "learner_tree_fix"
-"""
+VALID_PR03_FIX = _build_standalone_pr03_source(pr03_impl.PipelinedTreeAtomicFanout)
 
 
 class SandboxValidationAndCliTests(unittest.TestCase):
@@ -276,18 +265,20 @@ class SandboxValidationAndCliTests(unittest.TestCase):
             assert payload["passed"] is False
             assert payload["error"]
 
-        # Verify engine.sandbox.cli explicit --image overrides PROOFRIG_SANDBOX_IMAGE.
+        # Verify engine.sandbox.cli explicit --image overrides PROOFRIG_SANDBOX_IMAGE and defaults to out-of-container.
         seen_cfgs: list[SandboxConfig] = []
+        seen_modes: list[str] = []
 
         def _fake_sandbox_grade(**kwargs: Any) -> SandboxGradeResult:
             cfg = kwargs["config"]
             seen_cfgs.append(cfg)
+            seen_modes.append(str(kwargs.get("isolation_mode", "")))
             return SandboxGradeResult(
                 scenario="pr01",
                 submission_kind="spec",
                 runtime="podman",
                 image=resolve_effective_image(cfg),
-                container_name="c-test",
+                container_name="proofrig-iso-spec-0123456789abcdef",
                 ok=True,
                 passed=True,
                 timed_out=False,
@@ -306,6 +297,7 @@ class SandboxValidationAndCliTests(unittest.TestCase):
             assert rc1 == 0
             assert seen_cfgs[0].allow_env_image_override is False
             assert resolve_effective_image(seen_cfgs[0]) == "localhost/flag-image:2"
+            assert seen_modes[0] == "out-of-container"
 
         with (
             mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_IMAGE": "localhost/env-override:1"}, clear=False),
@@ -313,10 +305,11 @@ class SandboxValidationAndCliTests(unittest.TestCase):
             mock.patch.object(sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t): return True\n"))),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            rc2 = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec"])
+            rc2 = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec", "--isolation-mode", "in-container"])
             assert rc2 == 0
             assert seen_cfgs[1].allow_env_image_override is True
             assert resolve_effective_image(seen_cfgs[1]) == "localhost/env-override:1"
+            assert seen_modes[1] == "in-container"
 
         # Verify PR-01 and PR-03 invariants() maps stay strictly consistent with spec_complete_*.
         pr01_pass_t = pr01_grader.ObservableTelemetry(
@@ -744,6 +737,9 @@ class SandboxRunnerContractTests(unittest.TestCase):
         assert result.ok, result
         assert result.passed, result
         assert not result.timed_out
+        assert result.container_name.startswith("proofrig-iso-"), result
+        assert result.report["isolation_mode"] == "out-of-container", result
+        assert result.report["verdict_sha256"], result
         assert result.report["defects_caught"] == 8
         assert result.report["defects_total"] == 8
         assert result.report["valid_accepted"] == 2
@@ -792,11 +788,13 @@ class SandboxRunnerContractTests(unittest.TestCase):
         assert not result.passed
 
     def test_stdout_flood_retains_actual_tail_and_bounds_memory(self) -> None:
+        # Exercise legacy in-container worker.py stdout-to-stderr redirect and rolling tail capture.
         result = grade_submission_in_sandbox(
             scenario="pr02",
             submission_kind="spec",
             submission_source=STDOUT_FLOOD_SPEC,
             config=SandboxConfig(max_output_bytes=32 * 1024),
+            isolation_mode="in-container",
         )
         assert result.ok, result
         assert not result.passed
@@ -806,25 +804,35 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
     def test_timeout_kills_and_removes_specific_container(self) -> None:
         _, runtime_bin = detect_runtime()
-        result = grade_submission_in_sandbox(
-            scenario="pr01",
-            submission_kind="fix",
-            submission_source=HANG_FIX,
-            config=SandboxConfig(timeout_sec=5.0, cleanup_timeout_sec=4.0),
-        )
+        run_id = os.environ.get("PROOFRIG_SANDBOX_RUN_ID", "").strip() or f"timeout-probe-{secrets.token_hex(6)}"
+        with mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}):
+            result = grade_submission_in_sandbox(
+                scenario="pr01",
+                submission_kind="fix",
+                submission_source=HANG_FIX,
+                config=SandboxConfig(timeout_sec=8.0, cleanup_timeout_sec=6.0),
+            )
         assert not result.ok
         assert not result.passed
         assert result.timed_out
         assert "HANG_WORKLOAD_STARTED" in result.stderr_tail
 
         ps = subprocess.run(
-            [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+            [
+                runtime_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}={run_id}",
+                "--format",
+                "{{.Names}}",
+            ],
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=15.0,
             check=True,
         )
-        assert result.container_name not in ps.stdout.splitlines()
+        assert not ps.stdout.strip(), ps.stdout
 
     def test_pr01_valid_fix_and_imported_class_isolation_under_strict_umask(self) -> None:
         prev_umask = os.umask(0o077)
@@ -844,6 +852,9 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
             assert good.ok, good
             assert good.passed, good
+            assert good.container_name.startswith("proofrig-iso-"), good
+            assert good.report["isolation_mode"] == "out-of-container", good
+            assert good.report["verdict_sha256"], good
             assert _SUBMISSION_ID_RE.fullmatch(good.submission_id), good
             assert len(good.report["schedules"]) == 3
             for item in good.report["schedules"]:
@@ -853,6 +864,8 @@ class SandboxRunnerContractTests(unittest.TestCase):
 
             assert bad.ok, bad
             assert not bad.passed, bad
+            assert bad.report["isolation_mode"] == "out-of-container", bad
+            assert bad.report["verdict_sha256"], bad
             assert _SUBMISSION_ID_RE.fullmatch(bad.submission_id), bad
             assert bad.submission_id != good.submission_id
             assert bad.report["implementation"] == "my_buggy_attempt"
@@ -884,12 +897,16 @@ class SandboxRunnerContractTests(unittest.TestCase):
             fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
+        assert spec_res.report["isolation_mode"] == "out-of-container", spec_res
+        assert spec_res.report["verdict_sha256"], spec_res
         assert _SUBMISSION_ID_RE.fullmatch(spec_res.submission_id), spec_res
         assert spec_res.report["defects_caught"] == 11
         assert spec_res.report["valid_accepted"] == 2
 
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
+        assert fix_res.report["isolation_mode"] == "out-of-container", fix_res
+        assert fix_res.report["verdict_sha256"], fix_res
         assert _SUBMISSION_ID_RE.fullmatch(fix_res.submission_id), fix_res
         assert fix_res.submission_id != spec_res.submission_id
         assert len(fix_res.report["schedules"]) == 3
@@ -916,12 +933,16 @@ class SandboxRunnerContractTests(unittest.TestCase):
             fix_res = fix_fut.result()
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
+        assert spec_res.report["isolation_mode"] == "out-of-container", spec_res
+        assert spec_res.report["verdict_sha256"], spec_res
         assert _SUBMISSION_ID_RE.fullmatch(spec_res.submission_id), spec_res
         assert spec_res.report["defects_caught"] == 8
         assert spec_res.report["valid_accepted"] == 2
 
         assert fix_res.ok, fix_res
         assert fix_res.passed, fix_res
+        assert fix_res.report["isolation_mode"] == "out-of-container", fix_res
+        assert fix_res.report["verdict_sha256"], fix_res
         assert _SUBMISSION_ID_RE.fullmatch(fix_res.submission_id), fix_res
         assert fix_res.submission_id != spec_res.submission_id
         assert len(fix_res.report["schedules"]) == 3
@@ -973,7 +994,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
         prefix = f"pfrig-{proc.pid}-"
         found_container: str | None = None
         try:
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 25.0
             while time.monotonic() < deadline and proc.poll() is None:
                 ps = subprocess.run(
                     [
@@ -987,7 +1008,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=5.0,
+                    timeout=15.0,
                     check=False,
                 )
                 for line in ps.stdout.splitlines():
@@ -996,11 +1017,11 @@ class SandboxRunnerContractTests(unittest.TestCase):
                         break
                 if found_container is not None:
                     break
-                time.sleep(0.1)
+                time.sleep(0.25)
 
             assert found_container is not None, "Expected labeled sandbox container to start before SIGTERM."
             proc.send_signal(signal.SIGTERM)
-            proc.communicate(timeout=15.0)
+            proc.communicate(timeout=20.0)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1011,7 +1032,7 @@ class SandboxRunnerContractTests(unittest.TestCase):
             [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=15.0,
             check=True,
         )
         assert found_container not in ps_after.stdout.splitlines(), (

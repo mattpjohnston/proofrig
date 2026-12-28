@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -214,6 +216,14 @@ class Pr05IsolatedVerifierContractTests(unittest.TestCase):
                 assert "import engine" not in runner_text, guest_name
                 for token in pr05_starter.FORBIDDEN_LEAKAGE_TOKENS:
                     assert token.encode("utf-8") not in runner_bytes, f"Leaked token {token!r} in {guest_name}"
+            help_proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(stage_dir / "guest_pr05_runner.py"), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            assert help_proc.returncode == 0, help_proc.stderr
 
     def test_hardened_container_args_selinux_and_run_label(self) -> None:
         cfg = SandboxConfig(memory_limit="512m", cpus="2", pids_limit=256, tmpfs_size_mb=128)

@@ -35,9 +35,6 @@ def read_bounded_line(
         if not chunk:
             if not state:
                 return None
-            if len(state) > max_bytes:
-                state.clear()
-                raise ValueError(f"Line exceeded {max_bytes} byte limit.")
             line = bytes(state)
             state.clear()
             return line

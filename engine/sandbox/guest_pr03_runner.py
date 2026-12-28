@@ -36,6 +36,10 @@ if TYPE_CHECKING:
     from .guest_common import load_module_from_path as _load_module_from_path
     from .guest_common import read_bounded_line as _read_bounded_line
 else:
+    if not __package__:
+        _script_dir = str(Path(__file__).resolve().parent)
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
     _guest_common = importlib.import_module(f"{__package__}.guest_common" if __package__ else "guest_common")
     _load_module_from_path = _guest_common.load_module_from_path
     _read_bounded_line = _guest_common.read_bounded_line

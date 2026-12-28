@@ -880,21 +880,19 @@ class SandboxRunnerContractTests(unittest.TestCase):
             os.umask(prev_umask)
 
     def test_pr02_spec_and_fix_in_offline_container(self) -> None:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            spec_fut = pool.submit(
-                grade_submission_in_sandbox,
-                scenario="pr02",
-                submission_kind="spec",
-                submission_source=COMPLETE_PR02_SPEC,
-            )
-            fix_fut = pool.submit(
-                grade_submission_in_sandbox,
-                scenario="pr02",
-                submission_kind="fix",
-                submission_source=VALID_PR02_FIX,
-            )
-            spec_res = spec_fut.result()
-            fix_res = fix_fut.result()
+        # Run spec and fix sequentially inside this worker so one sandbox test
+        # does not spawn 2 concurrent CPU-heavy PR-02 containers alongside a
+        # sibling PR-01 LatencySLA worker on 2-vCPU CI runners.
+        spec_res = grade_submission_in_sandbox(
+            scenario="pr02",
+            submission_kind="spec",
+            submission_source=COMPLETE_PR02_SPEC,
+        )
+        fix_res = grade_submission_in_sandbox(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=VALID_PR02_FIX,
+        )
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
         assert spec_res.report["isolation_mode"] == "out-of-container", spec_res
@@ -916,21 +914,19 @@ class SandboxRunnerContractTests(unittest.TestCase):
             assert all(item["invariants"].values()) is True, item
 
     def test_pr03_spec_and_fix_in_offline_container(self) -> None:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            spec_fut = pool.submit(
-                grade_submission_in_sandbox,
-                scenario="pr03",
-                submission_kind="spec",
-                submission_source=COMPLETE_PR03_SPEC,
-            )
-            fix_fut = pool.submit(
-                grade_submission_in_sandbox,
-                scenario="pr03",
-                submission_kind="fix",
-                submission_source=VALID_PR03_FIX,
-            )
-            spec_res = spec_fut.result()
-            fix_res = fix_fut.result()
+        # Run spec and fix sequentially inside this worker so one sandbox test
+        # does not spawn 2 concurrent CPU-heavy PR-03 containers alongside a
+        # sibling PR-01 LatencySLA worker on 2-vCPU CI runners.
+        spec_res = grade_submission_in_sandbox(
+            scenario="pr03",
+            submission_kind="spec",
+            submission_source=COMPLETE_PR03_SPEC,
+        )
+        fix_res = grade_submission_in_sandbox(
+            scenario="pr03",
+            submission_kind="fix",
+            submission_source=VALID_PR03_FIX,
+        )
         assert spec_res.ok, spec_res
         assert spec_res.passed, spec_res
         assert spec_res.report["isolation_mode"] == "out-of-container", spec_res

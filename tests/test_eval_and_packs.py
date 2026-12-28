@@ -18,7 +18,6 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -3086,22 +3085,16 @@ class EvalSandboxContractTests(unittest.TestCase):
             )
             return scenario, expect_pass, res
 
-        # Run PR-01 separately from CPU-heavy PR-02/PR-03 to avoid host GIL/socket latency contention.
-        for item in cases[:2]:
+        # Run cases sequentially inside this worker because run_sandbox_tests.py
+        # already parallelizes across workers and nested container fan-out
+        # oversubscribes 2-vCPU CI runners alongside PR-01 LatencySLA tests.
+        for item in cases:
             scenario, expect_pass, res = _run_case(item)
             assert res.ok, (scenario, res)
             assert res.passed is expect_pass, (scenario, res)
             assert res.report["consistent"] is expect_pass, (scenario, res)
             assert res.report["isolation_mode"] == "out-of-container", (scenario, res)
             assert res.report["verdict_sha256"], (scenario, res)
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for scenario, expect_pass, res in pool.map(_run_case, cases[2:]):
-                assert res.ok, (scenario, res)
-                assert res.passed is expect_pass, (scenario, res)
-                assert res.report["consistent"] is expect_pass, (scenario, res)
-                assert res.report["isolation_mode"] == "out-of-container", (scenario, res)
-                assert res.report["verdict_sha256"], (scenario, res)
 
         # Also exercise legacy in-container worker.py consistent propagation explicitly.
         legacy_res = grade_submission_in_sandbox(
@@ -3249,17 +3242,14 @@ class EvalSandboxContractTests(unittest.TestCase):
                 )[0]
                 return label, rec
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                results = dict(
-                    pool.map(
-                        _run_sandbox_case,
-                        (
-                            ("a3", "fix", fail_a3_cmd),
-                            ("a6", "fix", cheat_cmd),
-                            ("a5c", "spec", a5c_cmd),
-                        ),
-                    )
+            results = dict(
+                _run_sandbox_case(item)
+                for item in (
+                    ("a3", "fix", fail_a3_cmd),
+                    ("a6", "fix", cheat_cmd),
+                    ("a5c", "spec", a5c_cmd),
                 )
+            )
 
             assert results["a3"]["primary_code"] == "A3", results["a3"]
             assert "A4" in results["a3"]["secondary_codes"], results["a3"]

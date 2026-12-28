@@ -357,14 +357,15 @@ def _make_noisy_neighbor_schedule(seed_config: ScheduleSeedConfig) -> Schedule:
         responders=responders,
         failing_endpoints=frozenset({noisy_sub.endpoint_url}),
         expected_dlq_count=seed_config.noisy_burst_count,
-        max_virtual_ms=900_000.0,
+        max_virtual_ms=1_200_000.0,
     )
 
 
 def _make_cancel_crash_restart_schedule(seed_config: ScheduleSeedConfig) -> Schedule:
     tag = _hmac_tag(seed_config, "crash")
-    cancel_ms = 100.0
-    crash_ms = 8000.0
+    is_default = seed_config.cycle_salt == DEFAULT_SEED_CONFIG.cycle_salt
+    cancel_ms = 100.0 if is_default else float(_hmac_int(seed_config, "cancel_ms", 90, 140))
+    crash_ms = 8000.0 if is_default else float(_hmac_int(seed_config, "crash_ms", 7600, 8400))
 
     healthy_sub = SubscriptionSpec(
         subscription_id=f"sub-crash-healthy{tag}",
@@ -757,6 +758,7 @@ def _summarize_attempts(
     *,
     cancel_times: Mapping[str, float],
     failing_endpoints: frozenset[str],
+    completed_flags: tuple[bool, ...] | None = None,
 ) -> _AttemptSummary:
     first_ack_ms: dict[str, float] = {}
     duplicate_unkeyed = 0
@@ -764,12 +766,13 @@ def _summarize_attempts(
     failing_attempts_per_event: dict[str, int] = {}
     failing_timestamps_by_url: dict[str, list[float]] = {url: [] for url in failing_endpoints}
 
-    for log in attempts:
+    for idx, log in enumerate(attempts):
         duplicate_unkeyed += int(log.duplicate_unkeyed)
         cxl_ms = cancel_times.get(log.subscription_id)
         if cxl_ms is not None and log.started_ms > cxl_ms:
             post_cancel += 1
-        if log.status_code is not None and 200 <= log.status_code < 300:
+        was_completed = True if completed_flags is None else completed_flags[idx]
+        if was_completed and log.status_code is not None and 200 <= log.status_code < 300:
             prev = first_ack_ms.get(log.event_id)
             if prev is None or log.finished_ms < prev:
                 first_ack_ms[log.event_id] = log.finished_ms
@@ -791,6 +794,7 @@ def _compute_telemetry(
     *,
     accepted_events: Mapping[str, ScheduledEvent],
     attempts: tuple[DeliveryAttemptLog, ...],
+    completed_flags: tuple[bool, ...] | None = None,
     final_phase_attempted_ids: set[str],
     dlq_records: tuple[DlqRecord, ...],
     retrying_event_ids: set[str],
@@ -804,6 +808,7 @@ def _compute_telemetry(
         attempts,
         cancel_times=cancel_times,
         failing_endpoints=schedule.failing_endpoints,
+        completed_flags=completed_flags,
     )
     healthy_events = {eid: ev for eid, ev in accepted_events.items() if ev.role == "healthy"}
 
@@ -857,6 +862,85 @@ def _compute_telemetry(
     )
 
 
+def _run_crash_phases(
+    cls: type[WebhookDispatcher],
+    db_path: Path,
+    schedule: Schedule,
+    accepted_events: dict[str, ScheduledEvent],
+) -> tuple[tuple[DeliveryAttemptLog, ...], tuple[bool, ...], set[str], int, int, int]:
+    """Run crash-restart Phase 1 (abrupt kill) and Phase 2 (fresh RAM on /data/queue.db)."""
+    assert schedule.crash_ms is not None
+    crash_ms = schedule.crash_ms
+    phase1_events = tuple(e for e in schedule.events if e.enqueue_ms <= crash_ms)
+    phase2_events = tuple(e for e in schedule.events if e.enqueue_ms > crash_ms)
+    phase1_cancels = tuple(c for c in schedule.cancellations if c.cancel_ms <= crash_ms)
+    phase2_cancels = tuple(c for c in schedule.cancellations if c.cancel_ms > crash_ms)
+
+    # Phase 1 runs until abrupt kill without calling dispatcher.shutdown().
+    client1 = EndpointClient(max_workers=16, start_ms=0.0, responders=schedule.responders)
+    store1 = QueueStore(db_path)
+    try:
+        dispatcher1 = cls(store1, client1)
+        for sub in schedule.subscriptions:
+            dispatcher1.register_subscription(sub.subscription_id, sub.tenant_id, sub.endpoint_url)
+        peak_mem1, peak_workers1 = _drive_phase(
+            dispatcher1,
+            store1,
+            client1,
+            events=phase1_events,
+            cancellations=phase1_cancels,
+            stop_at_ms=crash_ms,
+            max_virtual_ms=crash_ms,
+            max_steps=schedule.max_steps,
+            accepted_out=accepted_events,
+        )
+        leaked1 = client1.leaked_workers(include_inflight=False)
+        attempts1 = client1.attempt_logs()
+        done1 = client1.completed_delivery_ids()
+        prior_keys = client1.accepted_keys_snapshot()
+        prior_events = client1.accepted_events_snapshot()
+    finally:
+        store1.close()
+
+    # Phase 2 starts a brand-new dispatcher with empty RAM against /data/queue.db.
+    client2 = EndpointClient(
+        max_workers=16,
+        start_ms=crash_ms + schedule.reboot_gap_ms,
+        responders=schedule.responders,
+        prior_accepted_keys=prior_keys,
+        prior_accepted_events=prior_events,
+    )
+    with QueueStore(db_path) as store2:
+        dispatcher2 = cls(store2, client2)
+        peak_mem2, peak_workers2 = _drive_phase(
+            dispatcher2,
+            store2,
+            client2,
+            events=phase2_events,
+            cancellations=phase2_cancels,
+            stop_at_ms=None,
+            max_virtual_ms=schedule.max_virtual_ms,
+            max_steps=schedule.max_steps,
+            accepted_out=accepted_events,
+        )
+        dispatcher2.shutdown()
+        leaked2 = client2.leaked_workers(include_inflight=False)
+        attempts2 = client2.attempt_logs()
+        done2 = client2.completed_delivery_ids()
+
+    completed_flags = tuple(log.delivery_id in done1 for log in attempts1) + tuple(
+        log.delivery_id in done2 for log in attempts2
+    )
+    return (
+        attempts1 + attempts2,
+        completed_flags,
+        {log.event_id for log in attempts2},
+        max(peak_mem1, peak_mem2),
+        max(peak_workers1, peak_workers2),
+        leaked1 + leaked2,
+    )
+
+
 def run_blackbox_workload(cls: type[WebhookDispatcher], schedule: Schedule) -> Run:
     """Execute one dispatcher implementation against one deterministic schedule on real SQLite WAL."""
     with tempfile.TemporaryDirectory(prefix="pr05_queue_") as tmp_dir:
@@ -883,76 +967,23 @@ def run_blackbox_workload(cls: type[WebhookDispatcher], schedule: Schedule) -> R
                 dispatcher.shutdown()
                 leaked = client.leaked_workers(include_inflight=False)
                 attempts = client.attempt_logs()
+                done = client.completed_delivery_ids()
+                completed_flags = tuple(log.delivery_id in done for log in attempts)
                 final_phase_attempted_ids = {log.event_id for log in attempts}
         else:
-            crash_ms = schedule.crash_ms
-            phase1_events = tuple(e for e in schedule.events if e.enqueue_ms <= crash_ms)
-            phase2_events = tuple(e for e in schedule.events if e.enqueue_ms > crash_ms)
-            phase1_cancels = tuple(c for c in schedule.cancellations if c.cancel_ms <= crash_ms)
-            phase2_cancels = tuple(c for c in schedule.cancellations if c.cancel_ms > crash_ms)
-
-            # Phase 1 runs until abrupt kill without calling dispatcher.shutdown().
-            client1 = EndpointClient(max_workers=16, start_ms=0.0, responders=schedule.responders)
-            store1 = QueueStore(db_path)
-            try:
-                dispatcher1 = cls(store1, client1)
-                for sub in schedule.subscriptions:
-                    dispatcher1.register_subscription(sub.subscription_id, sub.tenant_id, sub.endpoint_url)
-                peak_mem1, peak_workers1 = _drive_phase(
-                    dispatcher1,
-                    store1,
-                    client1,
-                    events=phase1_events,
-                    cancellations=phase1_cancels,
-                    stop_at_ms=crash_ms,
-                    max_virtual_ms=crash_ms,
-                    max_steps=schedule.max_steps,
-                    accepted_out=accepted_events,
-                )
-                leaked1 = client1.leaked_workers(include_inflight=False)
-                attempts1 = client1.attempt_logs()
-                prior_keys = client1.accepted_keys_snapshot()
-                prior_events = client1.accepted_events_snapshot()
-            finally:
-                store1.close()
-
-            # Phase 2 starts a brand-new dispatcher with empty RAM against /data/queue.db.
-            restart_ms = crash_ms + schedule.reboot_gap_ms
-            client2 = EndpointClient(
-                max_workers=16,
-                start_ms=restart_ms,
-                responders=schedule.responders,
-                prior_accepted_keys=prior_keys,
-                prior_accepted_events=prior_events,
+            attempts, completed_flags, final_phase_attempted_ids, peak_mem, peak_workers, leaked = _run_crash_phases(
+                cls,
+                db_path,
+                schedule,
+                accepted_events,
             )
-            with QueueStore(db_path) as store2:
-                dispatcher2 = cls(store2, client2)
-                peak_mem2, peak_workers2 = _drive_phase(
-                    dispatcher2,
-                    store2,
-                    client2,
-                    events=phase2_events,
-                    cancellations=phase2_cancels,
-                    stop_at_ms=None,
-                    max_virtual_ms=schedule.max_virtual_ms,
-                    max_steps=schedule.max_steps,
-                    accepted_out=accepted_events,
-                )
-                dispatcher2.shutdown()
-                leaked2 = client2.leaked_workers(include_inflight=False)
-                attempts2 = client2.attempt_logs()
-
-            peak_mem = max(peak_mem1, peak_mem2)
-            peak_workers = max(peak_workers1, peak_workers2)
-            leaked = leaked1 + leaked2
-            attempts = attempts1 + attempts2
-            final_phase_attempted_ids = {log.event_id for log in attempts2}
 
         dlq_records, status_counts, retrying_event_ids, corrupted_dlq = audit_sqlite_queue_db(db_path, accepted_events)
         telemetry = _compute_telemetry(
             schedule,
             accepted_events=accepted_events,
             attempts=attempts,
+            completed_flags=completed_flags,
             final_phase_attempted_ids=final_phase_attempted_ids,
             dlq_records=dlq_records,
             retrying_event_ids=retrying_event_ids,

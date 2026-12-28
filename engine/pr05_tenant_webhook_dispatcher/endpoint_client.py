@@ -113,6 +113,7 @@ class EndpointClient:
         self._peak_active_workers = 0
         self._pending_completions: list[CompletedDelivery] = []
         self._attempt_logs: list[DeliveryAttemptLog] = []
+        self._completed_delivery_ids: set[int] = set()
 
     @property
     def now_ms(self) -> float:
@@ -255,11 +256,15 @@ class EndpointClient:
             if item.finished_ms <= self._now_ms:
                 ready.append(item)
                 self._inflight_slots.discard(item.slot_id)
+                self._completed_delivery_ids.add(item.delivery_id)
             else:
                 remaining.append(item)
         self._pending_completions = remaining
         ready.sort(key=lambda item: (item.finished_ms, item.delivery_id))
         return ready
+
+    def completed_delivery_ids(self) -> frozenset[int]:
+        return frozenset(self._completed_delivery_ids)
 
     def leaked_workers(self, *, include_inflight: bool = True) -> int:
         if include_inflight:

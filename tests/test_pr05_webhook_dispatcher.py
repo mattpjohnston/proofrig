@@ -52,8 +52,10 @@ from engine.pr05_tenant_webhook_dispatcher.starter import (
 from engine.pr05_tenant_webhook_dispatcher.workload import (
     DEFAULT_SEED_CONFIG,
     ObservableTelemetry,
+    Schedule,
     ScheduledEvent,
     ScheduleSeedConfig,
+    SubscriptionSpec,
     audit_sqlite_queue_db,
     derive_seed_config,
     run_blackbox_workload,
@@ -347,7 +349,12 @@ class Pr05WebhookDispatcherTests(unittest.TestCase):
 
         crash_schedule = next(s for s in schedules() if s.name == "withheld_cancel_crash_restart")
         run = run_blackbox_workload(_UndrainedAfterRestartDispatcher, crash_schedule)
-        assert run.telemetry.lost_accepted_events == DEFAULT_SEED_CONFIG.crash_queued_backfill_count
+        # Both the 32 queued backfill events and the 10 failing events (still at 3 real attempts
+        # under the open circuit breaker when Phase 1 crashed) remain stranded in SQLite.
+        assert (
+            run.telemetry.lost_accepted_events
+            == DEFAULT_SEED_CONFIG.crash_queued_backfill_count + DEFAULT_SEED_CONFIG.crash_failing_count
+        )
         assert not invariants(run.telemetry)["CrashRecoveryCompleteness"]
         assert not spec_complete_webhook_dispatcher(run.telemetry)
 
@@ -503,6 +510,116 @@ class Pr05WebhookDispatcherTests(unittest.TestCase):
         assert "PR-05 multi-tenant webhook dispatcher calibration matrix" in output
         assert "Complete_Webhook_Dispatcher_Spec passed=True" in output
         assert "Ablation_NoCrashRecoveryCompleteness passed=False" in output
+
+    def test_open_breaker_preserves_retry_budget_on_transient_outage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr05_breaker_transient_") as tmp:
+            db_path = Path(tmp) / "data" / "queue.db"
+            url = "https://flaky.hooks.local/events"
+            call_counts: dict[str, int] = {}
+
+            def _responder(req: DeliveryRequest, _call_num: int) -> EndpointOutcome:
+                count = call_counts.get(req.event_id, 0) + 1
+                call_counts[req.event_id] = count
+                # Trip breaker with initial 503s, then recover so all events succeed with zero DLQ.
+                if sum(call_counts.values()) <= 4:
+                    return EndpointOutcome(status_code=503, latency_ms=10.0, error="brief_outage")
+                return EndpointOutcome(status_code=200, latency_ms=10.0)
+
+            client = EndpointClient(max_workers=16, responders={url: _responder})
+            with QueueStore(db_path) as store:
+                disp = DrrCircuitBreakerDispatcher(store, client)
+                disp.register_subscription("sub-flaky", "tenant-flaky", url)
+                for idx in range(25):
+                    assert disp.enqueue(
+                        WebhookEvent(
+                            event_id=f"flaky-{idx:02d}",
+                            tenant_id="tenant-flaky",
+                            subscription_id="sub-flaky",
+                            endpoint_url=url,
+                            payload_json=json.dumps({"seq": idx}),
+                            enqueue_ms=0.0,
+                            idempotency_key=f"flaky-{idx:02d}",
+                            next_attempt_ms=0.0,
+                        )
+                    )
+                _drain(disp, client, max_steps=10_000)
+                disp.shutdown()
+                counts = store.count_by_status()
+                assert counts.get("delivered") == 25, counts
+                assert counts.get("dlq", 0) == 0, counts
+
+        noisy = next(s for s in schedules() if s.name == "withheld_noisy_neighbor_outage")
+        run = run_blackbox_workload(DrrCircuitBreakerDispatcher, noisy)
+        assert len(run.dlq_records) == noisy.expected_dlq_count
+        attempts_by_event: dict[str, int] = {}
+        for log in run.attempts:
+            attempts_by_event[log.event_id] = attempts_by_event.get(log.event_id, 0) + 1
+        for rec in run.dlq_records:
+            assert attempts_by_event.get(rec.event_id, 0) == 4, rec
+
+    def test_uncompleted_inflight_2xx_at_crash_counts_as_lost_if_dropped(self) -> None:
+        url = "https://slow-ack.hooks.local/events"
+        sub = SubscriptionSpec(
+            subscription_id="sub-slow",
+            tenant_id="tenant-slow",
+            endpoint_url=url,
+            role="healthy",
+        )
+        slow_event = ScheduledEvent(
+            event_id="evt-slow-2xx",
+            tenant_id=sub.tenant_id,
+            subscription_id=sub.subscription_id,
+            endpoint_url=url,
+            payload_json=json.dumps({"k": 1}),
+            enqueue_ms=0.0,
+            role="healthy",
+        )
+
+        class _DropAfterCrashDispatcher(DrrCircuitBreakerDispatcher):
+            def __init__(self, store: QueueStore, client: EndpointClient) -> None:
+                super().__init__(store, client)
+                if client.now_ms > 0.0:
+                    conn = sqlite3.connect(str(store.db_path))
+                    try:
+                        conn.execute("DELETE FROM events WHERE event_id = 'evt-slow-2xx'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+        sched = Schedule(
+            name="slow_ack_crash",
+            is_crash_restart=True,
+            subscriptions=(sub,),
+            events=(slow_event,),
+            cancellations=(),
+            responders={url: lambda _req, _n: EndpointOutcome(status_code=200, latency_ms=200.0)},
+            failing_endpoints=frozenset(),
+            expected_dlq_count=0,
+            crash_ms=50.0,
+            reboot_gap_ms=25.0,
+            max_virtual_ms=5_000.0,
+        )
+        run = run_blackbox_workload(_DropAfterCrashDispatcher, sched)
+        assert run.telemetry.lost_accepted_events == 1, run.telemetry
+
+    def test_seed_rotation_changes_cancel_and_crash_timestamps(self) -> None:
+        base = next(s for s in schedules() if s.name == "withheld_cancel_crash_restart")
+        alt_a = next(
+            s
+            for s in schedules(seed_config=derive_seed_config("cycle-alpha-9001"))
+            if s.name == "withheld_cancel_crash_restart"
+        )
+        alt_b = next(
+            s
+            for s in schedules(seed_config=derive_seed_config("cycle-beta-9002"))
+            if s.name == "withheld_cancel_crash_restart"
+        )
+        assert alt_a.cancellations[0].cancel_ms != base.cancellations[0].cancel_ms
+        assert alt_a.crash_ms != base.crash_ms
+        assert alt_a.cancellations[0].cancel_ms != alt_b.cancellations[0].cancel_ms or alt_a.crash_ms != alt_b.crash_ms
+        assert 90.0 <= alt_a.cancellations[0].cancel_ms <= 140.0
+        assert alt_a.crash_ms is not None
+        assert 7600.0 <= alt_a.crash_ms <= 8400.0
 
 
 if __name__ == "__main__":

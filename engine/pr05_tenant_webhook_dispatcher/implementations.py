@@ -25,7 +25,7 @@ class _EndpointBreaker:
     max_rps: int = 10
     failure_window_ms: float = 2000.0
     min_samples_to_trip: int = 6
-    open_cooldown_ms: float = 400.0
+    open_cooldown_ms: float = 150.0
     state: str = "closed"
     open_until_ms: float = 0.0
     retry_after_until_ms: float = 0.0
@@ -310,28 +310,6 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
             now_ms=now_ms,
         )
 
-    def _shed_open_circuit_event(self, event: WebhookEvent, breaker: _EndpointBreaker, now_ms: float) -> None:
-        attempts = event.attempts + 1
-        if attempts >= self.max_attempts:
-            self.store.mark_dlq(
-                event,
-                attempts=attempts,
-                last_status_code=breaker.last_status_code,
-                reason="circuit_open_retry_exhausted",
-                now_ms=now_ms,
-            )
-            return
-        delay = self._backoff_ms(attempts, None)
-        next_ms = max(breaker.open_until_ms, breaker.retry_after_until_ms, now_ms + delay)
-        self.store.schedule_retry(
-            event.event_id,
-            attempts=attempts,
-            next_attempt_ms=next_ms,
-            last_status_code=breaker.last_status_code,
-            last_error="circuit_open_shed",
-            now_ms=now_ms,
-        )
-
     def _can_send_now(self, breaker: _EndpointBreaker, now_ms: float) -> bool:
         if self.client.active_workers >= self.client.max_workers:
             return False
@@ -345,8 +323,7 @@ class DrrCircuitBreakerDispatcher(WebhookDispatcher):
             return True
         breaker = self._breaker_for(event.endpoint_url)
         if self.use_circuit_breaker and breaker.is_open(now_ms):
-            self._shed_open_circuit_event(event, breaker, now_ms)
-            return True
+            return False
         if not self._can_send_now(breaker, now_ms):
             return False
         if not self.store.mark_inflight(event.event_id, now_ms=now_ms):
@@ -749,13 +726,7 @@ class GlobalFifoFairRetryDispatcher(DrrCircuitBreakerDispatcher):
                 continue
             breaker = self._breaker_for(event.endpoint_url)
             if breaker.is_open(now_ms):
-                # Global FIFO stalls behind endpoint cooldown until circuit cooldown elapses or sheds after cooldown.
-                if now_ms < breaker.retry_after_until_ms:
-                    break
-                self._fifo_buffer.popleft()
-                self._buffered_ids.discard(event.event_id)
-                self._shed_open_circuit_event(event, breaker, now_ms)
-                continue
+                break
             if not breaker.can_dispatch(now_ms):
                 break
             if not self._dispatch_event(event, now_ms):
@@ -830,12 +801,6 @@ class UnboundedRamBufferDispatcher(DrrCircuitBreakerDispatcher):
         succeeded = completed.status_code is not None and 200 <= completed.status_code < 300
         super()._handle_completion(completed)
         if succeeded or self._is_canceled(event.subscription_id) or attempt >= self.max_attempts:
-            self._payload_cache.pop(event.event_id, None)
-
-    def _shed_open_circuit_event(self, event: WebhookEvent, breaker: _EndpointBreaker, now_ms: float) -> None:
-        attempts = event.attempts + 1
-        super()._shed_open_circuit_event(event, breaker, now_ms)
-        if attempts >= self.max_attempts:
             self._payload_cache.pop(event.event_id, None)
 
     def in_memory_event_count(self) -> int:

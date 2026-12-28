@@ -593,7 +593,7 @@ class _HostPr04StoreServer:
         starting_balance = cur.balance_cents if base_bal is None else int(base_bal)
         if (
             not _is_int64(expected_ver + 1)
-            or not _is_int64(cur.version - expected_ver)
+            or not _is_int64(max(0, cur.version - expected_ver))
             or not _is_int64(starting_balance + delta_cents)
         ):
             self._state.protocol_error = True

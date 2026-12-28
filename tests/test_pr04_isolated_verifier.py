@@ -1193,10 +1193,76 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
                         assert resp["ok"] is False, req
                         assert resp["error_type"] == "ValueError", resp
                         assert state.protocol_error is True, req
+
+                    # Advance stored version to 2**63 - 1 so compare_and_write hits cur.version + 1 overflow.
+                    state.protocol_error = False
+                    resp_max_ver = store_srv._dispatch_store_op(
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 0,
+                            "expected_version": 2**63 - 2,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp_max_ver["ok"] is True, resp_max_ver
+
+                    state.protocol_error = False
+                    resp_cur_ver_ovf = store_srv._dispatch_store_op(
+                        {
+                            "op": "compare_and_write",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 0,
+                            "fence_token": 3,
+                            "expected_version": 2**63 - 1,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp_cur_ver_ovf["ok"] is False
+                    assert resp_cur_ver_ovf["error_type"] == "ValueError"
+                    assert state.protocol_error is True
                 finally:
                     store_srv.close()
             finally:
                 state.close_store()
+
+    def test_container_teardown_honors_pinned_runtime(self) -> None:
+        case = Pr04IsolatedVerifierContainerE2ETests(methodName="runTest")
+        case._run_id = "pin-docker-1"
+        seen_runtime_args: list[object] = []
+        seen_cmds: list[list[str]] = []
+
+        def _fake_detect(choice: object = None) -> tuple[str, str]:
+            seen_runtime_args.append(choice)
+            return ("docker", "/usr/bin/docker")
+
+        def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.dict(os.environ, {"PROOFRIG_CONTAINER_RUNTIME": "docker"}),
+            mock.patch("tests.test_pr04_isolated_verifier.detect_runtime", side_effect=_fake_detect),
+            mock.patch("tests.test_pr04_isolated_verifier.subprocess.run", side_effect=_fake_run),
+        ):
+            case.tearDown()
+
+        assert seen_runtime_args == [None]
+        assert seen_cmds == [
+            [
+                "/usr/bin/docker",
+                "ps",
+                "-a",
+                "--filter",
+                f"label={SANDBOX_RUN_LABEL_KEY}=pin-docker-1",
+                "--format",
+                "{{.Names}}",
+            ]
+        ]
 
 
 class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
@@ -1209,7 +1275,7 @@ class Pr04IsolatedVerifierContainerE2ETests(unittest.TestCase):
             self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": self._run_id}))
 
     def tearDown(self) -> None:
-        runtime_name, runtime_bin = detect_runtime("auto")
+        runtime_name, runtime_bin = detect_runtime()
         proc = subprocess.run(
             [
                 runtime_bin,

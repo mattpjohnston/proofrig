@@ -1820,6 +1820,7 @@ class _HostControlServer:
         return None
 
     def close(self) -> None:
+        self._stop_event.set()
         with self._send_lock:
             client = self._client
         close_single_uds_server(

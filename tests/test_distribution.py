@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -31,6 +32,7 @@ _JS_OBJECT_KEY_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|([\{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*:)',
 )
 _FORBIDDEN_ARCHIVE_PREFIXES = ("tests/", "apps/", "docs/", "scenarios/", "packaging/", "scripts/", "tools/")
+_PRIVATE_SCENARIO_ARCHIVE_RE = re.compile(r"^engine/pr0[4-9]_")
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -71,6 +73,7 @@ def _verify_archive_contents(wheel_path: Path, sdist_path: Path, version: str) -
         assert "engine/pr01_checkout/starter.py" in wheel_names
         for name in wheel_names:
             assert not name.startswith(_FORBIDDEN_ARCHIVE_PREFIXES), f"Unexpected wheel path: {name}"
+            assert not _PRIVATE_SCENARIO_ARCHIVE_RE.match(name), f"Private scenario leaked into wheel: {name}"
         entry_points = zf.read(f"proofrig-{version}.dist-info/entry_points.txt").decode("utf-8")
         assert "proofrig = engine.cli:main" in entry_points
         assert "proofrig-oap-scorer = engine.oap_scorer:main" in entry_points
@@ -83,6 +86,7 @@ def _verify_archive_contents(wheel_path: Path, sdist_path: Path, version: str) -
         for name in sdist_names:
             rel = name.split("/", 1)[1] if "/" in name else ""
             assert not rel.startswith(_FORBIDDEN_ARCHIVE_PREFIXES), f"Unexpected sdist path: {name}"
+            assert not _PRIVATE_SCENARIO_ARCHIVE_RE.match(rel), f"Private scenario leaked into sdist: {name}"
 
 
 class DistributionContractTests(unittest.TestCase):
@@ -107,8 +111,65 @@ class DistributionContractTests(unittest.TestCase):
         assert backend_cfg["module-root"] == ""
         assert backend_cfg["module-name"] == "engine"
         excluded = set(backend_cfg["source-exclude"])
-        for required_exclude in ("tests/**", "apps/**", "docs/**"):
+        for required_exclude in ("tests/**", "apps/**", "docs/**", "engine/pr0[4-9]_*/**"):
             assert required_exclude in excluded
+        wheel_excluded = set(backend_cfg.get("wheel-exclude", []))
+        assert "engine/pr0[4-9]_*/**" in wheel_excluded
+
+    def test_private_scenarios_excluded_from_wheel_and_sdist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-private-exclude-") as tmp:
+            tmp_path = Path(tmp)
+            stage_src = tmp_path / "src"
+            stage_src.mkdir()
+            shutil.copyfile(REPO_ROOT / "pyproject.toml", stage_src / "pyproject.toml")
+            shutil.copyfile(REPO_ROOT / "README.md", stage_src / "README.md")
+            shutil.copytree(
+                REPO_ROOT / "engine",
+                stage_src / "engine",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+
+            for pkg_name in ("pr04_dummy", "pr05_dummy", "pr06_dummy"):
+                pkg_dir = stage_src / "engine" / pkg_name
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                (pkg_dir / "__init__.py").write_text('"""Dummy private scenario."""\n', encoding="utf-8")
+                (pkg_dir / "secret.py").write_text("PRIVATE_SENTINEL = 'withheld'\n", encoding="utf-8")
+                nested = pkg_dir / "nested"
+                nested.mkdir(parents=True, exist_ok=True)
+                (nested / "payload.py").write_text("NESTED_SECRET = True\n", encoding="utf-8")
+
+            sdist_out = tmp_path / "dist-sdist"
+            wheel_out = tmp_path / "dist-wheel"
+            sdist_out.mkdir()
+            wheel_out.mkdir()
+
+            # Build sdist and direct wheel independently so both source-exclude and wheel-exclude are proven.
+            for build_flag, out_dir in (("--sdist", sdist_out), ("--wheel", wheel_out)):
+                proc = subprocess.run(
+                    ["uv", "build", build_flag, "--out-dir", str(out_dir), str(stage_src)],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                    check=False,
+                )
+                assert proc.returncode == 0, f"uv build {build_flag} failed:\n{proc.stdout}\n{proc.stderr}"
+
+            wheel_path = next(wheel_out.glob("*.whl"))
+            sdist_path = next(sdist_out.glob("*.tar.gz"))
+            _verify_archive_contents(wheel_path, sdist_path, "0.1.0")
+
+            with zipfile.ZipFile(wheel_path) as zf:
+                wheel_names = zf.namelist()
+                assert "engine/pr02_llm_batcher/starter.py" in wheel_names
+                assert "engine/pr03_checkpoint_fanout/starter.py" in wheel_names
+                assert not [n for n in wheel_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_"))]
+
+            with tarfile.open(sdist_path, "r:gz") as tf:
+                sdist_names = tf.getnames()
+                assert "proofrig-0.1.0/engine/pr02_llm_batcher/starter.py" in sdist_names
+                assert "proofrig-0.1.0/engine/pr03_checkpoint_fanout/starter.py" in sdist_names
+                assert not [n for n in sdist_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_"))]
 
     def test_distribution_scripts_executable_and_valid_bash(self) -> None:
         scripts = (

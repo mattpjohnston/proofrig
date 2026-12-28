@@ -1058,7 +1058,7 @@ def grade_submission_in_sandbox(
     submission_kind: SubmissionKind,
     submission_source: str,
     config: SandboxConfig | None = None,
-    isolation_mode: IsolationMode = "in-container",
+    isolation_mode: IsolationMode = "out-of-container",
 ) -> SandboxGradeResult:
     """Execute an untrusted learner spec or fix inside an offline hardened OCI container."""
     if isolation_mode not in {"in-container", "out-of-container"}:

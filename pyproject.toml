@@ -33,11 +33,15 @@ module-name = "engine"
 source-exclude = [
   "apps/**",
   "docs/**",
+  "engine/pr0[4-9]_*/**",
   "packaging/**",
   "scenarios/**",
   "scripts/**",
   "tests/**",
   "tools/**",
+]
+wheel-exclude = [
+  "engine/pr0[4-9]_*/**",
 ]
 
 [tool.ruff]

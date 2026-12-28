@@ -289,36 +289,45 @@ class QuorumRaftLeaseCluster:
                     isolation_level=None,
                     check_same_thread=False,
                 )
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("PRAGMA busy_timeout=50")
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS raft_meta (
-                        id INTEGER PRIMARY KEY CHECK (id = 1),
-                        current_term INTEGER NOT NULL DEFAULT 1,
-                        voted_for TEXT,
-                        leader_replica_id TEXT NOT NULL DEFAULT ''
-                    );
-                    INSERT OR IGNORE INTO raft_meta (id, current_term, voted_for, leader_replica_id)
-                    VALUES (1, 1, NULL, '');
-                    CREATE TABLE IF NOT EXISTS raft_lease_state (
-                        resource_id TEXT PRIMARY KEY,
-                        revision INTEGER NOT NULL DEFAULT 0,
-                        term INTEGER NOT NULL DEFAULT 1,
-                        log_index INTEGER NOT NULL DEFAULT 0,
-                        leader_replica_id TEXT NOT NULL DEFAULT '',
-                        holder_id TEXT,
-                        acquired_at_ms REAL NOT NULL DEFAULT 0.0,
-                        expires_at_ms REAL NOT NULL DEFAULT 0.0,
-                        lease_ttl_ms REAL NOT NULL DEFAULT 1500.0
-                    );
-                    """
-                )
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    conn.execute("PRAGMA busy_timeout=50")
+                    conn.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS raft_meta (
+                            id INTEGER PRIMARY KEY CHECK (id = 1),
+                            current_term INTEGER NOT NULL DEFAULT 1,
+                            voted_for TEXT,
+                            leader_replica_id TEXT NOT NULL DEFAULT ''
+                        );
+                        INSERT OR IGNORE INTO raft_meta (id, current_term, voted_for, leader_replica_id)
+                        VALUES (1, 1, NULL, '');
+                        CREATE TABLE IF NOT EXISTS raft_lease_state (
+                            resource_id TEXT PRIMARY KEY,
+                            revision INTEGER NOT NULL DEFAULT 0,
+                            term INTEGER NOT NULL DEFAULT 1,
+                            log_index INTEGER NOT NULL DEFAULT 0,
+                            leader_replica_id TEXT NOT NULL DEFAULT '',
+                            holder_id TEXT,
+                            acquired_at_ms REAL NOT NULL DEFAULT 0.0,
+                            expires_at_ms REAL NOT NULL DEFAULT 0.0,
+                            lease_ttl_ms REAL NOT NULL DEFAULT 1500.0
+                        );
+                        """
+                    )
+                except sqlite3.Error:
+                    conn.close()
+                    continue
                 self._conns[rid] = conn
                 self._live_replicas.append(rid)
 
+            if len(self._live_replicas) < self._majority():
+                raise RuntimeError(
+                    f"QuorumRaftLeaseCluster booted with {len(self._live_replicas)} live replicas, "
+                    f"need majority {self._majority()}"
+                )
             self._recover_from_majority()
         except Exception:
             self.close()
@@ -1292,20 +1301,8 @@ class UnflushedAckBeforeCommitManager(CoordinatorFencedLeaseManager):
 
         self.sessions.begin_inflight(worker_id, job.job_id)
         self.sessions.alloc_memory(worker_id, job.payload_bytes)
-        initial_state = self.store.read_state(job.resource_id)
         started_at_ms = self.clock.now_ms()
         true_epoch = self._true_epochs.get((worker_id, job.resource_id), lease.fence_token)
-        rpc = StoreWriteRpc(
-            method="compare_and_write",
-            args=(job.resource_id, lease.fence_token, initial_state.version, job.payload),
-            kwargs={
-                "worker_id": worker_id,
-                "job_id": job.job_id,
-                "delta_cents": job.delta_cents,
-                "true_epoch": true_epoch,
-                "write_start_ms": started_at_ms,
-            },
-        )
 
         def _deliver(delivered_at_ms: float) -> WriteResult:
             try:
@@ -1363,7 +1360,8 @@ class UnflushedAckBeforeCommitManager(CoordinatorFencedLeaseManager):
             fence_token=lease.fence_token,
             true_epoch=true_epoch,
             started_at_ms=started_at_ms,
-            rpc=rpc,
+            # M4 buffers writes in worker RAM and does not send a store RPC at prepare time.
+            rpc=None,
             _deliver_fn=_deliver,
         )
 

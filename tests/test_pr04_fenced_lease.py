@@ -755,6 +755,77 @@ class Pr04FencedLeaseTests(unittest.TestCase):
         assert "V1_coordinator_fenced_lease" in output
         assert "V2_quorum_raft_epoch_lease" in output
 
+    def test_v2_quorum_tolerates_one_locked_replica_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr04_v2_locked_boot_") as tmp:
+            q_dir = Path(tmp)
+            # Pre-create replica-0 and hold an EXCLUSIVE lock across construction.
+            locked_db = q_dir / "quorum_replica_0.db"
+            locker = sqlite3.connect(str(locked_db), isolation_level=None, check_same_thread=False)
+            try:
+                locker.execute("BEGIN EXCLUSIVE")
+                locker.execute("CREATE TABLE IF NOT EXISTS lock_holder (id INTEGER PRIMARY KEY)")
+                cluster = QuorumRaftLeaseCluster(q_dir)
+                try:
+                    assert cluster.live_replicas == ("replica-1", "replica-2")
+                    grant = cluster.acquire("acct-locked", "worker-0", now_ms=10.0, lease_ttl_ms=1500.0)
+                    assert grant.fence_token > 0
+                finally:
+                    cluster.close()
+            finally:
+                if locker.in_transaction:
+                    locker.execute("ROLLBACK")
+                locker.close()
+
+    def test_seed_config_bounds_and_explicit_durations_on_rotated_salt(self) -> None:
+        invalid_configs = (
+            lambda: ScheduleSeedConfig(visible_job_count=3),
+            lambda: ScheduleSeedConfig(split_brain_job_count=10),
+            lambda: ScheduleSeedConfig(partition_restart_job_count=18),
+            lambda: ScheduleSeedConfig(pause_duration_ms=0.0),
+            lambda: ScheduleSeedConfig(clock_skew_ms=-5.0),
+            lambda: ScheduleSeedConfig(jitter_latency_ms=float("inf")),
+        )
+        for factory in invalid_configs:
+            caught: ValueError | None = None
+            try:
+                factory()
+            except ValueError as exc:
+                caught = exc
+            assert caught is not None
+
+        explicit = ScheduleSeedConfig(
+            seed_salt="custom-rotated-salt-999",
+            pause_duration_ms=2_777.0,
+            clock_skew_ms=912.5,
+            jitter_latency_ms=188.0,
+        )
+        _, split_sched, _ = schedules(explicit)
+        assert split_sched.pause_duration_ms == 2_777.0
+        assert split_sched.worker_clock_skew_ms == ((split_sched.worker_ids[2], 912.5),)
+        assert split_sched.jitter_latency_ms == 188.0
+
+    def test_starter_tests_accept_composite_monotonic_tokens(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr04_starter_composite_") as tmp:
+            dest = Path(tmp) / "starter"
+            starter.export_starter_repo(dest)
+            lease_py = dest / "lease_manager.py"
+            original = lease_py.read_text(encoding="utf-8")
+            patched = original.replace(
+                "next_epoch = epoch + 1",
+                "next_epoch = (((epoch >> 32) + 1) << 32) | ((epoch & 0xFFFFFFFF) + 1)",
+            )
+            assert patched != original
+            lease_py.write_text(patched, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                cwd=dest,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+
 
 if __name__ == "__main__":
     unittest.main()

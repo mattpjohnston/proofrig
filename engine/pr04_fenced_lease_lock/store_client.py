@@ -292,6 +292,8 @@ class FencedStore:
             current_version = int(row["version"])
             current_balance = int(row["balance_cents"])
 
+            # Check only storage-observed resources.max_fence_token here; active_epochs is reserved
+            # for post-run auditing in _audit_overlap_and_staleness.
             if fence_token <= 0 or fence_token < current_fence:
                 self._conn.execute("ROLLBACK")
                 raise StaleFenceError(

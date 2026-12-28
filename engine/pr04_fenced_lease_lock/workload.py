@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,9 +42,24 @@ class ScheduleSeedConfig:
     visible_job_count: int = 12
     split_brain_job_count: int = 40
     partition_restart_job_count: int = 48
-    pause_duration_ms: float = 2_400.0
-    clock_skew_ms: float = 800.0
-    jitter_latency_ms: float = 160.0
+    pause_duration_ms: float | None = None
+    clock_skew_ms: float | None = None
+    jitter_latency_ms: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.visible_job_count < 4:
+            raise ValueError(f"visible_job_count must be >= 4, got {self.visible_job_count}")
+        if self.split_brain_job_count < 30:
+            raise ValueError(f"split_brain_job_count must be >= 30, got {self.split_brain_job_count}")
+        if self.partition_restart_job_count < 32:
+            raise ValueError(f"partition_restart_job_count must be >= 32, got {self.partition_restart_job_count}")
+        for field_name, value in (
+            ("pause_duration_ms", self.pause_duration_ms),
+            ("clock_skew_ms", self.clock_skew_ms),
+            ("jitter_latency_ms", self.jitter_latency_ms),
+        ):
+            if value is not None and (not math.isfinite(value) or value <= 0.0):
+                raise ValueError(f"{field_name} must be positive and finite, got {value!r}")
 
     def hmac_hex(self, *parts: str) -> str:
         msg = ":".join((self.schema_version, *parts)).encode("utf-8")
@@ -172,9 +188,21 @@ def schedules(seed_config: ScheduleSeedConfig | None = None) -> tuple[FaultSched
     split_resource = f"{cfg.resource_prefix}-split-{split_tag}"
     part_resource = f"{cfg.resource_prefix}-part-{part_tag}"
 
-    pause_duration = cfg.pause_duration_ms if is_default else cfg.bounded_float("pause_ms", 2_300.0, 2_550.0)
-    skew_ms = cfg.clock_skew_ms if is_default else cfg.bounded_float("skew_ms", 780.0, 860.0)
-    jitter_ms = cfg.jitter_latency_ms if is_default else cfg.bounded_float("jitter_ms", 155.0, 175.0)
+    pause_duration = (
+        cfg.pause_duration_ms
+        if cfg.pause_duration_ms is not None
+        else (2_400.0 if is_default else cfg.bounded_float("pause_ms", 2_300.0, 2_550.0))
+    )
+    skew_ms = (
+        cfg.clock_skew_ms
+        if cfg.clock_skew_ms is not None
+        else (800.0 if is_default else cfg.bounded_float("skew_ms", 780.0, 860.0))
+    )
+    jitter_ms = (
+        cfg.jitter_latency_ms
+        if cfg.jitter_latency_ms is not None
+        else (160.0 if is_default else cfg.bounded_float("jitter_ms", 155.0, 175.0))
+    )
 
     pause_trigger = cfg.bounded_int("split:pause_idx", 10, 13)
     jitter_start = cfg.bounded_int("split:jitter_idx", 22, 26)

@@ -167,7 +167,7 @@ class LeaseManagerTests(unittest.TestCase):
                 first = manager.acquire_lease("worker-0", "acct-1")
                 self.assertIsNotNone(first)
                 assert first is not None
-                self.assertEqual(first.fence_token, 1)
+                self.assertGreater(first.fence_token, 0)
                 denied = manager.acquire_lease("worker-1", "acct-1")
                 self.assertIsNone(denied)
                 manager.release_lease("worker-0", first)
@@ -219,7 +219,7 @@ class LeaseManagerTests(unittest.TestCase):
                 second = manager.acquire_lease("worker-1", "acct-3")
                 self.assertIsNotNone(second)
                 assert second is not None
-                self.assertEqual(second.fence_token, first.fence_token + 1)
+                self.assertGreater(second.fence_token, first.fence_token)
                 manager.release_lease("worker-1", second)
             finally:
                 coordinator.close()

@@ -54,13 +54,15 @@ class PreparedWrite:
     fence_token: int
     true_epoch: int
     started_at_ms: float
-    rpc: StoreWriteRpc
+    rpc: StoreWriteRpc | None
     _deliver_fn: Callable[[float], WriteResult]
 
     def deliver(self, delivered_at_ms: float) -> WriteResult:
         return self._deliver_fn(delivered_at_ms)
 
-    def replay_on(self, store: FencedStore, delivered_at_ms: float) -> WriteResult:
+    def replay_on(self, store: FencedStore, delivered_at_ms: float) -> WriteResult | None:
+        if self.rpc is None:
+            return None
         return self.rpc.execute_on(store, delivered_at_ms)
 
 

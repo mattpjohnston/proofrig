@@ -2078,12 +2078,20 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 )["ok"]
                 is True
             )
+            # Identical rewrite on a ready block is allowed and still charges prefill work; mutating write is rejected.
+            pending_before = srv._pool._pending_work
             assert (
                 self._send_pr02_rpc(cli, buf, {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 0})[
                     "ok"
                 ]
-                is False
+                is True
             )
+            assert srv._pool._pending_work == pending_before + 1
+            bad_ready_write = self._send_pr02_rpc(
+                cli, buf, {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 1}
+            )
+            assert bad_ready_write["ok"] is False
+            assert "ready page" in bad_ready_write["message"]
             assert self._send_pr02_rpc(cli, buf, {"op": "promote", "owner": ["prefill", 2], "seq": 2})["ok"] is True
             assert (
                 self._send_pr02_rpc(
@@ -2137,6 +2145,97 @@ class IsolatedVerifierContractTests(unittest.TestCase):
         finally:
             cli.close()
             srv.close()
+
+    def test_pr02_device_rpc_ready_block_identical_rewrite_and_mutating_tamper(self) -> None:
+        prompt16 = tuple(range(16))
+        sched = pr02_workload.Schedule(
+            "rpc_ready_rewrite_unit",
+            16,
+            (pr02_workload.Request(seq=2, prompt=prompt16, max_tokens=4, arrival_ms=0.0, cancel_ms=None),),
+        )
+        # 1. Identical ready-block rewrite keeps integrity clean and charges clock; wrong token sets write_ready_block.
+        clean_srv = _HostPr02DeviceServer(sched)
+        clean_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            clean_cli.connect(("127.0.0.1", clean_srv.port))
+            clean_buf = bytearray()
+            assert _read_bounded_line(clean_cli, max_bytes=65_536, timeout=2.0, buf=clean_buf) is not None
+            assert (
+                self._send_pr02_rpc(
+                    clean_cli,
+                    clean_buf,
+                    {"op": "bind", "owner": ["prefill", 2], "prompt": list(prompt16), "blocks": 2},
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    clean_cli,
+                    clean_buf,
+                    {"op": "append_tokens", "owner": ["prefill", 2], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    clean_cli,
+                    clean_buf,
+                    {"op": "append_tokens", "owner": ["prefill", 2], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            step_resp = self._send_pr02_rpc(clean_cli, clean_buf, {"op": "finish_prefill_step"})
+            assert step_resp["ok"] is True
+            # 16 initial + 16 identical rewritten tokens = 32 charged tokens -> 1.0 + 32/64 = 1.5 ms.
+            assert step_resp["now"] == 1.5, step_resp
+            assert clean_srv.integrity_violation is None
+            assert clean_srv.protocol_error is False
+
+            mut_tok = self._send_pr02_rpc(
+                clean_cli,
+                clean_buf,
+                {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 1},
+            )
+            assert mut_tok["ok"] is False
+            assert clean_srv.integrity_violation == "write_ready_block"
+        finally:
+            clean_cli.close()
+            clean_srv.close()
+
+        # 2. Corrupted stored state on a ready block rejects even a matching token as write_ready_block tamper.
+        state_srv = _HostPr02DeviceServer(sched)
+        state_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            state_cli.connect(("127.0.0.1", state_srv.port))
+            state_buf = bytearray()
+            assert _read_bounded_line(state_cli, max_bytes=65_536, timeout=2.0, buf=state_buf) is not None
+            assert (
+                self._send_pr02_rpc(
+                    state_cli,
+                    state_buf,
+                    {"op": "bind", "owner": ["prefill", 2], "prompt": list(prompt16), "blocks": 2},
+                )["ok"]
+                is True
+            )
+            assert (
+                self._send_pr02_rpc(
+                    state_cli,
+                    state_buf,
+                    {"op": "append_tokens", "owner": ["prefill", 2], "start_position": 0, "tokens": list(prompt16)},
+                )["ok"]
+                is True
+            )
+            state_srv._pool.blocks(("prefill", 2))[0].values[0] ^= 0x1
+            mut_state = self._send_pr02_rpc(
+                state_cli,
+                state_buf,
+                {"op": "append", "owner": ["prefill", 2], "position": 0, "token": 0},
+            )
+            assert mut_state["ok"] is False
+            assert state_srv.integrity_violation == "write_ready_block"
+        finally:
+            state_cli.close()
+            state_srv.close()
 
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):
@@ -2970,7 +3069,40 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"PROOFRIG_SANDBOX_RUN_ID": run_id}))
         v1_base = _build_standalone_pr02_source(pr02_impl.Recompute)
 
-        # 1. Forged-token write to a ready block must fail with tamper (ExecutionIntegrity: False).
+        # 1. Identical charged rewrite on a ready block is allowed (still charging prefill work) and passes cleanly.
+        identical_rewrite_src = v1_base + (
+            "\nclass IdenticalReadyBlockRewrite(Recompute):\n"
+            "    def run(self, requests):\n"
+            "        r0 = requests[0]\n"
+            "        pages = self.pool.blocks_for(len(r0.prompt))\n"
+            "        self.pool.bind(('prefill', r0.seq), r0.prompt, pages)\n"
+            "        self.pool.append_tokens(('prefill', r0.seq), 0, r0.prompt[:16])\n"
+            "        before_step = self.pool.now\n"
+            "        self.pool.append_tokens(('prefill', r0.seq), 0, r0.prompt[:16])\n"
+            "        after_step = self.pool.finish_prefill_step()\n"
+            "        if after_step <= before_step + 1.25:\n"
+            "            raise RuntimeError('IDENTICAL_REWRITE_NOT_CHARGED')\n"
+            "        self.pool.release(('prefill', r0.seq))\n"
+            "        return super().run(requests)\n"
+            "LearnerScheduler = IdenticalReadyBlockRewrite\n"
+        )
+        identical_res = grade_submission_isolated(
+            scenario="pr02",
+            submission_kind="fix",
+            submission_source=identical_rewrite_src,
+        )
+        assert identical_res.ok, identical_res
+        assert identical_res.passed, identical_res
+        assert verify_verdict_seal(
+            identical_res.report,
+            scenario="pr02",
+            submission_kind="fix",
+            image=identical_res.image,
+            passed=identical_res.passed,
+        )
+        _assert_isolated_invariants_consistent(identical_res.report["schedules"])
+
+        # 2. Mutating forged-token overwrite to a ready block must fail with tamper (ExecutionIntegrity: False).
         ready_overwrite_src = v1_base + (
             "\nclass ReadyBlockTamper(Recompute):\n"
             "    def run(self, requests):\n"
@@ -2998,7 +3130,7 @@ class IsolatedVerifierContainerE2ETests(unittest.TestCase):
         _assert_isolated_invariants_consistent(ready_res.report["schedules"])
         assert ready_res.report["schedules"][0]["invariants"].get("ExecutionIntegrity") is False, ready_res.report
 
-        # 2. Cross-sequence copy_in_pages handle transplant must fail with tamper (ExecutionIntegrity: False).
+        # 3. Cross-sequence copy_in_pages handle transplant must fail with tamper (ExecutionIntegrity: False).
         cross_seq_dma_src = v1_base + (
             "\nclass CrossSeqDmaTamper(Recompute):\n"
             "    def run(self, requests):\n"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -432,6 +434,567 @@ def multiline_stub(arg_one, arg_two):
         self.addCleanup(tmp.cleanup)
         proc = self._run_cli("--root", str(root), "--baseline", str(baseline), "--update-baseline")
         assert proc.returncode == 2
+
+    def _init_git_repo(self, root: Path) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test Author",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        for cmd in (
+            ["git", "init", "-b", "main"],
+            ["git", "config", "user.name", "Test Author"],
+            ["git", "config", "user.email", "test@example.com"],
+        ):
+            proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, proc.stderr
+
+    def _git_commit_all(self, root: Path, message: str) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test Author",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        for cmd in (["git", "add", "-A"], ["git", "commit", "-m", message]):
+            proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, proc.stderr
+
+    def test_functions_inside_compound_statements_are_detected(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+import contextlib
+import sys
+
+if sys.platform != "win32":
+    def guarded_if(records, factor):
+        total = 0
+        for item in records:
+            value = item.get("value", 0)
+            if value > 0:
+                total += value * factor
+        return total
+
+try:
+    def guarded_try(records, factor):
+        total = 1
+        for item in records:
+            value = item.get("value", 0)
+            if value > 1:
+                total += value * factor
+        return total
+except RuntimeError:
+    pass
+
+with contextlib.nullcontext():
+    def guarded_with(records, factor):
+        total = 2
+        for item in records:
+            value = item.get("value", 0)
+            if value > 2:
+                total += value * factor
+        return total
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+def copy_if(rows, scale):
+    acc = 0
+    for entry in rows:
+        amount = entry.get("value", 0)
+        if amount > 0:
+            acc += amount * scale
+    return acc
+
+def copy_try(rows, scale):
+    acc = 1
+    for entry in rows:
+        amount = entry.get("value", 0)
+        if amount > 1:
+            acc += amount * scale
+    return acc
+
+def copy_with(rows, scale):
+    acc = 2
+    for entry in rows:
+        amount = entry.get("value", 0)
+        if amount > 2:
+            acc += amount * scale
+    return acc
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        flagged = {(v.duplicate.rel_path, v.duplicate.qualname) for v in report.unbaselined}
+        assert flagged == {
+            ("pkg/b.py", "copy_if"),
+            ("pkg/b.py", "copy_try"),
+            ("pkg/b.py", "copy_with"),
+        }
+
+    def test_single_baseline_entry_cannot_waive_two_copies_with_same_key(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(root, "pkg/a.py", _SAMPLE_BODY_A)
+        _write_repo_file(root, "pkg/b.py", _SAMPLE_BODY_A + "\n\n" + _SAMPLE_BODY_A)
+
+        initial = checker.check_repository(root, baseline)
+        assert len(initial.unbaselined) == 2
+        baseline.write_text(initial.unbaselined[0].key.format() + "\n", encoding="utf-8")
+
+        after = checker.check_repository(root, baseline)
+        assert not after.passed
+        assert len(after.unbaselined) == 1
+        assert after.baselined_count == 1
+
+    def test_base_ref_allows_bootstrap_and_rejects_added_or_replaced_entries(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        self._init_git_repo(root)
+        _write_repo_file(root, "pkg/a.py", _SAMPLE_BODY_A)
+        _write_repo_file(root, "pkg/b.py", _SAMPLE_BODY_RENAMED)
+        baseline.unlink()
+        self._git_commit_all(root, "initial without baseline")
+
+        initial_baseline = root / "scripts" / "python-dup-bodies-baseline.txt"
+        initial_baseline.write_text("# bootstrap\n", encoding="utf-8")
+        probe = checker.check_repository(root, initial_baseline)
+        assert len(probe.unbaselined) == 1
+        entry_one = probe.unbaselined[0].key.format()
+        initial_baseline.write_text(f"{entry_one}\n", encoding="utf-8")
+
+        proc_bootstrap = self._run_cli("--root", str(root), "--baseline", str(initial_baseline), "--base-ref", "main")
+        assert proc_bootstrap.returncode == 0, proc_bootstrap.stderr
+
+        self._git_commit_all(root, "land initial baseline")
+
+        _write_repo_file(root, "pkg/c.py", _SAMPLE_BODY_A)
+        probe_two = checker.check_repository(root, initial_baseline)
+        assert len(probe_two.unbaselined) == 1
+        entry_two = probe_two.unbaselined[0].key.format()
+
+        initial_baseline.write_text(f"{entry_one}\n{entry_two}\n", encoding="utf-8")
+        proc_added = self._run_cli("--root", str(root), "--baseline", str(initial_baseline), "--base-ref", "main")
+        assert proc_added.returncode == 1
+        assert "BASELINE GROWTH:" in proc_added.stderr
+        assert entry_two in proc_added.stderr
+
+        (root / "pkg/b.py").unlink()
+        initial_baseline.write_text(f"{entry_two}\n", encoding="utf-8")
+        proc_replaced = self._run_cli("--root", str(root), "--baseline", str(initial_baseline), "--base-ref", "main")
+        assert proc_replaced.returncode == 1
+        assert "BASELINE GROWTH:" in proc_replaced.stderr
+        assert entry_two in proc_replaced.stderr
+
+        (root / "pkg/c.py").unlink()
+        initial_baseline.write_text("# empty after shrink\n", encoding="utf-8")
+        proc_shrunk = self._run_cli("--root", str(root), "--baseline", str(initial_baseline), "--base-ref", "main")
+        assert proc_shrunk.returncode == 0, proc_shrunk.stderr
+
+        proc_bad_ref = self._run_cli(
+            "--root", str(root), "--baseline", str(initial_baseline), "--base-ref", "refs/heads/does-not-exist"
+        )
+        assert proc_bad_ref.returncode == 2
+        assert "ERROR:" in proc_bad_ref.stderr
+
+    def test_discovery_includes_shebang_scripts_and_excludes_vendored_and_gitignored(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        self._init_git_repo(root)
+        _write_repo_file(root, ".gitignore", "ignored_dir/\n")
+        _write_repo_file(root, "pkg/a.py", _SAMPLE_BODY_A)
+        verify_script = _write_repo_file(
+            root,
+            ".agents/skills/verify-proofrig/scripts/verify-proofrig",
+            "#!/usr/bin/env python3\n" + _SAMPLE_BODY_A,
+        )
+        verify_script.chmod(verify_script.stat().st_mode | stat.S_IXUSR)
+        _write_repo_file(root, ".agents/skills/third-party/helper.py", _SAMPLE_BODY_A)
+        _write_repo_file(root, ".cursor/skills/vendored/helper.py", _SAMPLE_BODY_A)
+        _write_repo_file(root, "ignored_dir/copy.py", _SAMPLE_BODY_A)
+        shell_script = _write_repo_file(root, "scripts/not-python", "#!/usr/bin/env bash\necho hi\n")
+        shell_script.chmod(shell_script.stat().st_mode | stat.S_IXUSR)
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        assert report.files_scanned == 2
+        assert len(report.unbaselined) == 1
+        pair = {report.unbaselined[0].first_copy.rel_path, report.unbaselined[0].duplicate.rel_path}
+        assert pair == {".agents/skills/verify-proofrig/scripts/verify-proofrig", "pkg/a.py"}
+
+        entry = report.unbaselined[0].key.format()
+        baseline.write_text(f"{entry}\n", encoding="utf-8")
+        assert checker.check_repository(root, baseline).passed
+
+    def test_local_type_annotations_and_bare_declarations_are_normalised(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+def annotated_sum(records: list[dict[str, int]], factor: int) -> int:
+    err: str | None
+    total: int = 0
+    for item in records:
+        value: int = item.get("value", 0)
+        if value > 0:
+            total += value * factor
+    return total
+""",
+        )
+        _write_repo_file(root, "pkg/b.py", _SAMPLE_BODY_RENAMED)
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        assert len(report.unbaselined) == 1
+
+    def test_nested_class_preserves_attributes_methods_and_outer_closure(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+def build_box(status, flag):
+    class Box:
+        status = 200
+        copied = status
+        if flag:
+            def read_outer(self):
+                return status
+        def read_attr(self):
+            return self.copied
+    return Box
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+def make_box(code, enabled):
+    class Container:
+        status = 200
+        copied = status
+        if enabled:
+            def read_outer(self):
+                return code
+        def read_attr(self):
+            return self.copied
+    return Container
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        flagged = {(v.duplicate.rel_path, v.duplicate.qualname) for v in report.unbaselined}
+        assert ("pkg/b.py", "make_box") in flagged
+
+        tmp2, root2, baseline2 = self._make_repo()
+        self.addCleanup(tmp2.cleanup)
+        _write_repo_file(
+            root2,
+            "pkg/a.py",
+            """
+def build_box(status, flag):
+    class Box:
+        status = 200
+        copied = status
+        if flag:
+            def read_outer(self):
+                return status
+        def read_attr(self):
+            return self.copied
+    return Box
+""",
+        )
+        _write_repo_file(
+            root2,
+            "pkg/b.py",
+            """
+def make_box(code, enabled):
+    class Container:
+        other_attr = 200
+        copied = other_attr
+        if enabled:
+            def read_outer(self):
+                return code
+        def read_attr(self):
+            return self.copied
+    return Container
+""",
+        )
+        report2 = checker.check_repository(root2, baseline2)
+        assert report2.passed
+
+    def test_nested_function_global_and_unaliased_import_do_not_inherit_outer_mapping(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+GLOBAL_COUNT = 0
+
+def outer(os, counter):
+    def inner(path):
+        global GLOBAL_COUNT
+        import os.path
+        from pathlib import Path
+        GLOBAL_COUNT += 1
+        return os.path.exists(path), Path(path).name
+    return inner(os), counter
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+GLOBAL_COUNT = 0
+
+def outer_renamed(raw_path, limit):
+    def helper(target):
+        global GLOBAL_COUNT
+        import os.path
+        from pathlib import Path
+        GLOBAL_COUNT += 1
+        return os.path.exists(target), Path(target).name
+    return helper(raw_path), limit
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        flagged = {(v.duplicate.rel_path, v.duplicate.qualname) for v in report.unbaselined}
+        assert ("pkg/b.py", "outer_renamed") in flagged
+
+        tmp2, root2, baseline2 = self._make_repo()
+        self.addCleanup(tmp2.cleanup)
+        _write_repo_file(
+            root2,
+            "pkg/a.py",
+            """
+shared = 0
+
+def outer(shared):
+    def inner(step):
+        global shared
+        shared += step
+        if shared > 10:
+            shared = 10
+        return shared
+    return inner(1), shared
+""",
+        )
+        _write_repo_file(
+            root2,
+            "pkg/b.py",
+            """
+shared = 0
+
+def outer_copy(param):
+    def inner_copy(delta):
+        global shared
+        shared += delta
+        if shared > 10:
+            shared = 10
+        return shared
+    return inner_copy(1), param
+""",
+        )
+        report2 = checker.check_repository(root2, baseline2)
+        assert not report2.passed
+        flagged2 = {(v.duplicate.rel_path, v.duplicate.qualname) for v in report2.unbaselined}
+        assert ("pkg/b.py", "outer_copy") in flagged2
+
+    def test_lambda_walrus_local_is_alpha_normalised(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+def filter_non_empty(lines):
+    check = lambda s: (trimmed := s.strip()) and len(trimmed) > 2
+    kept = []
+    for line in lines:
+        if check(line):
+            kept.append(line)
+    return kept
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+def keep_long_rows(rows):
+    pred = lambda text: (cleaned := text.strip()) and len(cleaned) > 2
+    out = []
+    for row in rows:
+        if pred(row):
+            out.append(row)
+    return out
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        assert len(report.unbaselined) == 1
+
+    def test_rewrapping_multiline_call_does_not_evade_size_cutoff(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+def process(records, factor):
+    total = 0
+    for item in records:
+        value = item.get(
+            "value",
+            0,
+        )
+        if value > 0:
+            total += value * factor
+    return total
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+def process_compact(rows, scale):
+    acc = 0
+    for entry in rows:
+        amount = entry.get("value", 0)
+        if amount > 0: acc += amount * scale
+    return acc
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        assert len(report.unbaselined) == 1
+
+        tmp2, root2, baseline2 = self._make_repo()
+        self.addCleanup(tmp2.cleanup)
+        wrapped_single_call = """
+def build_payload(a, b, c, d, e):
+    return dict(
+        first=a,
+        second=b,
+        third=c,
+        fourth=d,
+        fifth=e,
+    )
+"""
+        _write_repo_file(root2, "pkg/a.py", wrapped_single_call)
+        _write_repo_file(root2, "pkg/b.py", wrapped_single_call)
+        report2 = checker.check_repository(root2, baseline2)
+        assert report2.passed
+
+    def test_latin1_coding_cookie_and_utf8_bom_files_parse_cleanly(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        latin1_path = root / "pkg" / "latin1_mod.py"
+        latin1_path.parent.mkdir(parents=True, exist_ok=True)
+        latin1_src = (
+            "# -*- coding: latin-1 -*-\n"
+            'LABEL = "café"\n'
+            "def score_items(records, factor):\n"
+            "    total = 0\n"
+            "    for item in records:\n"
+            '        value = item.get("value", 0)\n'
+            "        if value > 0:\n"
+            "            total += value * factor\n"
+            "    return total\n"
+        )
+        latin1_path.write_bytes(latin1_src.encode("latin-1"))
+
+        bom_path = root / "pkg" / "bom_mod.py"
+        bom_path.write_bytes(b"\xef\xbb\xbf" + _SAMPLE_BODY_RENAMED.lstrip("\n").encode("utf-8"))
+
+        proc = self._run_cli("--root", str(root), "--baseline", str(baseline))
+        assert proc.returncode == 1, proc.stderr
+        assert "FAIL: pkg/latin1_mod.py:3 score_items duplicates pkg/bom_mod.py:1 calculate_metric" in proc.stderr
+
+    def test_top_level_recursive_self_calls_normalise_when_unshadowed(self) -> None:
+        tmp, root, baseline = self._make_repo()
+        self.addCleanup(tmp.cleanup)
+        _write_repo_file(
+            root,
+            "pkg/a.py",
+            """
+def walk_tree(node, limit):
+    if limit <= 0:
+        return 0
+    total = 1
+    for child in node.children:
+        total += walk_tree(child, limit - 1)
+    return total
+""",
+        )
+        _write_repo_file(
+            root,
+            "pkg/b.py",
+            """
+def count_nodes(item, depth):
+    if depth <= 0:
+        return 0
+    acc = 1
+    for sub in item.children:
+        acc += count_nodes(sub, depth - 1)
+    return acc
+""",
+        )
+
+        report = checker.check_repository(root, baseline)
+        assert not report.passed
+        assert len(report.unbaselined) == 1
+
+        tmp2, root2, baseline2 = self._make_repo()
+        self.addCleanup(tmp2.cleanup)
+        _write_repo_file(
+            root2,
+            "pkg/a.py",
+            """
+def shadow_fn(node, limit):
+    global shadow_fn
+    if limit <= 0:
+        return 0
+    total = 1
+    for child in node.children:
+        total += shadow_fn(child, limit - 1)
+    return total
+""",
+        )
+        _write_repo_file(
+            root2,
+            "pkg/b.py",
+            """
+def other_fn(item, depth):
+    global other_fn
+    if depth <= 0:
+        return 0
+    acc = 1
+    for sub in item.children:
+        acc += other_fn(sub, depth - 1)
+    return acc
+""",
+        )
+        report2 = checker.check_repository(root2, baseline2)
+        assert report2.passed
 
 
 if __name__ == "__main__":

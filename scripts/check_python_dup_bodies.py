@@ -9,14 +9,16 @@ import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 DEFAULT_MIN_BODY_LINES = 6
 DEFAULT_BASELINE_REL = Path("scripts/python-dup-bodies-baseline.txt")
+FIRST_PARTY_AGENT_SKILLS: frozenset[str] = frozenset({"verify-proofrig"})
 DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -33,6 +35,7 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 _BASELINE_LINE_RE = re.compile(r"^([0-9a-f]{16}) ([^\s]+)::([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)$")
+_PYTHON_SHEBANG_RE = re.compile(rb"^#![^\r\n]*\bpython(?:3(?:\.\d+)?)?\b")
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
 
@@ -90,11 +93,19 @@ class CheckReport:
     unbaselined: tuple[DuplicateViolation, ...]
     stale_baseline: tuple[BaselineKey, ...]
     baselined_count: int
+    added_baseline: tuple[BaselineKey, ...] = ()
+    base_ref: str | None = None
 
     @property
     def passed(self) -> bool:
-        """Return True only when there are neither unbaselined duplicates nor stale entries."""
-        return not self.unbaselined and not self.stale_baseline
+        """Return True only when there are no unbaselined duplicates, stale entries, or baseline growth."""
+        return not self.unbaselined and not self.stale_baseline and not self.added_baseline
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeBindings:
+    locals: tuple[str, ...]
+    excluded: frozenset[str]
 
 
 class _NameCounter:
@@ -148,19 +159,48 @@ def is_trivial_stub(body: Sequence[ast.stmt]) -> bool:
     return True
 
 
-def count_body_lines(body: Sequence[ast.stmt], source_lines: Sequence[str]) -> int:
-    """Count non-blank, non-comment source lines spanned by body statements."""
+def _normalise_block_ann_assigns(stmts: list[ast.stmt], *, preserve_non_empty: bool) -> list[ast.stmt]:
+    if not stmts:
+        return []
+    result: list[ast.stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                result.append(ast.copy_location(ast.Assign(targets=[stmt.target], value=stmt.value), stmt))
+            continue
+        _normalise_compound_ann_assigns(stmt)
+        result.append(stmt)
+    if preserve_non_empty and not result:
+        return [ast.copy_location(ast.Pass(), stmts[0])]
+    return result
+
+
+def _normalise_compound_ann_assigns(stmt: ast.stmt) -> None:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        stmt.body = _normalise_block_ann_assigns(stmt.body, preserve_non_empty=True)
+        stmt.orelse = _normalise_block_ann_assigns(stmt.orelse, preserve_non_empty=False)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        stmt.body = _normalise_block_ann_assigns(stmt.body, preserve_non_empty=True)
+    elif isinstance(stmt, (ast.Try, ast.TryStar)):
+        stmt.body = _normalise_block_ann_assigns(stmt.body, preserve_non_empty=True)
+        for handler in stmt.handlers:
+            handler.body = _normalise_block_ann_assigns(handler.body, preserve_non_empty=True)
+        stmt.orelse = _normalise_block_ann_assigns(stmt.orelse, preserve_non_empty=False)
+        stmt.finalbody = _normalise_block_ann_assigns(stmt.finalbody, preserve_non_empty=False)
+    elif isinstance(stmt, ast.Match):
+        for case in stmt.cases:
+            case.body = _normalise_block_ann_assigns(case.body, preserve_non_empty=True)
+
+
+def count_normalised_body_lines(body: Sequence[ast.stmt]) -> int:
+    """Count non-blank lines in the canonical ast.unparse representation of a normalised body."""
     if not body:
         return 0
-    start_line = body[0].lineno
-    end_line = max((stmt.end_lineno or stmt.lineno) for stmt in body)
-    count = 0
-    for lineno in range(start_line, end_line + 1):
-        if 1 <= lineno <= len(source_lines):
-            stripped = source_lines[lineno - 1].strip()
-            if stripped and not stripped.startswith("#"):
-                count += 1
-    return count
+    module = ast.fix_missing_locations(ast.Module(body=list(body), type_ignores=[]))
+    unparsed = ast.unparse(module)
+    return sum(1 for line in unparsed.splitlines() if line.strip())
 
 
 def _iter_arg_nodes(args: ast.arguments) -> list[ast.arg]:
@@ -181,17 +221,60 @@ def _collect_store_names_preorder(node: ast.AST, out: list[str]) -> None:
         _collect_store_names_preorder(child, out)
 
 
+def _collect_pattern_bound_names(node: ast.AST, out: list[str]) -> None:
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+        out.append(node.name)
+    elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+        out.append(node.rest)
+    for child in ast.iter_child_nodes(node):
+        _collect_pattern_bound_names(child, out)
+
+
 def _collect_walrus_targets(node: ast.AST, add: list[str], seen: set[str]) -> None:
     if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name) and node.target.id not in seen:
         seen.add(node.target.id)
         add.append(node.target.id)
     for child in ast.iter_child_nodes(node):
-        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(child, ast.Lambda):
+            for default in child.args.defaults:
+                _collect_walrus_targets(default, add, seen)
+            for kw_default in child.args.kw_defaults:
+                if kw_default is not None:
+                    _collect_walrus_targets(kw_default, add, seen)
+        elif not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             _collect_walrus_targets(child, add, seen)
 
 
-def _collect_scope_locals(stmts: Sequence[ast.stmt]) -> list[str]:
+def _record_import_bindings(
+    node: ast.Import | ast.ImportFrom,
+    record_local: list[str],
+    seen: set[str],
+    excluded: set[str],
+) -> None:
+    for alias in node.names:
+        if alias.asname is not None:
+            if alias.asname not in seen:
+                seen.add(alias.asname)
+                record_local.append(alias.asname)
+        elif isinstance(node, ast.Import):
+            excluded.add(alias.name.split(".", 1)[0])
+        elif alias.name != "*":
+            excluded.add(alias.name)
+
+
+def _node_bound_local_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return node.id
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
+def _collect_scope_bindings(stmts: Sequence[ast.stmt]) -> _ScopeBindings:
     external_names: set[str] = set()
+    excluded: set[str] = set()
     bound: list[str] = []
     seen: set[str] = set()
 
@@ -201,31 +284,37 @@ def _collect_scope_locals(stmts: Sequence[ast.stmt]) -> list[str]:
             bound.append(name)
 
     def walk(node: ast.AST) -> None:
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
+        if isinstance(node, ast.Global):
             external_names.update(node.names)
+            excluded.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            external_names.update(node.names)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _record_import_bindings(node, bound, seen, excluded)
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             record(node.name)
             return
         if isinstance(node, ast.Lambda):
+            for default in node.args.defaults:
+                _collect_walrus_targets(default, bound, seen)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    _collect_walrus_targets(kw_default, bound, seen)
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             _collect_walrus_targets(node, bound, seen)
             return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            record(node.id)
-        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-            record(node.name)
-        elif isinstance(node, ast.MatchMapping):
-            record(node.rest)
-        elif isinstance(node, ast.alias):
-            record(node.asname)
+        record(_node_bound_local_name(node))
         for child in ast.iter_child_nodes(node):
             walk(child)
 
     for stmt in stmts:
         walk(stmt)
-    return [name for name in bound if name not in external_names]
+    local_names = tuple(name for name in bound if name not in external_names and name not in excluded)
+    return _ScopeBindings(locals=local_names, excluded=frozenset(excluded))
 
 
 def _rewrite_comprehension(
@@ -255,25 +344,30 @@ def _rewrite_comprehension(
 
 def _rewrite_nested_function(
     node: _FunctionNode,
-    mapping: Mapping[str, str],
+    outer_map: Mapping[str, str],
     counter: _NameCounter,
     *,
     normalise_name: bool,
+    eval_map: Mapping[str, str] | None = None,
 ) -> None:
+    header_map = outer_map if eval_map is None else eval_map
     for decorator in node.decorator_list:
-        _rewrite_node(decorator, mapping, counter)
+        _rewrite_node(decorator, header_map, counter)
     for default in node.args.defaults:
-        _rewrite_node(default, mapping, counter)
+        _rewrite_node(default, header_map, counter)
     for kw_default in node.args.kw_defaults:
         if kw_default is not None:
-            _rewrite_node(kw_default, mapping, counter)
+            _rewrite_node(kw_default, header_map, counter)
 
-    if normalise_name and node.name in mapping:
-        node.name = mapping[node.name]
+    if normalise_name and node.name in header_map:
+        node.name = header_map[node.name]
     node.returns = None
     node.type_params = []
 
-    inner_map = dict(mapping)
+    node.body = _normalise_block_ann_assigns(strip_docstring(node.body), preserve_non_empty=False)
+    bindings = _collect_scope_bindings(node.body)
+
+    inner_map = {name: mapped for name, mapped in outer_map.items() if name not in bindings.excluded}
     param_names: set[str] = set()
     for arg in _iter_arg_nodes(node.args):
         arg.annotation = None
@@ -282,30 +376,152 @@ def _rewrite_nested_function(
         inner_map[arg.arg] = replacement
         arg.arg = replacement
 
-    node.body = strip_docstring(node.body)
-    for local_name in _collect_scope_locals(node.body):
+    for local_name in bindings.locals:
         if local_name not in param_names:
             inner_map[local_name] = counter.next_var()
     for stmt in node.body:
         _rewrite_node(stmt, inner_map, counter)
 
 
-def _rewrite_nested_class(node: ast.ClassDef, mapping: Mapping[str, str], counter: _NameCounter) -> None:
+def _rewrite_class_target(target: ast.AST, class_map: dict[str, str], counter: _NameCounter) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        bound: list[str] = []
+        for elt in target.elts:
+            bound.extend(_rewrite_class_target(elt, class_map, counter))
+        return bound
+    if isinstance(target, ast.Starred):
+        return _rewrite_class_target(target.value, class_map, counter)
+    _rewrite_node(target, class_map, counter)
+    return []
+
+
+def _shadow_class_names(class_map: dict[str, str], names: Sequence[str]) -> None:
+    for name in names:
+        class_map.pop(name, None)
+
+
+def _rewrite_class_try_or_match(
+    stmt: ast.stmt,
+    class_map: dict[str, str],
+    outer_map: Mapping[str, str],
+    counter: _NameCounter,
+) -> bool:
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        _rewrite_class_statements(stmt.body, class_map, outer_map, counter)
+        for handler in stmt.handlers:
+            if handler.type is not None:
+                _rewrite_node(handler.type, class_map, counter)
+            if handler.name is not None:
+                class_map.pop(handler.name, None)
+            _rewrite_class_statements(handler.body, class_map, outer_map, counter)
+        _rewrite_class_statements(stmt.orelse, class_map, outer_map, counter)
+        _rewrite_class_statements(stmt.finalbody, class_map, outer_map, counter)
+        return True
+    if isinstance(stmt, ast.Match):
+        _rewrite_node(stmt.subject, class_map, counter)
+        for case in stmt.cases:
+            bound: list[str] = []
+            _collect_pattern_bound_names(case.pattern, bound)
+            _shadow_class_names(class_map, bound)
+            if case.guard is not None:
+                _rewrite_node(case.guard, class_map, counter)
+            _rewrite_class_statements(case.body, class_map, outer_map, counter)
+        return True
+    return False
+
+
+def _rewrite_class_compound_stmt(
+    stmt: ast.stmt,
+    class_map: dict[str, str],
+    outer_map: Mapping[str, str],
+    counter: _NameCounter,
+) -> bool:
+    if isinstance(stmt, (ast.If, ast.While)):
+        _rewrite_node(stmt.test, class_map, counter)
+        _rewrite_class_statements(stmt.body, class_map, outer_map, counter)
+        _rewrite_class_statements(stmt.orelse, class_map, outer_map, counter)
+        return True
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        _rewrite_node(stmt.iter, class_map, counter)
+        _shadow_class_names(class_map, _rewrite_class_target(stmt.target, class_map, counter))
+        _rewrite_class_statements(stmt.body, class_map, outer_map, counter)
+        _rewrite_class_statements(stmt.orelse, class_map, outer_map, counter)
+        return True
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            _rewrite_node(item.context_expr, class_map, counter)
+            if item.optional_vars is not None:
+                _shadow_class_names(class_map, _rewrite_class_target(item.optional_vars, class_map, counter))
+        _rewrite_class_statements(stmt.body, class_map, outer_map, counter)
+        return True
+    return _rewrite_class_try_or_match(stmt, class_map, outer_map, counter)
+
+
+def _rewrite_class_simple_stmt(
+    stmt: ast.stmt,
+    class_map: dict[str, str],
+    outer_map: Mapping[str, str],
+    counter: _NameCounter,
+) -> None:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        _rewrite_nested_function(stmt, outer_map, counter, normalise_name=False, eval_map=class_map)
+        class_map.pop(stmt.name, None)
+    elif isinstance(stmt, ast.ClassDef):
+        _rewrite_nested_class(stmt, class_map, outer_map, counter, normalise_name=False)
+        class_map.pop(stmt.name, None)
+    elif isinstance(stmt, ast.Assign):
+        _rewrite_node(stmt.value, class_map, counter)
+        for target in stmt.targets:
+            _shadow_class_names(class_map, _rewrite_class_target(target, class_map, counter))
+    elif isinstance(stmt, ast.AnnAssign):
+        _rewrite_node(stmt.annotation, class_map, counter)
+        if stmt.value is not None:
+            _rewrite_node(stmt.value, class_map, counter)
+        _shadow_class_names(class_map, _rewrite_class_target(stmt.target, class_map, counter))
+    elif isinstance(stmt, ast.AugAssign):
+        _rewrite_node(stmt.value, class_map, counter)
+        _shadow_class_names(class_map, _rewrite_class_target(stmt.target, class_map, counter))
+    elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        for alias in stmt.names:
+            bound_name = alias.asname or (alias.name.split(".", 1)[0] if isinstance(stmt, ast.Import) else alias.name)
+            class_map.pop(bound_name, None)
+    else:
+        _rewrite_node(stmt, class_map, counter)
+
+
+def _rewrite_class_statements(
+    stmts: list[ast.stmt],
+    class_map: dict[str, str],
+    outer_map: Mapping[str, str],
+    counter: _NameCounter,
+) -> None:
+    for stmt in stmts:
+        if not _rewrite_class_compound_stmt(stmt, class_map, outer_map, counter):
+            _rewrite_class_simple_stmt(stmt, class_map, outer_map, counter)
+
+
+def _rewrite_nested_class(
+    node: ast.ClassDef,
+    header_map: Mapping[str, str],
+    outer_map: Mapping[str, str],
+    counter: _NameCounter,
+    *,
+    normalise_name: bool,
+) -> None:
     for base in node.bases:
-        _rewrite_node(base, mapping, counter)
+        _rewrite_node(base, header_map, counter)
     for kw in node.keywords:
-        _rewrite_node(kw.value, mapping, counter)
+        _rewrite_node(kw.value, header_map, counter)
     for decorator in node.decorator_list:
-        _rewrite_node(decorator, mapping, counter)
-    if node.name in mapping:
-        node.name = mapping[node.name]
+        _rewrite_node(decorator, header_map, counter)
+    if normalise_name and node.name in header_map:
+        node.name = header_map[node.name]
     node.type_params = []
     node.body = strip_docstring(node.body)
-    for stmt in node.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _rewrite_nested_function(stmt, mapping, counter, normalise_name=False)
-        else:
-            _rewrite_node(stmt, mapping, counter)
+    class_map = dict(outer_map)
+    _rewrite_class_statements(node.body, class_map, outer_map, counter)
 
 
 def _rewrite_lambda(node: ast.Lambda, mapping: Mapping[str, str], counter: _NameCounter) -> None:
@@ -315,10 +531,17 @@ def _rewrite_lambda(node: ast.Lambda, mapping: Mapping[str, str], counter: _Name
         if kw_default is not None:
             _rewrite_node(kw_default, mapping, counter)
     inner_map = dict(mapping)
+    param_names: set[str] = set()
     for arg in _iter_arg_nodes(node.args):
+        param_names.add(arg.arg)
         replacement = counter.next_param()
         inner_map[arg.arg] = replacement
         arg.arg = replacement
+    walrus_names: list[str] = []
+    _collect_walrus_targets(node.body, walrus_names, set())
+    for name in walrus_names:
+        if name not in param_names:
+            inner_map[name] = counter.next_var()
     _rewrite_node(node.body, inner_map, counter)
 
 
@@ -354,7 +577,7 @@ def _rewrite_node(node: ast.AST, mapping: Mapping[str, str], counter: _NameCount
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         _rewrite_nested_function(node, mapping, counter, normalise_name=True)
     elif isinstance(node, ast.ClassDef):
-        _rewrite_nested_class(node, mapping, counter)
+        _rewrite_nested_class(node, mapping, mapping, counter, normalise_name=True)
     elif isinstance(node, ast.Nonlocal):
         node.names = [mapping.get(name, name) for name in node.names]
     elif not isinstance(node, ast.Global):
@@ -375,49 +598,64 @@ def _serialise_ast(value: object) -> str:
     return f"{type(value).__name__}:{value!r}"
 
 
-def hash_normalised_body(node: _FunctionNode) -> str:
-    """Alpha-normalise parameters and locals in a function body and return its 16-hex SHA-256 prefix."""
-    stripped_body = copy.deepcopy(strip_docstring(node.body))
+def normalise_function_body(node: _FunctionNode, *, is_top_level: bool = False) -> list[ast.stmt]:
+    """Return a deep-copied, docstring-stripped, alpha-normalised statement list for node."""
+    stripped_body = _normalise_block_ann_assigns(
+        copy.deepcopy(strip_docstring(node.body)),
+        preserve_non_empty=False,
+    )
+    bindings = _collect_scope_bindings(stripped_body)
     counter = _NameCounter()
     mapping: dict[str, str] = {}
     for arg in _iter_arg_nodes(node.args):
         mapping[arg.arg] = counter.next_param()
-    for local_name in _collect_scope_locals(stripped_body):
+    for local_name in bindings.locals:
         if local_name not in mapping:
             mapping[local_name] = counter.next_var()
+    if is_top_level and node.name not in mapping and node.name not in bindings.excluded:
+        mapping[node.name] = "$self"
 
     for stmt in stripped_body:
         _rewrite_node(stmt, mapping, counter)
+    return stripped_body
 
-    kind = "async" if isinstance(node, ast.AsyncFunctionDef) else "sync"
-    dump = f"{kind}:{_serialise_ast(ast.Module(body=stripped_body, type_ignores=[]))}"
+
+def hash_normalised_statements(stmts: Sequence[ast.stmt], *, is_async: bool) -> str:
+    """Hash a normalised statement list in a Python 3.12+ version-invariant format."""
+    kind = "async" if is_async else "sync"
+    dump = f"{kind}:{_serialise_ast(ast.Module(body=list(stmts), type_ignores=[]))}"
     return hashlib.sha256(dump.encode("utf-8")).hexdigest()[:16]
 
 
+def hash_normalised_body(node: _FunctionNode, *, is_top_level: bool = False) -> str:
+    """Alpha-normalise parameters and locals in a function body and return its 16-hex SHA-256 prefix."""
+    normalised = normalise_function_body(node, is_top_level=is_top_level)
+    return hash_normalised_statements(normalised, is_async=isinstance(node, ast.AsyncFunctionDef))
+
+
 def extract_functions_from_source(
-    source: str,
+    source: str | bytes,
     rel_path: str,
     *,
     min_body_lines: int = DEFAULT_MIN_BODY_LINES,
 ) -> list[FunctionRecord]:
-    """Parse Python source and extract records for functions meeting the body-line threshold."""
+    """Parse Python source and extract records for functions meeting the canonical body-line threshold."""
     try:
         tree = ast.parse(source, filename=rel_path)
-    except SyntaxError as exc:
+    except (SyntaxError, UnicodeDecodeError, ValueError) as exc:
         raise CheckConfigError(f"Cannot parse {rel_path}: {exc}") from exc
 
-    source_lines = source.splitlines()
     records: list[FunctionRecord] = []
 
-    def walk(parent: ast.AST, prefix: str) -> None:
+    def walk(parent: ast.AST, prefix: str, *, is_top_level: bool) -> None:
         for child in ast.iter_child_nodes(parent):
             if isinstance(child, ast.ClassDef):
-                walk(child, f"{prefix}{child.name}.")
+                walk(child, f"{prefix}{child.name}.", is_top_level=False)
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qualname = f"{prefix}{child.name}"
-                body = strip_docstring(child.body)
-                if not is_trivial_stub(body):
-                    body_lines = count_body_lines(body, source_lines)
+                normalised = normalise_function_body(child, is_top_level=is_top_level)
+                if not is_trivial_stub(normalised):
+                    body_lines = count_normalised_body_lines(normalised)
                     if body_lines >= min_body_lines:
                         records.append(
                             FunctionRecord(
@@ -425,12 +663,17 @@ def extract_functions_from_source(
                                 lineno=child.lineno,
                                 qualname=qualname,
                                 body_lines=body_lines,
-                                body_hash=hash_normalised_body(child),
+                                body_hash=hash_normalised_statements(
+                                    normalised,
+                                    is_async=isinstance(child, ast.AsyncFunctionDef),
+                                ),
                             )
                         )
-                walk(child, f"{qualname}.")
+                walk(child, f"{qualname}.", is_top_level=False)
+            else:
+                walk(child, prefix, is_top_level=is_top_level)
 
-    walk(tree, "")
+    walk(tree, "", is_top_level=True)
     return records
 
 
@@ -454,7 +697,7 @@ def find_cross_file_duplicates(records: Sequence[FunctionRecord]) -> tuple[Dupli
 
 
 def _validate_baseline_rel_path(rel_path: str, source_label: str, lineno: int) -> None:
-    if rel_path.startswith("/") or "\\" in rel_path or not rel_path.endswith(".py"):
+    if rel_path.startswith("/") or "\\" in rel_path:
         raise CheckConfigError(
             f"Malformed baseline entry at {source_label}:{lineno}: invalid relative Python path {rel_path!r}."
         )
@@ -462,6 +705,11 @@ def _validate_baseline_rel_path(rel_path: str, source_label: str, lineno: int) -
     if any(part in {"", ".", ".."} for part in parts):
         raise CheckConfigError(
             f"Malformed baseline entry at {source_label}:{lineno}: invalid path segments in {rel_path!r}."
+        )
+    filename = parts[-1]
+    if "." in filename and not filename.endswith(".py"):
+        raise CheckConfigError(
+            f"Malformed baseline entry at {source_label}:{lineno}: invalid relative Python path {rel_path!r}."
         )
 
 
@@ -507,22 +755,130 @@ def load_baseline(path: Path) -> tuple[BaselineKey, ...]:
     return parse_baseline_text(text, str(path))
 
 
+def load_base_ref_baseline(root: Path, baseline_path: Path, base_ref: str) -> tuple[BaselineKey, ...] | None:
+    """Load the baseline file from a Git base ref, returning None only if it does not yet exist there."""
+    try:
+        rel_posix = baseline_path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError as exc:
+        raise CheckConfigError(
+            f"Baseline path {baseline_path} must reside under repository root {root} when using --base-ref."
+        ) from exc
+
+    verify = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        detail = verify.stderr.strip() or f"exit {verify.returncode}"
+        raise CheckConfigError(f"Invalid --base-ref {base_ref!r}: {detail}")
+
+    exists = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", f"{base_ref}:{rel_posix}"],
+        capture_output=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return None
+
+    show = subprocess.run(
+        ["git", "-C", str(root), "show", f"{base_ref}:{rel_posix}"],
+        capture_output=True,
+        check=False,
+    )
+    if show.returncode != 0:
+        detail = show.stderr.decode("utf-8", errors="replace").strip()
+        raise CheckConfigError(f"Cannot read {base_ref}:{rel_posix}: {detail}")
+    try:
+        text = show.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CheckConfigError(f"Base baseline {base_ref}:{rel_posix} is not valid UTF-8: {exc}") from exc
+    return parse_baseline_text(text, f"{base_ref}:{rel_posix}")
+
+
+def _is_excluded_rel_path(rel_posix: str, skip_dirs: frozenset[str]) -> bool:
+    parts = PurePosixPath(rel_posix).parts
+    if not parts:
+        return True
+    if any(part in skip_dirs for part in parts[:-1]):
+        return True
+    if parts[0] == ".cursor":
+        return True
+    return (
+        len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "skills" and parts[2] not in FIRST_PARTY_AGENT_SKILLS
+    )
+
+
+def _is_python_source_file(path: Path) -> bool:
+    if path.name.endswith(".py"):
+        return True
+    if "." in path.name:
+        return False
+    try:
+        mode = path.stat().st_mode
+        if not (mode & 0o111):
+            return False
+        with path.open("rb") as fh:
+            first_line = fh.readline(256)
+    except OSError:
+        return False
+    return _PYTHON_SHEBANG_RE.match(first_line) is not None
+
+
+def _list_git_candidates(root: Path) -> list[str] | None:
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != root.resolve():
+        return None
+
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        return None
+    raw = listed.stdout.decode("utf-8", errors="surrogateescape")
+    return [entry for entry in raw.split("\0") if entry]
+
+
 def discover_python_files(root: Path, *, skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS) -> list[Path]:
-    """Walk root deterministically and return non-symlink .py files outside skipped directories."""
+    """Return non-symlink first-party Python files and executable Python scripts under root."""
     if not root.exists() or not root.is_dir():
         raise CheckConfigError(f"Repository root is not an existing directory: {root}")
 
     discovered: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name not in skip_dirs)
-        current = Path(dirpath)
-        for filename in sorted(filenames):
-            if not filename.endswith(".py"):
+    git_candidates = _list_git_candidates(root)
+    if git_candidates is not None:
+        for rel_posix in git_candidates:
+            if _is_excluded_rel_path(rel_posix, skip_dirs):
                 continue
-            candidate = current / filename
-            if candidate.is_symlink():
+            candidate = root / rel_posix
+            if candidate.is_symlink() or not candidate.is_file():
                 continue
-            discovered.append(candidate)
+            if _is_python_source_file(candidate):
+                discovered.append(candidate)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            dirnames[:] = sorted(name for name in dirnames if name not in skip_dirs and name != ".cursor")
+            current = Path(dirpath)
+            for filename in sorted(filenames):
+                candidate = current / filename
+                rel_posix = candidate.relative_to(root).as_posix()
+                if _is_excluded_rel_path(rel_posix, skip_dirs):
+                    continue
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                if _is_python_source_file(candidate):
+                    discovered.append(candidate)
 
     discovered.sort(key=lambda item: item.relative_to(root).as_posix())
     return discovered
@@ -534,19 +890,43 @@ def evaluate_duplicates(
     *,
     files_scanned: int,
     functions_checked: int,
+    base_baseline: Sequence[BaselineKey] | None = None,
+    base_ref: str | None = None,
 ) -> CheckReport:
-    """Compare detected violations against the shrink-only baseline."""
-    baseline_set = set(baseline)
-    violation_keys = {item.key for item in violations}
-    unbaselined = tuple(item for item in violations if item.key not in baseline_set)
-    stale_baseline = tuple(key for key in baseline if key not in violation_keys)
-    baselined_count = len(violations) - len(unbaselined)
+    """Compare detected violations against the shrink-only baseline using one-for-one multiset matching."""
+    remaining = Counter(baseline)
+    unbaselined: list[DuplicateViolation] = []
+    baselined_count = 0
+    for violation in violations:
+        if remaining[violation.key] > 0:
+            remaining[violation.key] -= 1
+            baselined_count += 1
+        else:
+            unbaselined.append(violation)
+
+    stale_baseline: list[BaselineKey] = []
+    for key in baseline:
+        if remaining[key] > 0:
+            stale_baseline.append(key)
+            remaining[key] -= 1
+
+    added_baseline: list[BaselineKey] = []
+    if base_baseline is not None:
+        base_remaining = Counter(base_baseline)
+        for key in baseline:
+            if base_remaining[key] > 0:
+                base_remaining[key] -= 1
+            else:
+                added_baseline.append(key)
+
     return CheckReport(
         files_scanned=files_scanned,
         functions_checked=functions_checked,
-        unbaselined=unbaselined,
-        stale_baseline=stale_baseline,
+        unbaselined=tuple(unbaselined),
+        stale_baseline=tuple(stale_baseline),
         baselined_count=baselined_count,
+        added_baseline=tuple(added_baseline),
+        base_ref=base_ref,
     )
 
 
@@ -556,22 +936,24 @@ def check_repository(
     *,
     min_body_lines: int = DEFAULT_MIN_BODY_LINES,
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
+    base_ref: str | None = None,
 ) -> CheckReport:
     """Scan a repository for cross-file duplicate Python function bodies against a baseline."""
     if min_body_lines < 1:
         raise CheckConfigError(f"--min-lines must be at least 1, got {min_body_lines}.")
 
     baseline = load_baseline(baseline_path)
+    base_baseline = load_base_ref_baseline(root, baseline_path, base_ref) if base_ref is not None else None
     py_files = discover_python_files(root, skip_dirs=skip_dirs)
 
     all_records: list[FunctionRecord] = []
     for path in py_files:
         rel_path = path.relative_to(root).as_posix()
         try:
-            source = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            source_bytes = path.read_bytes()
+        except OSError as exc:
             raise CheckConfigError(f"Cannot read {rel_path}: {exc}") from exc
-        all_records.extend(extract_functions_from_source(source, rel_path, min_body_lines=min_body_lines))
+        all_records.extend(extract_functions_from_source(source_bytes, rel_path, min_body_lines=min_body_lines))
 
     violations = find_cross_file_duplicates(all_records)
     return evaluate_duplicates(
@@ -579,6 +961,8 @@ def check_repository(
         baseline,
         files_scanned=len(py_files),
         functions_checked=len(all_records),
+        base_baseline=base_baseline,
+        base_ref=base_ref,
     )
 
 
@@ -612,11 +996,19 @@ def format_report(
             f"STALE BASELINE: {stale.format()} no longer matches any cross-file duplicate. "
             f"Delete this line from {baseline_path}."
         )
+    ref_label = report.base_ref or "base ref"
+    for added in report.added_baseline:
+        lines.append(
+            f"BASELINE GROWTH: {added.format()} was added compared to {ref_label}. "
+            f"The baseline is shrink-only; remove the duplicate instead of adding this line to {baseline_path}."
+        )
     dup_word = "duplicate" if len(report.unbaselined) == 1 else "duplicates"
     stale_word = "entry" if len(report.stale_baseline) == 1 else "entries"
+    growth_word = "entry" if len(report.added_baseline) == 1 else "entries"
     lines.append(
-        f"FAILED: {len(report.unbaselined)} unbaselined {dup_word} and "
-        f"{len(report.stale_baseline)} stale baseline {stale_word} found "
+        f"FAILED: {len(report.unbaselined)} unbaselined {dup_word}, "
+        f"{len(report.stale_baseline)} stale baseline {stale_word}, and "
+        f"{len(report.added_baseline)} added baseline {growth_word} found "
         "(baseline is shrink-only and never auto-populated)."
     )
     return "", "\n".join(lines) + "\n"
@@ -644,7 +1036,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--min-lines",
         type=int,
         default=DEFAULT_MIN_BODY_LINES,
-        help=f"Minimum non-docstring, non-blank body lines to check (default: {DEFAULT_MIN_BODY_LINES}).",
+        help=f"Minimum canonical normalised body lines to check (default: {DEFAULT_MIN_BODY_LINES}).",
+    )
+    parser.add_argument(
+        "--base-ref",
+        default=None,
+        help="Optional Git base ref used to reject added or replaced baseline entries once bootstrapped.",
     )
     return parser.parse_args(argv)
 
@@ -655,7 +1052,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     root: Path = args.root
     baseline_path: Path = args.baseline if args.baseline is not None else root / DEFAULT_BASELINE_REL
     try:
-        report = check_repository(root, baseline_path, min_body_lines=args.min_lines)
+        report = check_repository(
+            root,
+            baseline_path,
+            min_body_lines=args.min_lines,
+            base_ref=args.base_ref,
+        )
     except CheckConfigError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2

@@ -276,9 +276,9 @@ def _sandbox_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+_PRIVATE_DISCOVERY_LOCK = threading.Lock()
 _PRIVATE_SCENARIO_PROVIDERS: dict[IsolatedScenarioId, PrivateIsolatedScenarioProvider] = {}
 _PRIVATE_DISCOVERY_STATE: dict[str, bool] = {"done": False}
-_PRIVATE_DISCOVERY_LOCK = threading.Lock()
 
 
 def _validate_private_provider(provider: PrivateIsolatedScenarioProvider) -> None:
@@ -339,6 +339,7 @@ def _discover_private_verifiers() -> None:
             )
         _validate_private_provider(provider)
         discovered.append(provider)
+
     with _PRIVATE_DISCOVERY_LOCK:
         if _PRIVATE_DISCOVERY_STATE["done"]:
             return

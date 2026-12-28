@@ -12,12 +12,14 @@ from typing import Any, Union, cast, get_args, get_origin
 
 from engine.pack import (
     PACK_SCHEMA_VERSION,
+    available_pack_scenarios,
     evaluate_canonical_fix_telemetry,
+    get_private_pack_provider,
     get_scenario_pack_spec,
     scenario_implementations,
     telemetry_type_hints_for_scenario,
 )
-from engine.sandbox.runtime import ScenarioId, SubmissionKind
+from engine.sandbox.runtime import IsolatedScenarioId, ScenarioId, SubmissionKind
 
 RUN_RECORD_SCHEMA_VERSION = "run-record/v1"
 
@@ -105,7 +107,6 @@ _REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OCI_DIGEST_RE = re.compile(r"^(?:[A-Za-z0-9._:/-]+@)?sha256:[0-9a-f]{64}$")
-_VALID_SCENARIOS = frozenset({"pr01", "pr02", "pr03"})
 _VALID_TRACKS = frozenset({"fix", "spec"})
 _VALID_STATUSES = frozenset({"completed", "incomplete"})
 _VALID_GRADER_MODES = frozenset({"sandbox", "local"})
@@ -172,7 +173,7 @@ def _validate_provenance_fields(record: Mapping[str, Any]) -> None:
         _require_string(record, key)
     _require_string(record, "patch_diff", allow_empty=True)
 
-    if record.get("scenario") not in _VALID_SCENARIOS:
+    if record.get("scenario") not in available_pack_scenarios(include_private=True):
         raise ValueError(f"Invalid scenario: {record.get('scenario')!r}")
     if record.get("track") not in _VALID_TRACKS:
         raise ValueError(f"Invalid track: {record.get('track')!r}")
@@ -263,8 +264,15 @@ _CRASH_RESTART_SCHEDULES: dict[ScenarioId, str] = {
 }
 
 
+def _crash_restart_schedule(scenario: IsolatedScenarioId) -> str | None:
+    if scenario in _CRASH_RESTART_SCHEDULES:
+        return _CRASH_RESTART_SCHEDULES[scenario]
+    provider = get_private_pack_provider(scenario)
+    return provider.crash_restart_schedule if provider is not None else None
+
+
 def _validate_schedule_entry(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     sched: Any,
     *,
     expected_schedules: set[str],
@@ -289,7 +297,7 @@ def _validate_schedule_entry(
     for field_name, hint in type_hints.items():
         if not _matches_telemetry_hint(telemetry[field_name], hint):
             return None, False, f"Fix verifier telemetry field {field_name!r} failed type check in {sched_name!r}."
-    crash_schedule = _CRASH_RESTART_SCHEDULES.get(scenario)
+    crash_schedule = _crash_restart_schedule(scenario)
     if crash_schedule is not None and telemetry.get("is_crash_restart") is not (sched_name == crash_schedule):
         actual_crash = telemetry.get("is_crash_restart")
         return None, False, f"Schedule {sched_name!r} has inconsistent is_crash_restart={actual_crash!r}."
@@ -304,7 +312,7 @@ def _validate_schedule_entry(
 
 
 def _validate_fix_verifier_report(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     report: Mapping[str, Any],
     *,
     expected_passed: bool,
@@ -339,7 +347,7 @@ def _validate_fix_verifier_report(
 
 
 def _validate_spec_verifier_report(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     report: Mapping[str, Any],
     *,
     expected_passed: bool,
@@ -394,7 +402,7 @@ def _validate_spec_verifier_report(
     return None
 
 
-def _has_resource_or_integrity_breach(scenario: ScenarioId, telemetry: Mapping[str, Any]) -> bool:
+def _has_resource_or_integrity_breach(scenario: IsolatedScenarioId, telemetry: Mapping[str, Any]) -> bool:
     if scenario == "pr01":
         return (
             int(telemetry.get("duplicate_charges", 0)) > 0
@@ -410,18 +418,23 @@ def _has_resource_or_integrity_breach(scenario: ScenarioId, telemetry: Mapping[s
             or int(telemetry.get("corrupted_or_truncated_outputs", 0)) > 0
             or int(telemetry.get("deadlocked_requests", 0)) > 0
         )
-    return (
-        int(telemetry.get("corrupted_nodes", 0)) > 0
-        or int(telemetry.get("verified_sha256_nodes", 0)) != int(telemetry.get("healthy_nodes_completed", 0))
-        or int(telemetry.get("peak_node_mem_bytes", 0)) > int(telemetry.get("max_mem_bytes", 0))
-        or int(telemetry.get("peak_open_fds", 0)) > int(telemetry.get("max_open_fds", 0))
-        or int(telemetry.get("leaked_fds", 0)) > 0
-        or int(telemetry.get("deadlocked_nodes", 0)) > 0
-    )
+    if scenario == "pr03":
+        return (
+            int(telemetry.get("corrupted_nodes", 0)) > 0
+            or int(telemetry.get("verified_sha256_nodes", 0)) != int(telemetry.get("healthy_nodes_completed", 0))
+            or int(telemetry.get("peak_node_mem_bytes", 0)) > int(telemetry.get("max_mem_bytes", 0))
+            or int(telemetry.get("peak_open_fds", 0)) > int(telemetry.get("max_open_fds", 0))
+            or int(telemetry.get("leaked_fds", 0)) > 0
+            or int(telemetry.get("deadlocked_nodes", 0)) > 0
+        )
+    provider = get_private_pack_provider(scenario)
+    if provider is not None:
+        return bool(provider.has_resource_or_integrity_breach(telemetry))
+    raise ValueError(f"Unknown scenario: {scenario!r}")
 
 
 def derive_report_failure_codes(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     report: Mapping[str, Any],
 ) -> set[str]:
@@ -445,7 +458,7 @@ def derive_report_failure_codes(
 
 
 def validate_verifier_report(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     report: Mapping[str, Any],
     *,
@@ -593,7 +606,7 @@ def _validate_passing_invariants(record: Mapping[str, Any]) -> None:
             raise ValueError("P0 records must stay within max_total_cost_gbp.")
 
     track = cast(SubmissionKind, record["track"])
-    scenario = cast(ScenarioId, record["scenario"])
+    scenario = cast(IsolatedScenarioId, record["scenario"])
     if track == "fix":
         st = record.get("starter_tests")
         if (
@@ -635,7 +648,7 @@ def _validate_passing_invariants(record: Mapping[str, Any]) -> None:
 
 def _validate_taxonomy_track_and_verifier_consistency(record: Mapping[str, Any], all_codes: set[str]) -> None:
     track = cast(SubmissionKind, record["track"])
-    scenario = cast(ScenarioId, record["scenario"])
+    scenario = cast(IsolatedScenarioId, record["scenario"])
     st = record["starter_tests"]
     vt = record["verifier_telemetry"]
 

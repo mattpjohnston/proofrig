@@ -310,7 +310,15 @@ def _validate_public_manifest(root: Path, actual_files: dict[str, str]) -> dict[
     if not isinstance(manifest_starters, dict):
         raise SandboxValidationError("Public release manifest missing starter_sha256_by_scenario mapping.")
     for sid in scenarios_raw:
-        open_manifest = validate_open_pack(packs_root / sid)
+        if sid not in SCENARIO_PACK_SPECS:
+            raise SandboxValidationError(
+                f"Public release scenario {sid!r} is not in public reference registry {sorted(SCENARIO_PACK_SPECS)}."
+            )
+        open_manifest = validate_open_pack(packs_root / sid, allow_private=False)
+        if open_manifest.get("split_classification") != "public-reference":
+            raise SandboxValidationError(
+                f"Public release scenario {sid!r} must declare split_classification='public-reference'."
+            )
         if manifest_starters.get(sid) != open_manifest["starter_sha256"]:
             raise SandboxValidationError(f"Starter SHA-256 mismatch for scenario {sid!r} in public release manifest.")
 

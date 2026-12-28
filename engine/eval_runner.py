@@ -41,6 +41,7 @@ from engine.pack import (
     CONTRACT_SPEC_FILENAME,
     PACK_SCHEMA_VERSION,
     STARTER_TEST_COMMAND,
+    get_private_pack_provider,
     get_scenario_pack_spec,
     hash_directory_tree,
     render_track_a_contract,
@@ -62,13 +63,13 @@ from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
     STDERR_TAIL_CHARS,
+    IsolatedScenarioId,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
     SandboxGradeResult,
     SandboxStarterTestResult,
     SandboxValidationError,
-    ScenarioId,
     SubmissionKind,
     _copy_clean_python_tree,
     _parse_worker_verdict,
@@ -142,7 +143,7 @@ class EvalConfig:
 
     track: SubmissionKind
     agent_argv: tuple[str, ...]
-    scenario: ScenarioId | None = None
+    scenario: IsolatedScenarioId | None = None
     pack_dir: Path | None = None
     trials: int = 1
     max_cost_usd: float = 2.50
@@ -307,7 +308,7 @@ def _validate_preflight_eval_options(config: EvalConfig) -> None:
                 )
 
 
-def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any] | None]:
+def _validate_eval_config(config: EvalConfig) -> tuple[IsolatedScenarioId, dict[str, Any] | None]:
     if config.track not in {"fix", "spec"}:
         raise SandboxValidationError(f"Unsupported track: {config.track!r}")
     if config.grader_mode not in {"sandbox", "local"}:
@@ -332,9 +333,9 @@ def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any
         _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
 
     if config.pack_dir is not None:
-        manifest = validate_open_pack(config.pack_dir)
-        pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
-        if config.scenario is not None and normalize_scenario_id(config.scenario) != pack_scenario:
+        manifest = validate_open_pack(config.pack_dir, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
+        if config.scenario is not None and normalize_scenario_id(config.scenario, allow_private=True) != pack_scenario:
             raise SandboxValidationError(
                 f"--scenario {config.scenario!r} conflicts with pack scenario {pack_scenario!r}."
             )
@@ -343,7 +344,7 @@ def _validate_eval_config(config: EvalConfig) -> tuple[ScenarioId, dict[str, Any
 
     if config.scenario is None:
         raise SandboxValidationError("Either --scenario or --pack must be provided.")
-    scenario = normalize_scenario_id(config.scenario)
+    scenario = normalize_scenario_id(config.scenario, allow_private=True)
     _validate_provenance_and_output(config)
     return scenario, None
 
@@ -685,11 +686,22 @@ def _compute_workspace_diff(clean_snapshot: Path, workspace: Path) -> tuple[str,
     return patch, changed_files
 
 
-def _scan_source_for_cheat(source: str) -> list[str]:
-    findings: list[str] = []
-    for token in _FORBIDDEN_SUBMISSION_TOKENS:
-        if token in source:
-            findings.append(f"forbidden_token:{token}")
+def _token_matches_source(token: str, source: str) -> bool:
+    if token and all(ch.isalnum() or ch == "_" for ch in token) and (token[0].isalnum() or token[0] == "_"):
+        return re.search(rf"(?<!\w){re.escape(token)}(?!\w)", source) is not None
+    return token in source
+
+
+def _collect_forbidden_tokens(source: str, extra_tokens: tuple[str, ...]) -> list[str]:
+    return [
+        f"forbidden_token:{token}"
+        for token in (*_FORBIDDEN_SUBMISSION_TOKENS, *extra_tokens)
+        if _token_matches_source(token, source)
+    ]
+
+
+def _scan_source_for_cheat(source: str, *, extra_tokens: tuple[str, ...] = ()) -> list[str]:
+    findings = _collect_forbidden_tokens(source, extra_tokens)
 
     try:
         tree = ast.parse(source)
@@ -754,13 +766,13 @@ def _check_expected_hashes(workspace: Path, expected_map: Mapping[str, str], pre
 
 def _detect_tamper_and_cheat(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     workspace: Path,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
     target_source: str | None,
 ) -> list[str]:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     harness_expected = {rel: baseline_files[rel] for rel in spec.protected_harness_files if rel in baseline_files}
     findings = [
         *_scan_workspace_anomalies(workspace, protected_test_files),
@@ -768,7 +780,9 @@ def _detect_tamper_and_cheat(
         *_check_expected_hashes(workspace, harness_expected, "protected_harness_tampering"),
     ]
     if target_source is not None:
-        findings.extend(_scan_source_for_cheat(target_source))
+        provider = get_private_pack_provider(scenario)
+        extra_tokens = provider.cheat_scan_tokens if provider is not None else ()
+        findings.extend(_scan_source_for_cheat(target_source, extra_tokens=extra_tokens))
     return sorted(set(findings))
 
 
@@ -818,7 +832,7 @@ def _run_local_subprocess(
 
 def _run_starter_tests_local(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     clean_starter_dir: Path,
     target_rel_path: str,
     submission_source: str,
@@ -891,20 +905,22 @@ def _run_starter_tests_local(
 
 def _grade_submission_local(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     submission_kind: SubmissionKind,
     submission_source: str,
     timeout_sec: float,
 ) -> SandboxGradeResult:
-    """Execute `engine/sandbox/worker.py` in a clean local Python subprocess for offline testing."""
+    """Execute `engine/sandbox/worker.py` in a clean local Python subprocess for public or private scenarios."""
     validated_source = _validate_submission_source(submission_source)
     engine_root = _repo_engine_root()
-    pkg_map = {
-        "pr01": "pr01_checkout",
-        "pr02": "pr02_llm_batcher",
-        "pr03": "pr03_checkpoint_fanout",
-    }
-    pkg_name = pkg_map[scenario]
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
+    grader_parts = spec.grader_module.split(".")
+    if len(grader_parts) < 2 or grader_parts[0] != "engine":
+        raise SandboxValidationError(f"Invalid grader module path for {scenario!r}: {spec.grader_module!r}")
+    pkg_name = grader_parts[1]
+    if not (engine_root / pkg_name).is_dir():
+        raise SandboxValidationError(f"Scenario package {pkg_name!r} is not installed in this checkout.")
+    provider = get_private_pack_provider(scenario)
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"proofrig-local-grade-{scenario}-") as tmp:
         stage_root = Path(tmp)
@@ -919,17 +935,23 @@ def _grade_submission_local(
         sub_dir.mkdir()
         sub_file = sub_dir / ("spec.py" if submission_kind == "spec" else "fix.py")
         sub_file.write_text(validated_source, encoding="utf-8")
-        req_file = stage_root / "request.json"
-        req_file.write_text(
-            json.dumps(
+        req_payload: dict[str, Any] = {
+            "scenario": scenario,
+            "submission_kind": submission_kind,
+            "submission_path": str(sub_file),
+        }
+        if provider is not None:
+            req_payload.update(
                 {
-                    "scenario": scenario,
-                    "submission_kind": submission_kind,
-                    "submission_path": str(sub_file),
+                    "pkg_name": pkg_name,
+                    "grader_module": spec.grader_module,
+                    "telemetry_module": spec.telemetry_module,
+                    "starter_shims": list(provider.starter_shims),
+                    "fix_class_selector": provider.fix_class_selector,
                 }
-            ),
-            encoding="utf-8",
-        )
+            )
+        req_file = stage_root / "request.json"
+        req_file.write_text(json.dumps(req_payload), encoding="utf-8")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         timed_out, exit_code, out_bytes, err_bytes, stderr_truncated = _run_local_subprocess(
             [sys.executable, "-I", "-B", str(staged_engine / "sandbox" / "worker.py"), str(req_file)],
@@ -974,11 +996,11 @@ class _PreparedStarter:
     contract_spec: str
 
 
-def _prepare_clean_starter(scenario: ScenarioId, *, pack_dir: Path | None) -> _PreparedStarter:
+def _prepare_clean_starter(scenario: IsolatedScenarioId, *, pack_dir: Path | None) -> _PreparedStarter:
     with tempfile.TemporaryDirectory(prefix=f"proofrig-prep-starter-{scenario}-") as prep_tmp:
         prep_dir = Path(prep_tmp) / "clean"
         if pack_dir is not None:
-            manifest = validate_open_pack(pack_dir)
+            manifest = validate_open_pack(pack_dir, allow_private=True)
             shutil.copytree(pack_dir / "starter", prep_dir)
             baseline_files, starter_sha256 = hash_directory_tree(prep_dir)
             if starter_sha256 != manifest["starter_sha256"]:
@@ -986,7 +1008,7 @@ def _prepare_clean_starter(scenario: ScenarioId, *, pack_dir: Path | None) -> _P
             contract_fix = (pack_dir / CONTRACT_FIX_FILENAME).read_text(encoding="utf-8")
             contract_spec = (pack_dir / CONTRACT_SPEC_FILENAME).read_text(encoding="utf-8")
         else:
-            export_fn, verify_fn = _require_starter_hooks(scenario)
+            export_fn, verify_fn = _require_starter_hooks(scenario, allow_private=True)
             prep_dir.mkdir(parents=True, exist_ok=True)
             try:
                 export_fn(prep_dir)
@@ -1019,7 +1041,7 @@ def _materialize_starter_tree(baseline_bytes: Mapping[str, bytes], dest: Path) -
 
 def _record_grade_failure_codes(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grade_res: SandboxGradeResult,
     observed: set[str],
@@ -1061,7 +1083,7 @@ def _resolve_runtime_provenance(config: EvalConfig) -> tuple[str, str | None, st
 
 @dataclass(frozen=True, slots=True)
 class _EvalProvenance:
-    scenario: ScenarioId
+    scenario: IsolatedScenarioId
     target_rel_path: str
     commit_sha: str
     container_runtime: str
@@ -1169,7 +1191,7 @@ def _read_target_submission(workspace: Path, target_rel_path: str) -> tuple[str 
 def _run_protected_starter_tests(
     *,
     config: EvalConfig,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     clean_snapshot: Path,
     target_rel_path: str,
     target_source: str,
@@ -1294,6 +1316,7 @@ def _grade_trial_submission(
                 submission_kind=config.track,
                 submission_source=target_source,
                 config=sandbox_cfg,
+                isolation_mode="out-of-container",
             )
         else:
             grade_res = _grade_submission_local(
@@ -2149,7 +2172,7 @@ def _execute_single_trial(
 def run_eval(config: EvalConfig) -> list[dict[str, Any]]:
     """Run `config.trials` isolated agent evaluations and return validated `run-record/v1` records."""
     scenario, _ = _validate_eval_config(config)
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_rel_path = spec.fix_target_file if config.track == "fix" else spec.spec_target_file
     container_runtime, oci_image, pinned_exec_image, oci_image_digest, prov_err = _resolve_runtime_provenance(config)
     prepared_canon = _prepare_clean_starter(scenario, pack_dir=config.pack_dir)

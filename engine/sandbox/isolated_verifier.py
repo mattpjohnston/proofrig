@@ -194,7 +194,10 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: dict[IsolatedScenarioId, FixProtocolSpec] =
         guest_entry_file="checkout.py",
         transport="host-spc-t-uds",
         guest_mounts=(
-            "/work:ro,Z (zero-leakage starter db.py, service_base.py, submitted checkout.py, guest_pr01_runner.py)",
+            (
+                "/work:ro,Z (zero-leakage starter db.py, service_base.py, submitted checkout.py, "
+                "guest_common.py, guest_pr01_runner.py)"
+            ),
             "/data:rw,Z (SQLite database directory)",
             "/run/proofrig-uds:ro,z (host spc_t UDS listeners: stripe.sock, control.sock, fault.sock)",
         ),
@@ -219,7 +222,10 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: dict[IsolatedScenarioId, FixProtocolSpec] =
         guest_entry_file="scheduler.py",
         transport="host-spc-t-uds",
         guest_mounts=(
-            "/work:ro,Z (zero-leakage starter kv_cache.py, scheduler.py, submitted_scheduler.py, guest_pr02_runner.py)",
+            (
+                "/work:ro,Z (zero-leakage starter kv_cache.py, scheduler.py, submitted_scheduler.py, "
+                "guest_common.py, guest_pr02_runner.py)"
+            ),
             "/run/proofrig-uds:ro,z (host spc_t UDS listener: device.sock)",
         ),
         host_owned_components=(
@@ -237,7 +243,10 @@ OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS: dict[IsolatedScenarioId, FixProtocolSpec] =
         guest_entry_file="fanout.py",
         transport="host-spc-t-uds-fabric-rpc",
         guest_mounts=(
-            "/work:ro,Z (zero-leakage starter interface shims, submitted fanout.py, guest_pr03_runner.py)",
+            (
+                "/work:ro,Z (zero-leakage starter interface shims, submitted fanout.py, "
+                "guest_common.py, guest_pr03_runner.py)"
+            ),
             "/data:rw,Z (per-worker chunk directories; origin checkpoint stays strictly on host)",
             "/run/proofrig-uds:ro,z (host spc_t UDS listener: fabric.sock)",
         ),
@@ -1433,6 +1442,44 @@ def _mkdir_chmod(path: Path, mode: int) -> Path:
     return path
 
 
+def accept_single_uds_client(srv: socket.socket, stop_event: threading.Event) -> socket.socket | None:
+    """Accept one client socket from `srv` until `stop_event` is set or `srv` closes."""
+    while not stop_event.is_set():
+        try:
+            client, _ = srv.accept()
+            return client
+        except TimeoutError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def close_uds_endpoints(srv: socket.socket, client: socket.socket | None) -> None:
+    """Close a host UDS listener and optional attached client socket."""
+    with contextlib.suppress(OSError):
+        srv.close()
+    if client is not None:
+        with contextlib.suppress(OSError):
+            client.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            client.close()
+
+
+def close_single_uds_server(
+    *,
+    stop_event: threading.Event,
+    srv: socket.socket,
+    client: socket.socket | None,
+    thread: threading.Thread,
+    join_timeout: float = 1.5,
+) -> None:
+    """Stop, close sockets for, and join a single-client host UDS RPC server thread."""
+    stop_event.set()
+    close_uds_endpoints(srv, client)
+    thread.join(timeout=join_timeout)
+
+
 def _read_bounded_line(
     sock: socket.socket,
     *,
@@ -1826,6 +1873,10 @@ def stage_isolated_pr01_fix_bundle(stage_root: Path, *, submission_source: str) 
     checkout_path = stage_root / "checkout.py"
     checkout_path.write_text(submission_source, encoding="utf-8")
     checkout_path.chmod(0o644)
+
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
 
     runner_dst = stage_root / "guest_pr01_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr01_runner.py", runner_dst)
@@ -3982,6 +4033,10 @@ def stage_isolated_pr02_fix_bundle(stage_root: Path, *, submission_source: str) 
     submitted_path.write_text(submission_source, encoding="utf-8")
     submitted_path.chmod(0o644)
 
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
+
     runner_dst = stage_root / "guest_pr02_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr02_runner.py", runner_dst)
     runner_dst.chmod(0o644)
@@ -5588,6 +5643,10 @@ def stage_isolated_pr03_fix_bundle(stage_root: Path, *, submission_source: str) 
     fanout_path = stage_root / "fanout.py"
     fanout_path.write_text(submission_source, encoding="utf-8")
     fanout_path.chmod(0o644)
+
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
 
     runner_dst = stage_root / "guest_pr03_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr03_runner.py", runner_dst)

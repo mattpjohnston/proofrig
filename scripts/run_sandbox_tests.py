@@ -45,12 +45,14 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_release1_preflight",
     "tests.test_distribution",
     "tests.test_isolated_verifier",
+    "tests.test_pr05_isolated_verifier",
     "tests.test_harbor_adapter",
     "tests.test_inspect_adapter",
     "tests.test_multilingual_sandbox",
     "tests.test_factory_scoring",
     "tests.test_release1_analysis",
     "tests.test_verify_proofrig",
+    "tests.test_pr04_isolated_verifier",
     "tests.test_pr06_isolated_verifier",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
@@ -62,12 +64,14 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_release1_preflight.Release1PreflightFastTests",
     "tests.test_distribution.DistributionContractTests",
     "tests.test_isolated_verifier.IsolatedVerifierContractTests",
+    "tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests",
     "tests.test_harbor_adapter.HarborAdapterContractTests",
     "tests.test_inspect_adapter.InspectAdapterContractTests",
     "tests.test_multilingual_sandbox.MultilingualSandboxContractTests",
     "tests.test_factory_scoring.FactoryScoringContractTests",
     "tests.test_release1_analysis.Release1AnalysisContractTests",
     "tests.test_verify_proofrig.VerifyProofrigContractTests",
+    "tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests",
     "tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
@@ -77,9 +81,11 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_oap_scorer.OapScorerContainerE2ETests",
     "tests.test_release1_preflight.CodingSandboxContainerE2ETests",
     "tests.test_isolated_verifier.IsolatedVerifierContainerE2ETests",
+    "tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContainerE2ETests",
     "tests.test_harbor_adapter.HarborAdapterContainerE2ETests",
     "tests.test_inspect_adapter.InspectAdapterContainerE2ETests",
     "tests.test_multilingual_sandbox.MultilingualSandboxContainerE2ETests",
+    "tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContainerE2ETests",
     "tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContainerE2ETests",
 )
 # OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)

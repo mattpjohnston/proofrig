@@ -307,6 +307,7 @@ PY
     tests.test_verify_proofrig.VerifyProofrigContractTests \
     tests.test_pr04_fenced_lease \
     tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests \
+    tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests \
     scripts.test_check_python_dup_bodies
 }
 

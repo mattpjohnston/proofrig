@@ -56,6 +56,26 @@ jobs:
           echo "web=$web" >> "$GITHUB_OUTPUT"
           echo "sandbox=$sandbox" >> "$GITHUB_OUTPUT"
           echo "python=$python web=$web sandbox=$sandbox"
+      - uses: astral-sh/setup-uv@v7
+      - name: Check for ephemeral port reuse
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          uv run --python 3.14 --no-project python scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]] && git cat-file -e "$BASE:scripts/port-reuse.baseline" 2>/dev/null; then
+            base_keys=$(mktemp)
+            head_keys=$(mktemp)
+            git show "$BASE:scripts/port-reuse.baseline" | sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' | sort -u > "$base_keys"
+            sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' scripts/port-reuse.baseline | sort -u > "$head_keys"
+            added=$(comm -13 "$base_keys" "$head_keys" || true)
+            if [[ -n "$added" ]]; then
+              echo "FAIL: port-reuse baseline grew relative to the base revision:" >&2
+              printf '%s\n' "$added" >&2
+              exit 1
+            fi
+          fi
 
   python:
     name: python
@@ -143,6 +163,9 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit != 'true' && steps.playwright-install.outcome == 'failure'
         timeout-minutes: 2
         run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
+      - uses: astral-sh/setup-uv@v7
+      - name: Install Python 3.14 for the port-reuse check
+        run: uv python install 3.14
       - name: Run web lint, unit, build, and Playwright journeys
         run: ./scripts/check --web-only
       - name: Run web dead-code, audit, and bundle-size checks

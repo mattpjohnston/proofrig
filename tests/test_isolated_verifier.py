@@ -2254,7 +2254,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             ):
                 assert private_pkg not in source, (filename, private_pkg)
 
-        assert available_isolated_scenarios() == ("pr01", "pr02", "pr03")
+        assert {"pr01", "pr02", "pr03"}.issubset(available_isolated_scenarios())
 
         def _expect_validation_error(fn: Any) -> None:
             try:

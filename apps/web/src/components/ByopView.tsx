@@ -328,10 +328,12 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
 
   const isPending = state.inFlightRequestId !== null;
   const graderOrigin = health?.graderOrigin ?? DEFAULT_GRADER_URL;
+  const scenarioSlug = toGraderScenarioSlug(scenario.id);
   const starterFixFile = getStarterFileName(scenario.id);
   const starterDownloadPath = getAppStarterDownloadPath(scenario.id);
   const starterDownloadFilename = getStarterDownloadFilename(scenario.id);
   const cliCommand = getCliWorkflowCommand(scenario.id, state.agentTool, graderOrigin, state.kind);
+  const noJsGradeCommand = `uv run python -m engine.cli grade --scenario ${scenarioSlug} --kind spec --file <path>`;
   const isReportStale =
     state.report !== null && (state.report.draft.label !== state.label || state.report.draft.content !== state.content);
 
@@ -703,8 +705,8 @@ export function ByopView({ scenario, state, allocateRequestId, onUpdateStateForS
                       <div className="grader-status-meta">
                         <span className="badge badge-neutral mono">SCRIPTS OFF</span>
                         <span>
-                          Enable JavaScript to check the local grader or run submissions here, or download the starter
-                          project and run <code className="mono">{START_GRADER_COMMAND}</code> in your terminal.
+                          Enable JavaScript to check the local grader or run submissions here, or grade a local file
+                          from the ProofRig repository with <code className="mono">{noJsGradeCommand}</code>.
                         </span>
                       </div>
                     </noscript>

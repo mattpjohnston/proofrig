@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -280,6 +281,244 @@ class VerifyProofrigContractTests(unittest.TestCase):
             "--isolated-grade",
         ):
             assert wave2_needle in combined_docs, f"Missing Wave-2 coverage in verify-proofrig features: {wave2_needle}"
+
+    def _run_launch_with_stubs(
+        self,
+        mod: Any,
+        run_dir: Path,
+        *,
+        api_port: int,
+        web_port: int,
+        api_script: str,
+        web_script: str,
+        timeout_s: int = 10,
+        port_free: bool = True,
+    ) -> tuple[int, dict[str, Any], list[tuple[list[str], dict[str, str]]]]:
+        real_popen = subprocess.Popen
+        spawned: list[tuple[list[str], dict[str, str]]] = []
+        archive_bytes = _make_gzip_tar({"proofrig-pr01-starter/checkout.py": b"pass\n"})
+        fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
+
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+            spawned.append((list(cmd), dict(kwargs.get("env") or {})))
+            script = api_script if "engine.cli" in cmd else web_script
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        def _fake_http(_method: str, url: str, **_kwargs: Any) -> tuple[int, str, bytes]:
+            if url.endswith("/api/health"):
+                return 200, "application/json", json.dumps({"ok": True, "scenarios": ["pr01", "pr02", "pr03"]}).encode()
+            if url.endswith("/api/starter/pr01"):
+                return 200, "application/gzip", archive_bytes
+            return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
+
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        try:
+            with (
+                mock.patch.object(mod, "check_build_freshness", return_value=fake_build),
+                mock.patch.object(mod, "working_runtimes", return_value=[]),
+                mock.patch.object(
+                    mod,
+                    "cleanup_sandbox_containers",
+                    return_value={"run_id": "", "removed": [], "remaining": [], "errors": []},
+                ),
+                mock.patch.object(
+                    mod, "compute_engine_hashes", return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64}
+                ),
+                mock.patch.object(mod, "is_port_free", return_value=port_free),
+                mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
+                mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                mock.patch.object(mod.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                code, payload = _invoke_helper_fn(
+                    mod.cmd_launch,
+                    argparse.Namespace(
+                        run_dir=str(run_dir),
+                        api_port=api_port,
+                        web_port=web_port,
+                        timeout_s=timeout_s,
+                    ),
+                )
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        return code, payload, spawned
+
+    def test_launch_discovers_ephemeral_ports_and_removes_allocate_port(self) -> None:
+        mod = _load_helper_module()
+        assert not hasattr(mod, "allocate_port")
+        api_script = (
+            "import time\n"
+            "print('ProofRig grader API listening on http://127.0.0.1:45123 (Ctrl-C to stop)', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        web_script = (
+            "import time\n"
+            "print('  \\x1b[32m\\u279c\\x1b[39m  \\x1b[1mLocal\\x1b[22m:   "
+            "\\x1b[36mhttp://127.0.0.1:46234/\\x1b[39m', flush=True)\n"
+            "print('  Debug:   http://127.0.0.1:49999/__debug', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch0-") as tmp:
+            run_dir = Path(tmp) / "run"
+            code, payload, spawned = self._run_launch_with_stubs(
+                mod,
+                run_dir,
+                api_port=0,
+                web_port=0,
+                api_script=api_script,
+                web_script=web_script,
+            )
+            try:
+                assert code == 0, payload
+                assert payload["ok"] is True
+                assert payload["status"] == "ready"
+                assert payload["api_port"] == 45123
+                assert payload["api_url"] == "http://127.0.0.1:45123"
+                assert payload["web_port"] == 46234
+                assert payload["web_url"] == "http://127.0.0.1:46234"
+                assert len(spawned) == 2
+                api_cmd, _api_env = spawned[0]
+                web_cmd, web_env = spawned[1]
+                assert api_cmd[api_cmd.index("--port") + 1] == "0"
+                assert web_cmd[web_cmd.index("--port") + 1] == "0"
+                assert "--strictPort" not in web_cmd
+                assert web_env["PROOFRIG_GRADER_URL"] == "http://127.0.0.1:45123"
+                saved = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+                assert saved["api_port"] == 45123
+                assert saved["web_port"] == 46234
+            finally:
+                if (run_dir / "state.json").is_file():
+                    clean_code, clean_payload = _invoke_helper_fn(
+                        mod.cmd_cleanup,
+                        argparse.Namespace(run_dir=str(run_dir)),
+                    )
+                    assert clean_code == 0, clean_payload
+
+    def test_launch_explicit_ports_pass_strict_port_and_reject_collisions(self) -> None:
+        mod = _load_helper_module()
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch-exp-") as tmp:
+            root = Path(tmp)
+
+            # 1. Explicit api_port == web_port fails before spawning any process.
+            code, payload, spawned = self._run_launch_with_stubs(
+                mod,
+                root / "dup",
+                api_port=49101,
+                web_port=49101,
+                api_script="import time; time.sleep(10)\n",
+                web_script="import time; time.sleep(10)\n",
+            )
+            assert code == 1
+            assert payload["ok"] is False
+            assert "already in use or duplicated" in payload["error"]
+            assert spawned == []
+
+            # 2. Explicit busy port fails before spawning any process.
+            code_busy, payload_busy, spawned_busy = self._run_launch_with_stubs(
+                mod,
+                root / "busy",
+                api_port=49102,
+                web_port=49103,
+                api_script="import time; time.sleep(10)\n",
+                web_script="import time; time.sleep(10)\n",
+                port_free=False,
+            )
+            assert code_busy == 1
+            assert payload_busy["ok"] is False
+            assert "already in use" in payload_busy["error"]
+            assert spawned_busy == []
+
+            # 3. Ephemeral API binding the explicit web_port fails closed before spawning web.
+            api_collides = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49104 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            code_col, payload_col, spawned_col = self._run_launch_with_stubs(
+                mod,
+                root / "col",
+                api_port=0,
+                web_port=49104,
+                api_script=api_collides,
+                web_script="import time; time.sleep(10)\n",
+            )
+            assert code_col == 1
+            assert payload_col["ok"] is False
+            assert "collides" in payload_col["error"]
+            assert len(spawned_col) == 1
+            assert json.loads((root / "col" / "state.json").read_text(encoding="utf-8"))["status"] == "failed"
+
+            # 4. Distinct explicit ports pass --strictPort to vite preview.
+            run_ok = root / "ok"
+            api_ok = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49105 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            web_ok = "import time\nprint('  Local:   http://127.0.0.1:49106/', flush=True)\ntime.sleep(30)\n"
+            code_ok, payload_ok, spawned_ok = self._run_launch_with_stubs(
+                mod,
+                run_ok,
+                api_port=49105,
+                web_port=49106,
+                api_script=api_ok,
+                web_script=web_ok,
+            )
+            try:
+                assert code_ok == 0, payload_ok
+                assert len(spawned_ok) == 2
+                web_cmd, web_env = spawned_ok[1]
+                assert web_cmd[web_cmd.index("--port") + 1] == "49106"
+                assert "--strictPort" in web_cmd
+                assert web_env["PROOFRIG_GRADER_URL"] == "http://127.0.0.1:49105"
+            finally:
+                if (run_ok / "state.json").is_file():
+                    _invoke_helper_fn(mod.cmd_cleanup, argparse.Namespace(run_dir=str(run_ok)))
+
+    def test_launch_handles_early_exit_with_log_tail(self) -> None:
+        mod = _load_helper_module()
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-launch-exit-") as tmp:
+            root = Path(tmp)
+
+            # 1. API exits before printing its listening URL.
+            run_api = root / "api-exit"
+            code_api, payload_api, spawned_api = self._run_launch_with_stubs(
+                mod,
+                run_api,
+                api_port=0,
+                web_port=0,
+                api_script="import sys; print('api boom line', file=sys.stderr, flush=True); sys.exit(3)\n",
+                web_script="import time; time.sleep(10)\n",
+            )
+            assert code_api == 1
+            assert payload_api["ok"] is False
+            assert "api exited during startup (code 3)" in payload_api["error"]
+            assert "api boom line" in payload_api["api_log"]
+            assert len(spawned_api) == 1
+            assert json.loads((run_api / "state.json").read_text(encoding="utf-8"))["status"] == "failed"
+
+            # 2. Web exits before printing its Local URL after API succeeds.
+            run_web = root / "web-exit"
+            api_ok = (
+                "import time\n"
+                "print('ProofRig grader API listening on http://127.0.0.1:49107 (Ctrl-C to stop)', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            code_web, payload_web, spawned_web = self._run_launch_with_stubs(
+                mod,
+                run_web,
+                api_port=0,
+                web_port=0,
+                api_script=api_ok,
+                web_script="import sys; print('web boom line', file=sys.stderr, flush=True); sys.exit(4)\n",
+            )
+            assert code_web == 1
+            assert payload_web["ok"] is False
+            assert "web exited during startup (code 4)" in payload_web["error"]
+            assert "web boom line" in payload_web["web_log"]
+            assert len(spawned_web) == 2
+            assert json.loads((run_web / "state.json").read_text(encoding="utf-8"))["status"] == "failed"
 
 
 if __name__ == "__main__":

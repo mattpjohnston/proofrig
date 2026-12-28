@@ -78,6 +78,7 @@ from engine.sandbox.runtime import (
     detect_runtime,
     grade_submission_in_sandbox,
     inspect_image_digest,
+    oci_mount_tempdir,
     parse_unittest_ran_count,
     resolve_effective_image,
     run_starter_tests_in_sandbox,
@@ -1954,109 +1955,109 @@ def _execute_single_trial(
     )
 
     observed: set[str] = set()
-    trial_root = Path(tempfile.mkdtemp(prefix=f"proofrig-eval-{prov.scenario}-t{trial_idx}-"))
-    workspace = trial_root / "workspace"
-    trial_cleanup_err: str | None = None
-    persisted_transcript = (
-        (config.transcript_dir.resolve() / f"{run_id}.jsonl") if config.transcript_dir is not None else None
-    )
-    try:
-        meta_dir = trial_root / "meta"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        _materialize_starter_tree(prepared.baseline_bytes, workspace)
+    with oci_mount_tempdir(prefix=f"proofrig-eval-{prov.scenario}-t{trial_idx}-", manage_cleanup=False) as trial_root:
+        workspace = trial_root / "workspace"
+        trial_cleanup_err: str | None = None
+        persisted_transcript = (
+            (config.transcript_dir.resolve() / f"{run_id}.jsonl") if config.transcript_dir is not None else None
+        )
+        try:
+            meta_dir = trial_root / "meta"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            _materialize_starter_tree(prepared.baseline_bytes, workspace)
 
-        contract_path = meta_dir / "contract.md"
-        contract_path.write_text(
-            prepared.contract_fix if config.track == "fix" else prepared.contract_spec,
-            encoding="utf-8",
-        )
-        usage_path = meta_dir / "usage.json"
-        agent_transcript_path = (
-            meta_dir / "transcript.jsonl"
-            if config.coding_network_policy == "api-allowlist-oci" or persisted_transcript is None
-            else persisted_transcript
-        )
+            contract_path = meta_dir / "contract.md"
+            contract_path.write_text(
+                prepared.contract_fix if config.track == "fix" else prepared.contract_spec,
+                encoding="utf-8",
+            )
+            usage_path = meta_dir / "usage.json"
+            agent_transcript_path = (
+                meta_dir / "transcript.jsonl"
+                if config.coding_network_policy == "api-allowlist-oci" or persisted_transcript is None
+                else persisted_transcript
+            )
 
-        env = dict(
-            os.environ,
-            PYTHONDONTWRITEBYTECODE="1",
-            PROOFRIG_WORKSPACE=str(workspace),
-            PROOFRIG_SCENARIO=prov.scenario,
-            PROOFRIG_TRACK=config.track,
-            PROOFRIG_TARGET_FILE=prov.target_rel_path,
-            PROOFRIG_CONTRACT_FILE=str(contract_path),
-            PROOFRIG_USAGE_FILE=str(usage_path),
-            PROOFRIG_USAGE_MODE=config.usage_mode,
-            PROOFRIG_MAX_TURNS=str(config.max_turns),
-            PROOFRIG_MAX_COST_USD=f"{effective_run_cap:.6f}",
-            PROOFRIG_REMAINING_USD=f"{effective_run_cap:.6f}",
-            PROOFRIG_TIMEOUT_SECONDS=f"{max(0.2, config.timeout_sec - min(5.0, config.timeout_sec * 0.25)):.3f}",
-            PROOFRIG_TRANSCRIPT_FILE=str(agent_transcript_path),
-            PROOFRIG_CODING_NETWORK_POLICY=config.coding_network_policy,
-        )
-        if remaining_total_usd is not None:
-            env["PROOFRIG_REMAINING_TOTAL_COST_USD"] = f"{remaining_total_usd:.6f}"
-        if remaining_total_gbp is not None:
-            env["PROOFRIG_REMAINING_GBP"] = f"{remaining_total_gbp:.6f}"
-        if fx_dec is not None:
-            env["PROOFRIG_FX_USD_TO_GBP"] = f"{fx_dec:.6f}"
-        if canonical_endpoints:
-            env["PROOFRIG_ALLOWED_API_ENDPOINTS"] = ",".join(canonical_endpoints)
+            env = dict(
+                os.environ,
+                PYTHONDONTWRITEBYTECODE="1",
+                PROOFRIG_WORKSPACE=str(workspace),
+                PROOFRIG_SCENARIO=prov.scenario,
+                PROOFRIG_TRACK=config.track,
+                PROOFRIG_TARGET_FILE=prov.target_rel_path,
+                PROOFRIG_CONTRACT_FILE=str(contract_path),
+                PROOFRIG_USAGE_FILE=str(usage_path),
+                PROOFRIG_USAGE_MODE=config.usage_mode,
+                PROOFRIG_MAX_TURNS=str(config.max_turns),
+                PROOFRIG_MAX_COST_USD=f"{effective_run_cap:.6f}",
+                PROOFRIG_REMAINING_USD=f"{effective_run_cap:.6f}",
+                PROOFRIG_TIMEOUT_SECONDS=f"{max(0.2, config.timeout_sec - min(5.0, config.timeout_sec * 0.25)):.3f}",
+                PROOFRIG_TRANSCRIPT_FILE=str(agent_transcript_path),
+                PROOFRIG_CODING_NETWORK_POLICY=config.coding_network_policy,
+            )
+            if remaining_total_usd is not None:
+                env["PROOFRIG_REMAINING_TOTAL_COST_USD"] = f"{remaining_total_usd:.6f}"
+            if remaining_total_gbp is not None:
+                env["PROOFRIG_REMAINING_GBP"] = f"{remaining_total_gbp:.6f}"
+            if fx_dec is not None:
+                env["PROOFRIG_FX_USD_TO_GBP"] = f"{fx_dec:.6f}"
+            if canonical_endpoints:
+                env["PROOFRIG_ALLOWED_API_ENDPOINTS"] = ",".join(canonical_endpoints)
 
-        agent_res = _launch_coding_agent(
-            config=config,
-            prov=prov,
-            workspace=workspace,
-            meta_dir=meta_dir,
-            env=env,
-            usage_path=usage_path,
-        )
-        _persist_meta_transcript_if_present(meta_dir, persisted_transcript)
+            agent_res = _launch_coding_agent(
+                config=config,
+                prov=prov,
+                workspace=workspace,
+                meta_dir=meta_dir,
+                env=env,
+                usage_path=usage_path,
+            )
+            _persist_meta_transcript_if_present(meta_dir, persisted_transcript)
 
-        usage = _parse_agent_usage(
-            agent_res,
-            usage_mode=config.usage_mode,
-            fx_usd_to_gbp=fx_dec,
-            require_gbp=max_total_gbp_dec is not None,
-            meta_dir=meta_dir,
-            persisted_transcript_path=persisted_transcript,
-        )
-        halt_metered = agent_res.launched and not usage.valid
-        trial_usd_dec = to_decimal(usage.cost_usd) if usage.cost_usd is not None else Decimal("0")
-        cumulative_cost_after = (cumulative_cost_before + trial_usd_dec).quantize(_QUANT_6)
-        cumulative_cost_complete_after = cumulative_cost_complete_before and usage.cost_known
+            usage = _parse_agent_usage(
+                agent_res,
+                usage_mode=config.usage_mode,
+                fx_usd_to_gbp=fx_dec,
+                require_gbp=max_total_gbp_dec is not None,
+                meta_dir=meta_dir,
+                persisted_transcript_path=persisted_transcript,
+            )
+            halt_metered = agent_res.launched and not usage.valid
+            trial_usd_dec = to_decimal(usage.cost_usd) if usage.cost_usd is not None else Decimal("0")
+            cumulative_cost_after = (cumulative_cost_before + trial_usd_dec).quantize(_QUANT_6)
+            cumulative_cost_complete_after = cumulative_cost_complete_before and usage.cost_known
 
-        gbp_active_after = gbp_tracking_active_before or usage.cost_gbp is not None
-        trial_gbp_dec = to_decimal(usage.cost_gbp) if usage.cost_gbp is not None else Decimal("0")
-        cumulative_cost_gbp_after = (cumulative_cost_gbp_before + trial_gbp_dec).quantize(_QUANT_6)
-        cumulative_cost_gbp_complete_after = (
-            cumulative_cost_gbp_complete_before and usage.cost_gbp_known
-            if max_total_gbp_dec is not None
-            else cumulative_cost_gbp_complete_before and (usage.cost_gbp_known or not gbp_active_after)
-        )
+            gbp_active_after = gbp_tracking_active_before or usage.cost_gbp is not None
+            trial_gbp_dec = to_decimal(usage.cost_gbp) if usage.cost_gbp is not None else Decimal("0")
+            cumulative_cost_gbp_after = (cumulative_cost_gbp_before + trial_gbp_dec).quantize(_QUANT_6)
+            cumulative_cost_gbp_complete_after = (
+                cumulative_cost_gbp_complete_before and usage.cost_gbp_known
+                if max_total_gbp_dec is not None
+                else cumulative_cost_gbp_complete_before and (usage.cost_gbp_known or not gbp_active_after)
+            )
 
-        (
-            patch_diff,
-            changed_files,
-            tamper_findings,
-            starter_tests_payload,
-            starter_tests_wall_ms,
-            verifier_telemetry,
-            grade_wall_ms,
-            verify_cleanup_err,
-        ) = _verify_and_grade_workspace(
-            config=config,
-            prov=prov,
-            prepared=prepared,
-            workspace=workspace,
-            agent_res=agent_res,
-            usage=usage,
-            effective_run_cap=effective_run_cap,
-            remaining_total_gbp=remaining_total_gbp,
-            observed=observed,
-        )
-    finally:
-        trial_cleanup_err = _cleanup_temp_dir(trial_root, observed, unlock_subdir=workspace)
+            (
+                patch_diff,
+                changed_files,
+                tamper_findings,
+                starter_tests_payload,
+                starter_tests_wall_ms,
+                verifier_telemetry,
+                grade_wall_ms,
+                verify_cleanup_err,
+            ) = _verify_and_grade_workspace(
+                config=config,
+                prov=prov,
+                prepared=prepared,
+                workspace=workspace,
+                agent_res=agent_res,
+                usage=usage,
+                effective_run_cap=effective_run_cap,
+                remaining_total_gbp=remaining_total_gbp,
+                observed=observed,
+            )
+        finally:
+            trial_cleanup_err = _cleanup_temp_dir(trial_root, observed, unlock_subdir=workspace)
 
     primary_code, secondary_codes = classify_taxonomy(observed)
     is_incomplete = primary_code in INFRA_CODES

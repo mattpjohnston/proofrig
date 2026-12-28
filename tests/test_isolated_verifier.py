@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import inspect
 import json
 import os
@@ -24,7 +26,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from engine.coding_sandbox import LoopbackToUnixBridge, _split_runtime_env
+import engine as engine_pkg
+from engine.coding_sandbox import ApiEgressProxy, LoopbackToUnixBridge, _build_coding_container_args, _split_runtime_env
 from engine.pr01_checkout import db as pr01_db
 from engine.pr01_checkout import implementations as pr01_impl
 from engine.pr01_checkout import starter as pr01_starter
@@ -54,14 +57,18 @@ from engine.sandbox.isolated_verifier import (
     UdsToTcpRelay,
     _audit_pr03_node_checkpoint,
     _audit_sqlite_orders,
+    _discover_private_verifiers,
     _HostControlServer,
     _HostFaultRpcServer,
     _HostPr02DeviceServer,
     _HostPr03FabricServer,
     _LineTooLongError,
     _managed_uds_relays,
+    _managed_uds_relays_in_tempdir,
     _mkdir_chmod,
+    _parse_relay_mappings_json,
     _read_bounded_line,
+    _serialize_relay_mappings_json,
     build_isolated_pr01_container_args,
     build_isolated_pr02_container_args,
     build_isolated_pr03_container_args,
@@ -81,16 +88,23 @@ from engine.sandbox.isolated_verifier import (
     stage_isolated_spec_bundle,
     verify_verdict_seal,
 )
+from engine.sandbox.multilingual import MultilingualSuiteConfig, build_multilingual_container_args
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
+    MAX_UDS_PATH_BYTES,
     SANDBOX_RUN_LABEL_KEY,
     SandboxConfig,
     SandboxError,
     SandboxGradeResult,
     SandboxValidationError,
+    _build_base_container_args,
+    _build_container_args,
     available_isolated_scenarios,
     detect_runtime,
     grade_submission_in_sandbox,
+    oci_mount_tempdir,
+    short_uds_tempdir,
+    validate_uds_path,
 )
 from tests._helpers import assert_schedule_invariants_consistent
 
@@ -1269,16 +1283,21 @@ class IsolatedVerifierContractTests(unittest.TestCase):
 
             t_echo = threading.Thread(target=_serve_once, daemon=True)
             t_echo.start()
-            sock_path = root / "r.sock"
+            eq_dir = root / "a=b"
+            eq_dir.mkdir()
+            prefix_sentinel = root / "a"
+            prefix_sentinel.write_text("keep", encoding="utf-8")
+            sock_path = eq_dir / "r.sock"
             ready_path = root / "ready"
+            mapping_json = _serialize_relay_mappings_json(((sock_path, "127.0.0.1", echo_port, None),))
             proc = subprocess.Popen(
                 [
                     sys.executable,
                     "-m",
                     "engine.sandbox.isolated_verifier",
                     "--serve-uds-relay",
-                    "--map",
-                    f"{sock_path}=127.0.0.1:{echo_port}",
+                    "--mapping-json",
+                    mapping_json,
                     "--ready-file",
                     str(ready_path),
                 ],
@@ -1308,6 +1327,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                     proc.stderr.close()
                 echo_srv.close()
             assert not sock_path.exists()
+            assert prefix_sentinel.read_text(encoding="utf-8") == "keep"
 
     def test_safe_sqlite_audit_rejects_symlink_oversize_recursive_view_and_text_amount(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-db-audit-test-") as tmp:
@@ -2375,6 +2395,807 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             _PRIVATE_SCENARIO_PROVIDERS.update(prev_providers)
             OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.clear()
             OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.update(prev_specs)
+
+    def test_short_uds_tempdir_long_tmpdir_and_sun_path_limits(self) -> None:
+        prev_tempdir = tempfile.tempdir
+        with tempfile.TemporaryDirectory(prefix="pf-u-t-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            short_base = base / "s"
+            short_base.mkdir()
+            pad_len = max(1, 90 - len(str(base)) - 1)
+            long_base = base / ("d" * pad_len)
+            long_base.mkdir()
+            assert len(os.fsencode(str(long_base))) >= 90
+
+            try:
+                # Short TMPDIR is respected as usual.
+                with mock.patch.dict(os.environ, {"TMPDIR": str(short_base)}):
+                    tempfile.tempdir = None
+                    with short_uds_tempdir(prefix="pf-u-", sock_names=("control.sock",)) as sock_dir:
+                        assert sock_dir.parent == short_base
+                        assert len(os.fsencode(str(sock_dir / "control.sock"))) <= MAX_UDS_PATH_BYTES
+
+                # Long (90+ char) TMPDIR falls back to /tmp strictly for UDS sockets so relay bind succeeds.
+                with mock.patch.dict(os.environ, {"TMPDIR": str(long_base)}):
+                    tempfile.tempdir = None
+                    with short_uds_tempdir(
+                        prefix="pf-u-",
+                        sock_names=("stripe.sock", "control.sock", "fault.sock"),
+                    ) as sock_dir:
+                        created_dir = sock_dir
+                        assert sock_dir.parent == Path("/tmp")
+                        sock_path = sock_dir / "control.sock"
+                        assert len(os.fsencode(str(sock_path))) <= MAX_UDS_PATH_BYTES
+                        relay = UdsToTcpRelay(sock_path, "127.0.0.1", 1).start()
+                        try:
+                            assert sock_path.exists()
+                        finally:
+                            relay.close()
+                    assert not created_dir.exists()
+            finally:
+                tempfile.tempdir = prev_tempdir
+
+            # Socket filename exceeding the conservative sun_path budget fails closed before bind().
+            too_long_name = "a" * 90 + ".sock"
+            _expect_raises(
+                SandboxValidationError,
+                lambda: short_uds_tempdir(prefix="pf-u-", sock_names=(too_long_name,)).__enter__(),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda: short_uds_tempdir(prefix="pf-u-", sock_names=()).__enter__(),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda: short_uds_tempdir(prefix="bad/prefix-", sock_names=("control.sock",)).__enter__(),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda: short_uds_tempdir(prefix="pf-u-", sock_names=("../escape.sock",)).__enter__(),
+            )
+
+            oversized_sock = base / ("x" * (MAX_UDS_PATH_BYTES + 1) + ".sock")
+            _expect_raises(SandboxValidationError, lambda: validate_uds_path(oversized_sock))
+            _expect_raises(SandboxValidationError, lambda: validate_uds_path(""))
+            _expect_raises(SandboxValidationError, lambda: validate_uds_path("/tmp/bad\x00.sock"))
+            # Multi-byte UTF-8 encoded length exceeds byte ceiling even when str length <= limit.
+            utf8_sock = "/" + ("é" * 52)
+            assert len(utf8_sock) <= MAX_UDS_PATH_BYTES
+            _expect_raises(SandboxValidationError, lambda: validate_uds_path(utf8_sock))
+
+            sentinel_path = base / ("z" * 110 + ".sock")
+            _expect_raises(
+                SandboxValidationError,
+                lambda: UdsToTcpRelay(sentinel_path, "127.0.0.1", 1).start(),
+            )
+            _expect_raises(
+                SandboxValidationError,
+                lambda: ApiEgressProxy(
+                    ("https://api.example.invalid:443",),
+                    unix_socket_path=sentinel_path,
+                ).start(),
+            )
+            with mock.patch("engine.sandbox.isolated_verifier.shutil.which", return_value=None):
+                _expect_raises(
+                    SandboxValidationError,
+                    lambda: _managed_uds_relays(
+                        mappings=((sentinel_path, "127.0.0.1", 1, None),),
+                        ctl_dir=base / "ctl",
+                        selinux_enforcing=True,
+                    ).__enter__(),
+                )
+
+    def test_short_uds_tempdir_exact_boundaries_and_colon_fallback(self) -> None:
+        prev_tempdir = tempfile.tempdir
+        assert MAX_UDS_PATH_BYTES == 103
+        exact_ok = "/" + ("a" * (MAX_UDS_PATH_BYTES - 1))
+        exact_too_long = "/" + ("a" * MAX_UDS_PATH_BYTES)
+        assert validate_uds_path(exact_ok) == Path(exact_ok)
+        _expect_raises(SandboxValidationError, lambda: validate_uds_path(exact_too_long))
+
+        for bad_name in ("", ".", "..", "a/b.sock", r"a\b.sock", "a:b.sock", "a\x00b.sock"):
+            _expect_raises(
+                SandboxValidationError,
+                lambda n=bad_name: short_uds_tempdir(prefix="pf-u-", sock_names=(n,)).__enter__(),
+            )
+        for bad_prefix in ("a/b", r"a\b", "a:b", "a\x00b"):
+            _expect_raises(
+                SandboxValidationError,
+                lambda p=bad_prefix: short_uds_tempdir(prefix=p, sock_names=("control.sock",)).__enter__(),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="pf-b-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            sock_name = "control.sock"
+            # Compute prefix lengths so base/<prefix><8-char-rand>/control.sock is exactly 103 vs 104 bytes.
+            overhead = len(os.fsencode(str(base))) + 1 + 8 + 1 + len(os.fsencode(sock_name))
+            fit_prefix = "p" * (MAX_UDS_PATH_BYTES - overhead)
+            over_prefix = fit_prefix + "q"
+            colon_dir = base / "a:b"
+            colon_dir.mkdir()
+            try:
+                with mock.patch.dict(os.environ, {"TMPDIR": str(base)}):
+                    tempfile.tempdir = None
+                    with short_uds_tempdir(prefix=fit_prefix, sock_names=(sock_name,)) as d_fit:
+                        assert d_fit.parent == base
+                    with short_uds_tempdir(prefix=over_prefix, sock_names=(sock_name,)) as d_over:
+                        assert d_over.parent == Path("/tmp")
+                with mock.patch.dict(os.environ, {"TMPDIR": str(colon_dir)}):
+                    tempfile.tempdir = None
+                    with short_uds_tempdir(prefix="pf-u-", sock_names=(sock_name,)) as d_colon:
+                        assert d_colon.parent == Path("/tmp")
+            finally:
+                tempfile.tempdir = prev_tempdir
+
+    def test_uds_rejected_start_preserves_sentinel_and_closes_partial_relays(self) -> None:
+        prev_tempdir = tempfile.tempdir
+        prev_umask = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pf-own-", dir="/tmp") as base_raw:
+                base = Path(base_raw)
+                sentinel_dir = base / ("s" * 105)
+                sentinel_dir.mkdir()
+                sentinel_path = sentinel_dir / "keep.sock"
+                sentinel_path.write_text("sentinel", encoding="utf-8")
+                audit_log = base / "unused-audit.jsonl"
+
+                relay = UdsToTcpRelay(sentinel_path, "127.0.0.1", 1)
+                _expect_raises(SandboxValidationError, relay.start)
+                relay.close()
+                assert sentinel_path.read_text(encoding="utf-8") == "sentinel"
+
+                proxy = ApiEgressProxy(
+                    ("https://api.example.invalid:443",),
+                    unix_socket_path=sentinel_path,
+                    audit_log_path=audit_log,
+                )
+                _expect_raises(SandboxValidationError, proxy.start)
+                proxy.close()
+                assert sentinel_path.read_text(encoding="utf-8") == "sentinel"
+                assert not audit_log.exists()
+
+                pad_len = max(1, 90 - len(str(base)) - 1)
+                long_base = base / ("d" * pad_len)
+                long_base.mkdir()
+                with mock.patch.dict(os.environ, {"TMPDIR": str(long_base)}):
+                    tempfile.tempdir = None
+                    with _managed_uds_relays_in_tempdir(
+                        endpoints=(("control.sock", "127.0.0.1", 1, None),),
+                        ctl_dir=base / "ctl",
+                        selinux_enforcing=False,
+                    ) as sock_dir:
+                        created = sock_dir
+                        assert sock_dir.parent == Path("/tmp")
+                        assert stat.S_IMODE(sock_dir.stat().st_mode) == 0o755
+                        assert (sock_dir / "control.sock").exists()
+                    assert not created.exists()
+
+                first_sock = base / "r1.sock"
+                second_sock = base / "r2.sock"
+                orig_start = UdsToTcpRelay.start
+
+                def _fail_second(self_relay: UdsToTcpRelay) -> UdsToTcpRelay:
+                    if self_relay._sock_path == second_sock:
+                        raise OSError("simulated second bind failure")
+                    return orig_start(self_relay)
+
+                with mock.patch.object(UdsToTcpRelay, "start", autospec=True, side_effect=_fail_second):
+                    _expect_raises(
+                        OSError,
+                        lambda: _managed_uds_relays(
+                            mappings=(
+                                (first_sock, "127.0.0.1", 1, None),
+                                (second_sock, "127.0.0.1", 2, None),
+                            ),
+                            ctl_dir=base / "ctl2",
+                            selinux_enforcing=False,
+                        ).__enter__(),
+                    )
+                assert not first_sock.exists()
+        finally:
+            os.umask(prev_umask)
+            tempfile.tempdir = prev_tempdir
+
+    def test_relay_mappings_json_round_trips_equals_and_colons(self) -> None:
+        raw_mappings = (
+            (Path("/tmp/a=b:c/control.sock"), "127.0.0.1", 8080, "/v1/charges"),
+            (Path("/tmp/x=y/fault.sock"), "::1", 9090, None),
+        )
+        encoded = _serialize_relay_mappings_json(raw_mappings)
+        assert _parse_relay_mappings_json(encoded) == list(raw_mappings)
+
+        for bad_payload in (
+            "not-json",
+            "[]",
+            '[{"sock":"/tmp/a.sock","sock":"/tmp/b.sock","host":"127.0.0.1","port":80,"allow_path":null}]',
+            json.dumps([{"sock": "/tmp/a.sock", "host": "127.0.0.1", "port": True, "allow_path": None}]),
+            json.dumps([{"sock": "/tmp/a.sock", "host": "127.0.0.1", "port": 80, "allow_path": "relative"}]),
+            json.dumps([{"sock": "/tmp/" + "z" * 110, "host": "127.0.0.1", "port": 80, "allow_path": None}]),
+            json.dumps([{"sock": "/tmp/a.sock", "host": "127.0.0.1", "port": 80}]),
+        ):
+            _expect_raises(ValueError, lambda p=bad_payload: _parse_relay_mappings_json(p))
+
+    def test_valid_length_unowned_paths_and_selinux_cleanup_survive(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pf-keep-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            reg_file = base / "existing.sock"
+            reg_file.write_text("regular", encoding="utf-8")
+            target_file = base / "target.txt"
+            target_file.write_text("target", encoding="utf-8")
+            sym_path = base / "link.sock"
+            sym_path.symlink_to(target_file)
+            dangling_sym = base / "dangling.sock"
+            dangling_sym.symlink_to(base / "missing-target")
+            audit_log = base / "unused.jsonl"
+
+            for candidate in (reg_file, sym_path, dangling_sym):
+                relay = UdsToTcpRelay(candidate, "127.0.0.1", 1)
+                _expect_raises(SandboxValidationError, relay.start)
+                relay.close()
+                proxy = ApiEgressProxy(
+                    ("https://api.example.invalid:443",),
+                    unix_socket_path=candidate,
+                    audit_log_path=audit_log,
+                )
+                _expect_raises(SandboxValidationError, proxy.start)
+                proxy.close()
+
+            assert reg_file.read_text(encoding="utf-8") == "regular"
+            assert sym_path.is_symlink()
+            assert target_file.read_text(encoding="utf-8") == "target"
+            assert dangling_sym.is_symlink()
+            assert not audit_log.exists()
+
+            fake_runcon = base / "fake-runcon"
+            fake_runcon.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_runcon.chmod(0o755)
+            with mock.patch("engine.sandbox.isolated_verifier.shutil.which", return_value=str(fake_runcon)):
+                _expect_raises(
+                    SandboxError,
+                    lambda: _managed_uds_relays(
+                        mappings=(
+                            (reg_file, "127.0.0.1", 1, None),
+                            (sym_path, "127.0.0.1", 1, None),
+                            (dangling_sym, "127.0.0.1", 1, None),
+                        ),
+                        ctl_dir=base / "ctl",
+                        selinux_enforcing=True,
+                    ).__enter__(),
+                )
+            assert reg_file.read_text(encoding="utf-8") == "regular"
+            assert sym_path.is_symlink()
+            assert target_file.read_text(encoding="utf-8") == "target"
+            assert dangling_sym.is_symlink()
+
+    def test_thread_start_failure_cleans_up_sockets_and_audit_fd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pf-thr-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            relay_sock = base / "relay.sock"
+            proxy_sock = base / "proxy.sock"
+            audit_log = base / "audit.jsonl"
+            real_socket = socket.socket
+            created_socks: list[socket.socket] = []
+
+            def _track_socket(*args: Any, **kwargs: Any) -> socket.socket:
+                sock = real_socket(*args, **kwargs)
+                created_socks.append(sock)
+                return sock
+
+            relay = UdsToTcpRelay(relay_sock, "127.0.0.1", 1)
+            with (
+                mock.patch("engine.sandbox.isolated_verifier.socket.socket", side_effect=_track_socket),
+                mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")),
+            ):
+                _expect_raises(RuntimeError, relay.start)
+            assert not relay_sock.exists()
+            assert relay._srv is None
+            assert relay._accept_thread is None
+            assert created_socks
+            assert created_socks[-1].fileno() == -1
+            # Unstarted thread (ident is None) must be skipped cleanly in close().
+            relay._accept_thread = threading.Thread(target=lambda: None)
+            relay._workers.append(threading.Thread(target=lambda: None))
+            relay.close()
+
+            proxy = ApiEgressProxy(
+                ("https://api.example.invalid:443",),
+                unix_socket_path=proxy_sock,
+                audit_log_path=audit_log,
+            )
+            opened_fhs: list[Any] = []
+            real_open = Path.open
+
+            def _track_open(self_p: Path, *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(self_p, *args, **kwargs)
+                if self_p == audit_log:
+                    opened_fhs.append(fh)
+                return fh
+
+            with (
+                mock.patch("engine.coding_sandbox.socket.socket", side_effect=_track_socket),
+                mock.patch.object(Path, "open", autospec=True, side_effect=_track_open),
+                mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")),
+            ):
+                _expect_raises(RuntimeError, proxy.start)
+            assert not proxy_sock.exists()
+            assert proxy._server_sock is None
+            assert proxy._audit_fh is None
+            assert proxy._accept_thread is None
+            assert created_socks[-1].fileno() == -1
+            assert opened_fhs
+            assert opened_fhs[-1].closed is True
+            proxy._accept_thread = threading.Thread(target=lambda: None)
+            proxy._worker_threads.append(threading.Thread(target=lambda: None))
+            proxy.close()
+
+    def test_partial_relay_startup_closes_started_relays(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pf-part-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            first_sock = base / "r1.sock"
+            second_sock = base / "r2.sock"
+            real_thread_start = threading.Thread.start
+            starts = 0
+
+            def _fail_second_thread(self_t: threading.Thread) -> None:
+                nonlocal starts
+                starts += 1
+                if starts == 2:
+                    raise RuntimeError("second thread failed")
+                real_thread_start(self_t)
+
+            with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=_fail_second_thread):
+                _expect_raises(
+                    RuntimeError,
+                    lambda: _managed_uds_relays(
+                        mappings=(
+                            (first_sock, "127.0.0.1", 1, None),
+                            (second_sock, "127.0.0.1", 2, None),
+                        ),
+                        ctl_dir=base / "ctl",
+                        selinux_enforcing=False,
+                    ).__enter__(),
+                )
+            assert not first_sock.exists()
+            assert not second_sock.exists()
+
+    def test_oci_mount_tempdir_colon_fallback_and_single_owner_cleanup(self) -> None:
+        prev_tempdir = tempfile.tempdir
+        with tempfile.TemporaryDirectory(prefix="pf-col-", dir="/tmp") as base_raw:
+            colon_dir = Path(base_raw) / "a:b"
+            colon_dir.mkdir()
+            try:
+                with mock.patch.dict(os.environ, {"TMPDIR": str(colon_dir)}):
+                    tempfile.tempdir = None
+                    for prefix in (
+                        "pr-iso-",
+                        "pr2-iso-",
+                        "pr3-iso-",
+                        "pr4-iso-",
+                        "p5i-",
+                        "pr6-iso-",
+                        "proofrig-iso-spec-",
+                        "proofrig-stage-",
+                        "proofrig-utest-stage-",
+                        "proofrig-ml-stage-",
+                        "proofrig-eval-pr01-t1-",
+                    ):
+                        with oci_mount_tempdir(prefix=prefix, manage_cleanup=False) as tmp_root:
+                            assert tmp_root.parent == Path("/tmp")
+                            assert ":" not in str(tmp_root)
+                            work_dir = tmp_root / "w"
+                            data_dir = tmp_root / "d"
+                            bridge_dir = tmp_root / "b"
+                            with short_uds_tempdir(prefix="pf-u-", sock_names=("control.sock",)) as sock_dir:
+                                arg_lists = (
+                                    build_isolated_pr01_container_args(
+                                        "/usr/bin/podman",
+                                        container_name="c-col",
+                                        work_dir=work_dir,
+                                        data_dir=data_dir,
+                                        sock_dir=sock_dir,
+                                        image=DEFAULT_IMAGE,
+                                        config=SandboxConfig(),
+                                        selinux_enforcing=True,
+                                        pool_max_size=4,
+                                        pool_acquire_timeout_sec=0.25,
+                                        stripe_timeout_sec=4.0,
+                                    ),
+                                    build_isolated_spec_container_args(
+                                        "/usr/bin/podman",
+                                        container_name="c-spec",
+                                        stage_dir=work_dir,
+                                        image=DEFAULT_IMAGE,
+                                        config=SandboxConfig(),
+                                        selinux_enforcing=True,
+                                    ),
+                                    _build_container_args(
+                                        "/usr/bin/podman",
+                                        container_name="c-in",
+                                        stage_dir=work_dir,
+                                        image=DEFAULT_IMAGE,
+                                        config=SandboxConfig(),
+                                        selinux_enforcing=True,
+                                    ),
+                                    _build_base_container_args(
+                                        "/usr/bin/podman",
+                                        container_name="c-ut",
+                                        stage_dir=work_dir,
+                                        image=DEFAULT_IMAGE,
+                                        config=SandboxConfig(),
+                                        selinux_enforcing=True,
+                                    ),
+                                    build_multilingual_container_args(
+                                        "/usr/bin/podman",
+                                        container_name="c-ml",
+                                        stage_dir=work_dir,
+                                        image=DEFAULT_IMAGE,
+                                        config=MultilingualSuiteConfig(
+                                            ecosystem="posix",
+                                            image=DEFAULT_IMAGE,
+                                            command=("true",),
+                                        ),
+                                        selinux_enforcing=True,
+                                        run_id=None,
+                                        workdir="/work",
+                                        validated_env={},
+                                    ),
+                                    _build_coding_container_args(
+                                        "podman",
+                                        "/usr/bin/podman",
+                                        container_name="c-code",
+                                        workspace=work_dir,
+                                        meta_dir=data_dir,
+                                        sock_dir=sock_dir,
+                                        bridge_dir=bridge_dir,
+                                        image=DEFAULT_IMAGE,
+                                        sandbox_config=SandboxConfig(),
+                                        selinux_enforcing=True,
+                                        run_id=None,
+                                        container_env={},
+                                        inner_argv=("python3", "-c", "pass"),
+                                    ),
+                                )
+                                for argv in arg_lists:
+                                    for idx, tok in enumerate(argv):
+                                        if tok == "-v":
+                                            assert len(argv[idx + 1].split(":")) == 3, argv[idx + 1]
+                            shutil.rmtree(tmp_root)
+
+                # manage_cleanup=False leaves teardown solely to the caller so leftovers cannot mask a grade.
+                created_leftover: list[Path] = []
+                with (
+                    mock.patch("engine.sandbox.isolated_verifier._safe_rmtree") as mock_safe,
+                    mock.patch("engine.sandbox.isolated_verifier.detect_runtime", return_value=("podman", "pm")),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._resolve_pinned_image_or_error",
+                        return_value=("sha256:" + "a" * 64, None),
+                    ),
+                    mock.patch("engine.sandbox.isolated_verifier.stage_isolated_pr02_fix_bundle"),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._run_pr02_schedule_isolated",
+                        side_effect=lambda **kw: (
+                            created_leftover.append(kw["tmp_root"]),
+                            (kw["tmp_root"] / "locked").mkdir(mode=0o555, exist_ok=True),
+                            mock.Mock(
+                                timed_out=False,
+                                cancelled=False,
+                                error="clean-error",
+                                image_missing=False,
+                                telemetry=None,
+                                stderr_tail="",
+                                stderr_truncated=False,
+                                cleanup_failed=False,
+                                exit_code=0,
+                                implementation="s",
+                                invariants={},
+                                passed=False,
+                                containers=(),
+                            ),
+                        )[2],
+                    ),
+                ):
+                    res = Pr02OutOfContainerFixVerifier().grade_fix("class BatchScheduler:\n    pass\n")
+                assert res.ok is False
+                assert res.error == "clean-error"
+                assert mock_safe.call_count == 1
+                assert len(created_leftover) == 1
+                locked = created_leftover[0] / "locked"
+                try:
+                    assert locked.is_dir()
+                finally:
+                    locked.chmod(0o755)
+                    shutil.rmtree(created_leftover[0])
+            finally:
+                tempfile.tempdir = prev_tempdir
+
+    @staticmethod
+    def _make_mock_private_provider(sid: str) -> PrivateIsolatedScenarioProvider:
+        spec = OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS["pr01"].__class__(
+            scenario=cast(Any, sid),
+            protocol_version=f"mock-{sid}/v1",
+            implemented=True,
+            guest_entry_file="entry.py",
+            transport="host-spc-t-uds",
+            guest_mounts=("/work:ro,Z",),
+            host_owned_components=("mock-host",),
+            crash_restart_strategy="mock",
+        )
+        return PrivateIsolatedScenarioProvider(
+            scenario=cast(Any, sid),
+            protocol_spec=spec,
+            collect_spec_observations=lambda: (),
+            grade_fix=lambda _src, _cfg: SandboxGradeResult(
+                scenario=cast(Any, sid),
+                submission_kind="fix",
+                runtime="mock",
+                image=DEFAULT_IMAGE,
+                container_name="mock",
+                ok=True,
+                passed=True,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=1.0,
+            ),
+        )
+
+    @staticmethod
+    def _stage_fake_private_engine(root: Path, pkg_names: tuple[str, ...]) -> Path:
+        fake_engine = root / "engine"
+        fake_sandbox = fake_engine / "sandbox"
+        fake_sandbox.mkdir(parents=True)
+        for pkg in pkg_names:
+            pkg_dir = fake_engine / pkg
+            pkg_dir.mkdir()
+            (pkg_dir / "isolated_verifier.py").write_text("", encoding="utf-8")
+        return fake_sandbox
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _isolated_private_discovery_state() -> Any:
+        prev_done = _PRIVATE_DISCOVERY_STATE["done"]
+        prev_providers = dict(_PRIVATE_SCENARIO_PROVIDERS)
+        prev_specs = dict(OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS)
+        try:
+            yield
+        finally:
+            _PRIVATE_DISCOVERY_STATE["done"] = prev_done
+            _PRIVATE_SCENARIO_PROVIDERS.clear()
+            _PRIVATE_SCENARIO_PROVIDERS.update(prev_providers)
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.clear()
+            OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.update(prev_specs)
+
+    def test_discover_private_verifiers_retries_after_failure_without_partial_state(self) -> None:
+        provider_98 = self._make_mock_private_provider("pr98")
+        provider_99 = self._make_mock_private_provider("pr99")
+        fake_mod_98 = mock.Mock(PRIVATE_ISOLATED_SCENARIO=provider_98)
+        fake_mod_99 = mock.Mock(PRIVATE_ISOLATED_SCENARIO=provider_99)
+
+        with (
+            self._isolated_private_discovery_state(),
+            tempfile.TemporaryDirectory(prefix="pf-disc-") as tmp,
+        ):
+            fake_sandbox = self._stage_fake_private_engine(Path(tmp), ("pr98_alpha", "pr99_beta"))
+            _PRIVATE_DISCOVERY_STATE["done"] = False
+            _PRIVATE_SCENARIO_PROVIDERS.clear()
+            for sid in ("pr98", "pr99"):
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop(cast(Any, sid), None)
+
+            def _fail_second(name: str) -> Any:
+                if name == "engine.pr98_alpha.isolated_verifier":
+                    return fake_mod_98
+                raise RuntimeError("transient import failure")
+
+            with (
+                mock.patch("engine.sandbox.isolated_verifier._sandbox_dir", return_value=fake_sandbox),
+                mock.patch("engine.sandbox.isolated_verifier.importlib.import_module", side_effect=_fail_second),
+            ):
+                _expect_raises(RuntimeError, _discover_private_verifiers)
+                assert _PRIVATE_DISCOVERY_STATE["done"] is False
+                assert cast(Any, "pr98") not in _PRIVATE_SCENARIO_PROVIDERS
+                assert cast(Any, "pr98") not in OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS
+
+            modules = {
+                "engine.pr98_alpha.isolated_verifier": fake_mod_98,
+                "engine.pr99_beta.isolated_verifier": fake_mod_99,
+            }
+            with (
+                mock.patch("engine.sandbox.isolated_verifier._sandbox_dir", return_value=fake_sandbox),
+                mock.patch(
+                    "engine.sandbox.isolated_verifier.importlib.import_module",
+                    side_effect=modules.__getitem__,
+                ),
+            ):
+                _discover_private_verifiers()
+
+            assert _PRIVATE_DISCOVERY_STATE["done"] is True
+            assert _PRIVATE_SCENARIO_PROVIDERS[cast(Any, "pr98")] == provider_98
+            assert _PRIVATE_SCENARIO_PROVIDERS[cast(Any, "pr99")] == provider_99
+            assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[cast(Any, "pr98")] == provider_98.protocol_spec
+            assert OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[cast(Any, "pr99")] == provider_99.protocol_spec
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _mounted_fake_engine_path(fake_engine: Path, pkg_names: tuple[str, ...]) -> Any:
+        prev_path = list(engine_pkg.__path__)
+        engine_pkg.__path__.append(str(fake_engine))
+        importlib.invalidate_caches()
+        try:
+            yield
+        finally:
+            engine_pkg.__path__[:] = prev_path
+            for pkg in pkg_names:
+                for key in list(sys.modules):
+                    if key == f"engine.{pkg}" or key.startswith(f"engine.{pkg}."):
+                        sys.modules.pop(key, None)
+
+    def test_discover_private_verifiers_real_modules_retry_preserves_cached_registration(self) -> None:
+        with (
+            self._isolated_private_discovery_state(),
+            tempfile.TemporaryDirectory(prefix="pf-disc-real-") as tmp,
+        ):
+            fake_engine = Path(tmp) / "engine"
+            fake_sandbox = self._stage_fake_private_engine(Path(tmp), ("pr98_alpha", "pr99_beta"))
+            fail_flag = Path(tmp) / "fail_pr99"
+            fail_flag.write_text("1", encoding="utf-8")
+            (fake_engine / "pr98_alpha" / "isolated_verifier.py").write_text(
+                "from engine.sandbox.isolated_verifier import (\n"
+                "    FixProtocolSpec, PrivateIsolatedScenarioProvider, register_private_isolated_scenario,\n"
+                ")\n"
+                "from engine.sandbox.runtime import DEFAULT_IMAGE, SandboxGradeResult\n"
+                "SPEC = FixProtocolSpec(\n"
+                "    scenario='pr98', protocol_version='m98/v1', implemented=True,\n"
+                "    guest_entry_file='e.py', transport='t', guest_mounts=('/w:ro',),\n"
+                "    host_owned_components=('h',), crash_restart_strategy='m',\n"
+                ")\n"
+                "PROVIDER = PrivateIsolatedScenarioProvider(\n"
+                "    scenario='pr98', protocol_spec=SPEC, collect_spec_observations=lambda: (),\n"
+                "    grade_fix=lambda _s, _c: SandboxGradeResult(\n"
+                "        scenario='pr98', submission_kind='fix', runtime='m', image=DEFAULT_IMAGE,\n"
+                "        container_name='m', ok=True, passed=True, timed_out=False, exit_code=0, wall_time_ms=1.0,\n"
+                "    ),\n"
+                ")\n"
+                "register_private_isolated_scenario(PROVIDER)\n",
+                encoding="utf-8",
+            )
+            (fake_engine / "pr99_beta" / "isolated_verifier.py").write_text(
+                f"from pathlib import Path\n"
+                f"if Path({str(fail_flag)!r}).exists():\n"
+                "    raise RuntimeError('transient import failure')\n"
+                "from engine.sandbox.isolated_verifier import FixProtocolSpec, PrivateIsolatedScenarioProvider\n"
+                "from engine.sandbox.runtime import DEFAULT_IMAGE, SandboxGradeResult\n"
+                "SPEC = FixProtocolSpec(\n"
+                "    scenario='pr99', protocol_version='m99/v1', implemented=True,\n"
+                "    guest_entry_file='e.py', transport='t', guest_mounts=('/w:ro',),\n"
+                "    host_owned_components=('h',), crash_restart_strategy='m',\n"
+                ")\n"
+                "PRIVATE_ISOLATED_SCENARIO = PrivateIsolatedScenarioProvider(\n"
+                "    scenario='pr99', protocol_spec=SPEC, collect_spec_observations=lambda: (),\n"
+                "    grade_fix=lambda _s, _c: SandboxGradeResult(\n"
+                "        scenario='pr99', submission_kind='fix', runtime='m', image=DEFAULT_IMAGE,\n"
+                "        container_name='m', ok=True, passed=True, timed_out=False, exit_code=0, wall_time_ms=1.0,\n"
+                "    ),\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            _PRIVATE_DISCOVERY_STATE["done"] = False
+            _PRIVATE_SCENARIO_PROVIDERS.clear()
+            for sid in ("pr98", "pr99"):
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop(cast(Any, sid), None)
+
+            with (
+                self._mounted_fake_engine_path(fake_engine, ("pr98_alpha", "pr99_beta")),
+                mock.patch("engine.sandbox.isolated_verifier._sandbox_dir", return_value=fake_sandbox),
+            ):
+                _expect_raises(RuntimeError, _discover_private_verifiers)
+                assert _PRIVATE_DISCOVERY_STATE["done"] is False
+                # Real module pr98_alpha is cached in sys.modules, so its registration must survive retry.
+                assert "engine.pr98_alpha.isolated_verifier" in sys.modules
+                assert cast(Any, "pr98") in _PRIVATE_SCENARIO_PROVIDERS
+                assert cast(Any, "pr99") not in _PRIVATE_SCENARIO_PROVIDERS
+
+                fail_flag.unlink()
+                _discover_private_verifiers()
+                assert _PRIVATE_DISCOVERY_STATE["done"] is True
+                assert cast(Any, "pr98") in _PRIVATE_SCENARIO_PROVIDERS
+                assert cast(Any, "pr99") in _PRIVATE_SCENARIO_PROVIDERS
+
+    def test_discover_private_verifiers_concurrent_import_time_registration_no_deadlock(self) -> None:
+        with (
+            self._isolated_private_discovery_state(),
+            tempfile.TemporaryDirectory(prefix="pf-disc-deadlock-") as tmp,
+        ):
+            fake_engine = Path(tmp) / "engine"
+            fake_sandbox = self._stage_fake_private_engine(Path(tmp), ("pr98_alpha",))
+            (fake_engine / "pr99_beta").mkdir()
+            t1_in_import = threading.Event()
+            t2_registered = threading.Event()
+            sync_mod_name = "_proofrig_test_disc_sync"
+            sync_mod = cast(Any, type(sys)(sync_mod_name))
+            sync_mod.t1_in_import = t1_in_import
+            sync_mod.t2_registered = t2_registered
+            sys.modules[sync_mod_name] = sync_mod
+            try:
+                (fake_engine / "pr98_alpha" / "isolated_verifier.py").write_text(
+                    f"import {sync_mod_name} as _s\n"
+                    "_s.t1_in_import.set()\n"
+                    "if not _s.t2_registered.wait(timeout=5.0):\n"
+                    "    raise RuntimeError('deadlock waiting for thread 2 registration')\n"
+                    "from engine.sandbox.isolated_verifier import FixProtocolSpec, PrivateIsolatedScenarioProvider\n"
+                    "from engine.sandbox.runtime import DEFAULT_IMAGE, SandboxGradeResult\n"
+                    "SPEC = FixProtocolSpec(\n"
+                    "    scenario='pr98', protocol_version='m98/v1', implemented=True,\n"
+                    "    guest_entry_file='e.py', transport='t', guest_mounts=('/w:ro',),\n"
+                    "    host_owned_components=('h',), crash_restart_strategy='m',\n"
+                    ")\n"
+                    "PRIVATE_ISOLATED_SCENARIO = PrivateIsolatedScenarioProvider(\n"
+                    "    scenario='pr98', protocol_spec=SPEC, collect_spec_observations=lambda: (),\n"
+                    "    grade_fix=lambda _s, _c: SandboxGradeResult(\n"
+                    "        scenario='pr98', submission_kind='fix', runtime='m', image=DEFAULT_IMAGE,\n"
+                    "        container_name='m', ok=True, passed=True, timed_out=False,\n"
+                    "        exit_code=0, wall_time_ms=1.0,\n"
+                    "    ),\n"
+                    ")\n",
+                    encoding="utf-8",
+                )
+                (fake_engine / "pr99_beta" / "isolated_verifier.py").write_text(
+                    "from engine.sandbox.isolated_verifier import (\n"
+                    "    FixProtocolSpec, PrivateIsolatedScenarioProvider, register_private_isolated_scenario,\n"
+                    ")\n"
+                    "from engine.sandbox.runtime import DEFAULT_IMAGE, SandboxGradeResult\n"
+                    "SPEC = FixProtocolSpec(\n"
+                    "    scenario='pr99', protocol_version='m99/v1', implemented=True,\n"
+                    "    guest_entry_file='e.py', transport='t', guest_mounts=('/w:ro',),\n"
+                    "    host_owned_components=('h',), crash_restart_strategy='m',\n"
+                    ")\n"
+                    "PROVIDER = PrivateIsolatedScenarioProvider(\n"
+                    "    scenario='pr99', protocol_spec=SPEC, collect_spec_observations=lambda: (),\n"
+                    "    grade_fix=lambda _s, _c: SandboxGradeResult(\n"
+                    "        scenario='pr99', submission_kind='fix', runtime='m', image=DEFAULT_IMAGE,\n"
+                    "        container_name='m', ok=True, passed=True, timed_out=False,\n"
+                    "        exit_code=0, wall_time_ms=1.0,\n"
+                    "    ),\n"
+                    ")\n"
+                    "register_private_isolated_scenario(PROVIDER)\n",
+                    encoding="utf-8",
+                )
+                _PRIVATE_DISCOVERY_STATE["done"] = False
+                _PRIVATE_SCENARIO_PROVIDERS.clear()
+                for sid in ("pr98", "pr99"):
+                    OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS.pop(cast(Any, sid), None)
+                errors: list[BaseException] = []
+
+                def _t1_discover() -> None:
+                    try:
+                        _discover_private_verifiers()
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                def _t2_register() -> None:
+                    try:
+                        assert t1_in_import.wait(timeout=5.0)
+                        importlib.import_module("engine.pr99_beta.isolated_verifier")
+                        t2_registered.set()
+                    except BaseException as exc:
+                        errors.append(exc)
+                        t2_registered.set()
+
+                with (
+                    self._mounted_fake_engine_path(fake_engine, ("pr98_alpha", "pr99_beta")),
+                    mock.patch("engine.sandbox.isolated_verifier._sandbox_dir", return_value=fake_sandbox),
+                ):
+                    t1 = threading.Thread(target=_t1_discover)
+                    t2 = threading.Thread(target=_t2_register)
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=5.0)
+                    t2.join(timeout=5.0)
+
+                assert not errors, errors
+                assert _PRIVATE_DISCOVERY_STATE["done"] is True
+                assert cast(Any, "pr98") in _PRIVATE_SCENARIO_PROVIDERS
+                assert cast(Any, "pr99") in _PRIVATE_SCENARIO_PROVIDERS
+            finally:
+                sys.modules.pop(sync_mod_name, None)
 
 
 class IsolatedVerifierContainerE2ETests(unittest.TestCase):

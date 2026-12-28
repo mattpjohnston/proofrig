@@ -1102,7 +1102,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             assert blocked_evs[0]["host"] == "example.com"
             assert not sock_path.exists()
 
-    def test_round1_adapter_accounting_and_sigterm_regressions(self) -> None:
+    def test_adapter_token_accounting_missing_usage_and_stream_json_events(self) -> None:
         # H4: Anthropic uncached input_tokens + cache_creation_input_tokens, Gemini thoughtsTokenCount.
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
@@ -1182,7 +1182,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             assert res.tool_calls == 1
             assert res.cost_usd == Decimal("0.050000"), res.cost_usd
 
-    def test_round1_stream_background_exit_and_sigterm_teardown(self) -> None:
+    def test_stream_json_background_child_exit_and_sigterm_grandchild_teardown(self) -> None:
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
             cached_input_per_million_usd=Decimal("0.30"),
@@ -1275,7 +1275,7 @@ class Release1PreflightFastTests(unittest.TestCase):
                 if aproc.stderr is not None:
                     aproc.stderr.close()
 
-    def test_round1_secrets_egress_timeout_and_transcript_regressions(self) -> None:
+    def test_adapter_secret_scrubbing_output_caps_connect_block_and_timeout_code(self) -> None:
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
             cached_input_per_million_usd=Decimal("0.30"),
@@ -1391,7 +1391,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             assert recs[1]["primary_code"] == "A7", recs[1]
             assert len(list(tr_dir.glob("*.jsonl"))) == 2
 
-    def test_round1_proxy_smuggling_env_and_transcript_dir_regressions(self) -> None:
+    def test_proxy_smuggling_encoded_traversal_env_passthrough_and_transcript_dir_required(self) -> None:
         # M2: https path prefix rejected fail-closed.
         _expect_raises(SandboxValidationError, lambda: parse_allowed_endpoint("https://api.example.com/v1"))
 
@@ -1465,7 +1465,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             ),
         )
 
-    def test_round2_dedup_result_turn_cap_surrogate_and_audit_u0085(self) -> None:
+    def test_stream_dedup_exact_turn_cap_u0085_audit_surrogates_and_output_tail(self) -> None:
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
             cached_input_per_million_usd=Decimal("0.30"),
@@ -1545,7 +1545,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             assert flood["stdout"].endswith("TAIL_END\n")
             assert len(flood["stdout"]) <= 16 * 1024
 
-    def test_round2_sigterm_http_errors_and_relative_transcript_dir(self) -> None:
+    def test_minimal_agent_incomplete_read_malformed_json_and_sigterm_receipt(self) -> None:
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
             cached_input_per_million_usd=Decimal("0.30"),
@@ -1659,7 +1659,7 @@ class Release1PreflightFastTests(unittest.TestCase):
                     if proc.stderr is not None:
                         proc.stderr.close()
 
-    def test_round2_relative_transcript_dir(self) -> None:
+    def test_eval_runner_resolves_relative_transcript_dir_to_absolute_path(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-r2-rel-") as tmp:
             root = Path(tmp)
             # #3: relative --transcript-dir resolves properly even when agent cwd is trial workspace.
@@ -1698,7 +1698,7 @@ class Release1PreflightFastTests(unittest.TestCase):
             assert Path(recs[0]["transcript_path"]).is_file()
             assert recs[0]["primary_code"] != "H2", recs[0]
 
-    def test_round3_truncated_args_surrogate_turn2_incompleteread_cost_gbp_and_empty_cmd(self) -> None:
+    def test_truncated_tool_args_gbp_reconcile_empty_cmd_surrogates_and_http_errors(self) -> None:
         pricing = ModelPricing(
             input_per_million_usd=Decimal("3.00"),
             cached_input_per_million_usd=Decimal("0.30"),

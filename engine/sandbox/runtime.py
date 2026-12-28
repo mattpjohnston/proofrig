@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -37,6 +37,10 @@ STDERR_TAIL_CHARS = 2000
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
+# Linux sun_path is 108 bytes and macOS/BSD is 104 bytes; reserve NUL within 104.
+MAX_UDS_PATH_BYTES = 103
+_TEMPFILE_RAND_NAME_LEN = 8
+_UDS_FALLBACK_DIR = "/tmp"
 SANDBOX_RUN_LABEL_KEY = "proofrig.run"
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
     "pr01": "pr01_checkout",
@@ -280,6 +284,101 @@ def available_isolated_scenarios() -> tuple[IsolatedScenarioId, ...]:
         found.append(sid)
         seen.add(sid)
     return tuple(cast(IsolatedScenarioId, sid) for sid in found)
+
+
+def validate_uds_path(sock_path: Path | str) -> Path:
+    """Fail closed before `bind()` if an AF_UNIX socket path exceeds the conservative `sun_path` budget."""
+    raw = os.fspath(sock_path)
+    if not raw or "\x00" in raw:
+        raise SandboxValidationError(f"Invalid AF_UNIX socket path: {raw!r}")
+    encoded_len = len(os.fsencode(raw))
+    if encoded_len > MAX_UDS_PATH_BYTES:
+        raise SandboxValidationError(
+            f"AF_UNIX socket path length ({encoded_len} bytes) exceeds conservative limit "
+            f"of {MAX_UDS_PATH_BYTES} bytes (104-byte sun_path budget including NUL): {raw!r}"
+        )
+    return Path(raw)
+
+
+def _uds_tempdir_fits(base_dir: str, prefix: str, max_sock_bytes: int) -> bool:
+    # tempfile appends an 8-char random suffix to prefix inside base_dir.
+    sample_dir = Path(base_dir) / f"{prefix}{'x' * _TEMPFILE_RAND_NAME_LEN}"
+    worst_case_bytes = len(os.fsencode(sample_dir)) + 1 + max_sock_bytes
+    return worst_case_bytes <= MAX_UDS_PATH_BYTES
+
+
+@contextlib.contextmanager
+def short_uds_tempdir(
+    prefix: str = "pf-u-",
+    *,
+    sock_names: Sequence[str] = ("control.sock",),
+) -> Generator[Path]:
+    """Create a temporary directory strictly for 0-byte AF_UNIX sockets within the `sun_path` budget.
+
+    Uses `tempfile.gettempdir()` (respecting `TMPDIR`) when the worst-case socket path fits within
+    `MAX_UDS_PATH_BYTES`; otherwise falls back to `/tmp` strictly for socket files. Raises
+    `SandboxValidationError` before yielding if even the `/tmp` socket path exceeds the budget.
+    """
+    if not sock_names:
+        raise SandboxValidationError("sock_names must be non-empty.")
+    if "\x00" in prefix or "/" in prefix or "\\" in prefix or ":" in prefix:
+        raise SandboxValidationError(f"Invalid UDS tempdir prefix: {prefix!r}")
+    max_sock_bytes = 0
+    for name in sock_names:
+        if not name or name in {".", ".."} or "\x00" in name or "/" in name or "\\" in name or ":" in name:
+            raise SandboxValidationError(f"Invalid AF_UNIX socket name: {name!r}")
+        max_sock_bytes = max(max_sock_bytes, len(os.fsencode(name)))
+
+    default_dir = tempfile.gettempdir()
+    # Reject ':' in the chosen dir because OCI `-v host:container` splits on ':'.
+    if ":" not in default_dir and _uds_tempdir_fits(default_dir, prefix, max_sock_bytes):
+        chosen_dir: str | None = None
+    elif ":" not in _UDS_FALLBACK_DIR and _uds_tempdir_fits(_UDS_FALLBACK_DIR, prefix, max_sock_bytes):
+        chosen_dir = _UDS_FALLBACK_DIR
+    else:
+        raise SandboxValidationError(
+            f"Cannot allocate AF_UNIX socket directory for prefix={prefix!r} and "
+            f"max socket name ({max_sock_bytes} bytes) within the {MAX_UDS_PATH_BYTES}-byte "
+            f"sun_path budget (checked TMPDIR={default_dir!r} and {_UDS_FALLBACK_DIR!r})."
+        )
+
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=chosen_dir) as tmp_raw:
+        tmp_path = Path(tmp_raw)
+        if ":" in str(tmp_path):
+            raise SandboxValidationError(f"AF_UNIX socket directory must not contain ':': {str(tmp_path)!r}")
+        for name in sock_names:
+            validate_uds_path(tmp_path / name)
+        yield tmp_path
+
+
+@contextlib.contextmanager
+def oci_mount_tempdir(prefix: str, *, manage_cleanup: bool = True) -> Generator[Path]:
+    """Create a colon-safe temporary directory for OCI `-v host:container` bind mounts.
+
+    Set `manage_cleanup=False` when the caller owns teardown (for example via `_safe_rmtree`).
+    """
+    if "\x00" in prefix or "/" in prefix or "\\" in prefix or ":" in prefix:
+        raise SandboxValidationError(f"Invalid OCI mount tempdir prefix: {prefix!r}")
+    default_dir = tempfile.gettempdir()
+    # Reject ':' in the chosen dir because OCI `-v host:container` splits on ':'.
+    if ":" not in default_dir:
+        chosen_dir: str | None = None
+    elif ":" not in _UDS_FALLBACK_DIR:
+        chosen_dir = _UDS_FALLBACK_DIR
+    else:
+        raise SandboxValidationError(
+            f"Cannot allocate colon-safe OCI mount directory (checked TMPDIR={default_dir!r} "
+            f"and {_UDS_FALLBACK_DIR!r})."
+        )
+    tmp_path = Path(tempfile.mkdtemp(prefix=prefix, dir=chosen_dir))
+    bad_colon = ":" in str(tmp_path)
+    try:
+        if bad_colon:
+            raise SandboxValidationError(f"OCI mount directory must not contain ':': {str(tmp_path)!r}")
+        yield tmp_path
+    finally:
+        if (manage_cleanup or bad_colon) and tmp_path.exists():
+            shutil.rmtree(tmp_path)
 
 
 def is_selinux_enforcing() -> bool:
@@ -1127,8 +1226,7 @@ def grade_submission_in_sandbox(
     container_name = f"proofrig-grade-{secrets.token_hex(8)}"
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="proofrig-stage-") as tmpdir:
-        stage_dir = Path(tmpdir)
+    with oci_mount_tempdir(prefix="proofrig-stage-") as stage_dir:
         _stage_bundle(
             stage_dir,
             scenario=scenario,
@@ -1336,8 +1434,7 @@ def run_starter_tests_in_sandbox(
     container_name = f"proofrig-utest-{secrets.token_hex(8)}"
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="proofrig-utest-stage-") as tmpdir:
-        stage_dir = Path(tmpdir)
+    with oci_mount_tempdir(prefix="proofrig-utest-stage-") as stage_dir:
         _copy_clean_starter_tree(clean_starter_dir, stage_dir)
         target_path = stage_dir / rel.name
         target_path.write_text(validated_source, encoding="utf-8")

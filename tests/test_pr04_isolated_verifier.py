@@ -1230,6 +1230,50 @@ class Pr04IsolatedVerifierContractTests(unittest.TestCase):
             finally:
                 state.close_store()
 
+    def test_store_server_clamps_negative_version_lag_in_write_unfenced(self) -> None:
+        sched = next(s for s in pr04_workload.schedules() if s.name == "withheld_partition_restart")
+        with tempfile.TemporaryDirectory(prefix="pr4-neg-ver-") as tmp:
+            state = pr04_iso._HostPr04State(sched, Path(tmp) / "store")
+            try:
+                # Seed a synthetic negative stored version so cur.version - expected_ver falls below
+                # SQLite's signed 64-bit integer range unless write_unfenced clamps with max(0, ...).
+                state.store.read_state(sched.resource_id)
+                state.store._conn.execute(
+                    "UPDATE resources SET version = ?, balance_cents = 0 WHERE resource_id = ?",
+                    (-10, sched.resource_id),
+                )
+                state.active_write_gate = pr04_iso._WriteGate(
+                    write_end_ms=20.0,
+                    worker_id=sched.worker_ids[0],
+                    job_id=sched.jobs[0].job_id,
+                    true_epoch=1,
+                    write_start_ms=0.0,
+                    allow_any_buffered=True,
+                    expected_rpc=None,
+                )
+                store_srv = pr04_iso._HostPr04StoreServer(state)
+                try:
+                    expected_ver = 2**63 - 2
+                    resp = store_srv._dispatch_store_op(
+                        {
+                            "op": "write_unfenced",
+                            "resource_id": sched.resource_id,
+                            "worker_id": sched.worker_ids[0],
+                            "job_id": sched.jobs[0].job_id,
+                            "delta_cents": 0,
+                            "expected_version": expected_ver,
+                            "payload": "{}",
+                        }
+                    )
+                    assert resp["ok"] is True, resp
+                    assert resp["result"]["version"] == expected_ver + 1
+                    assert state.protocol_error is False
+                    assert state.store.commit_log(sched.resource_id)[-1].clobbered_count == 0
+                finally:
+                    store_srv.close()
+            finally:
+                state.close_store()
+
     def test_container_teardown_honors_pinned_runtime(self) -> None:
         case = Pr04IsolatedVerifierContainerE2ETests(methodName="runTest")
         case._run_id = "pin-docker-1"

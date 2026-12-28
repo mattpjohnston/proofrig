@@ -655,8 +655,8 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             captured_dirs: list[Path] = []
             real_mkdtemp = tempfile.mkdtemp
 
-            def _capture_mkdtemp(prefix: str = "tmp") -> str:
-                created = real_mkdtemp(prefix=prefix)
+            def _capture_mkdtemp(prefix: str = "tmp", dir: str | None = None) -> str:
+                created = real_mkdtemp(prefix=prefix, dir=dir)
                 captured_dirs.append(Path(created))
                 return created
 
@@ -666,7 +666,7 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                     mock.patch.object(
                         ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "d" * 64
                     ),
-                    mock.patch.object(ml.tempfile, "mkdtemp", side_effect=_capture_mkdtemp),
+                    mock.patch("tempfile.mkdtemp", side_effect=_capture_mkdtemp),
                     mock.patch.object(
                         ml,
                         "_execute_multilingual_container",
@@ -949,12 +949,12 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
             created_stages: list[Path] = []
             real_mkdtemp = tempfile.mkdtemp
 
-            def _record_mkdtemp(prefix: str = "tmp") -> str:
-                created = real_mkdtemp(prefix=prefix)
+            def _record_mkdtemp(prefix: str = "tmp", dir: str | None = None) -> str:
+                created = real_mkdtemp(prefix=prefix, dir=dir)
                 created_stages.append(Path(created))
                 return created
 
-            with mock.patch.object(ml.tempfile, "mkdtemp", side_effect=_record_mkdtemp):
+            with mock.patch("tempfile.mkdtemp", side_effect=_record_mkdtemp):
                 res = run_suite_in_offline_oci(
                     MultilingualSuiteConfig(
                         ecosystem="posix",

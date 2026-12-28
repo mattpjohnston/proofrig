@@ -43,6 +43,9 @@ from engine.sandbox.runtime import (
     _validate_run_id,
     detect_runtime,
     is_selinux_enforcing,
+    oci_mount_tempdir,
+    short_uds_tempdir,
+    validate_uds_path,
 )
 
 CodingNetworkPolicy = Literal["api-allowlist-oci", "api-allowlist-proxy"]
@@ -637,6 +640,7 @@ class ApiEgressProxy:
         self._events: list[EgressEvent] = []
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
+        self._bound_uds_path: Path | None = None
         self._bound_port: int | None = None
         self._accept_thread: threading.Thread | None = None
         self._active_sockets: set[socket.socket] = set()
@@ -703,33 +707,57 @@ class ApiEgressProxy:
                 self._audit_fh.write(json.dumps(event.to_dict(), ensure_ascii=True, separators=(",", ":")) + "\n")
                 self._audit_fh.flush()
 
+    def _cleanup_failed_start(self, sock: socket.socket | None) -> None:
+        self._stop_event.set()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        self._server_sock = None
+        if self._bound_uds_path is not None:
+            with contextlib.suppress(OSError):
+                self._bound_uds_path.unlink()
+            self._bound_uds_path = None
+        with self._lock:
+            if self._audit_fh is not None:
+                with contextlib.suppress(OSError):
+                    self._audit_fh.close()
+                self._audit_fh = None
+
     def start(self) -> ApiEgressProxy:
         if self._server_sock is not None:
             return self
+        validated_uds_path = validate_uds_path(self._unix_socket_path) if self._unix_socket_path is not None else None
+        if validated_uds_path is not None and (validated_uds_path.exists() or validated_uds_path.is_symlink()):
+            raise SandboxValidationError(
+                f"Refusing to overwrite existing path before AF_UNIX bind: {str(validated_uds_path)!r}"
+            )
         if self._audit_log_path is not None:
             self._audit_log_path.parent.mkdir(parents=True, exist_ok=True)
             self._audit_fh = self._audit_log_path.open("a", encoding="utf-8")
-        if self._unix_socket_path is not None:
-            if self._unix_socket_path.exists():
-                self._unix_socket_path.unlink()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(self._unix_socket_path))
-            self._unix_socket_path.chmod(0o666)
-            sock.listen(64)
-            sock.settimeout(0.2)
+        sock: socket.socket | None = None
+        try:
+            if validated_uds_path is not None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.bind(str(validated_uds_path))
+                self._bound_uds_path = validated_uds_path
+                validated_uds_path.chmod(0o666)
+                sock.listen(64)
+                sock.settimeout(0.2)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((self._listen_host, self._listen_port))
+                sock.listen(64)
+                sock.settimeout(0.2)
+                self._bound_port = int(sock.getsockname()[1])
             self._server_sock = sock
-        else:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self._listen_host, self._listen_port))
-            sock.listen(64)
-            sock.settimeout(0.2)
-            self._bound_port = int(sock.getsockname()[1])
-            self._server_sock = sock
-
-        self._stop_event.clear()
-        self._accept_thread = threading.Thread(target=self._accept_loop, name="proofrig-egress-accept", daemon=True)
-        self._accept_thread.start()
+            self._stop_event.clear()
+            thread = threading.Thread(target=self._accept_loop, name="proofrig-egress-accept", daemon=True)
+            thread.start()
+            self._accept_thread = thread
+        except BaseException:
+            self._cleanup_failed_start(sock)
+            raise
         return self
 
     def close(self) -> None:
@@ -746,10 +774,12 @@ class ApiEgressProxy:
             with contextlib.suppress(OSError):
                 sock.close()
         if self._accept_thread is not None:
-            self._accept_thread.join(timeout=2.0)
+            if self._accept_thread.ident is not None:
+                self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
         for thread in self._worker_threads:
-            thread.join(timeout=1.0)
+            if thread.ident is not None:
+                thread.join(timeout=1.0)
         self._worker_threads.clear()
         with self._lock:
             if self._audit_fh is not None:
@@ -757,9 +787,10 @@ class ApiEgressProxy:
                     self._audit_fh.flush()
                     self._audit_fh.close()
                 self._audit_fh = None
-        if self._unix_socket_path is not None:
+        if self._bound_uds_path is not None:
             with contextlib.suppress(OSError):
-                self._unix_socket_path.unlink()
+                self._bound_uds_path.unlink()
+            self._bound_uds_path = None
 
     def __enter__(self) -> ApiEgressProxy:
         return self.start()
@@ -1584,6 +1615,7 @@ def _managed_uds_egress_proxy(
     startup_timeout_sec: float = 10.0,
 ) -> Generator[Callable[[], tuple[int, int, tuple[dict[str, Any], ...]]]]:
     """Run the UDS egress proxy in-process or under `runcon -t spc_t` when SELinux is enforcing."""
+    validate_uds_path(sock_path)
     if not selinux_enforcing:
         with ApiEgressProxy(
             allowed_endpoints,
@@ -1721,12 +1753,12 @@ def run_agent_in_coding_oci(
     )
 
     t0 = time.perf_counter()
-    # Keep socket temp dir short so AF_UNIX sun_path stays well under the 108-byte Linux limit.
-    with tempfile.TemporaryDirectory(prefix="pr-egress-", dir="/tmp") as tmp_raw:
-        tmp_root = Path(tmp_raw)
+    with (
+        oci_mount_tempdir(prefix="pr-egress-") as tmp_root,
+        short_uds_tempdir(prefix="pf-u-", sock_names=("proxy.sock",)) as sock_dir,
+    ):
         tmp_root.chmod(0o755)
-        sock_dir = tmp_root / "s"
-        sock_dir.mkdir(mode=0o755)
+        sock_dir.chmod(0o755)
         ctl_dir = tmp_root / "c"
         bridge_dir = tmp_root / "b"
         _stage_bridge_dir(bridge_dir, include_agent_adapters=stage_adapters)
@@ -1839,8 +1871,7 @@ def probe_oci_uds_connect(
     timeout_sec: float = 15.0,
 ) -> tuple[bool, str | None]:
     """Check whether a hardened `--network=none` OCI container can connect to the managed host UDS proxy."""
-    with tempfile.TemporaryDirectory(prefix="pr-uds-probe-", dir="/tmp") as tmp_raw:
-        root = Path(tmp_raw)
+    with oci_mount_tempdir(prefix="pr-uds-probe-") as root:
         root.chmod(0o755)
         ws = root / "w"
         ws.mkdir(mode=0o755)

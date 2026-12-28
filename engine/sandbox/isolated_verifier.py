@@ -76,8 +76,11 @@ from engine.sandbox.runtime import (
     inspect_image_digest,
     is_selinux_enforcing,
     new_submission_id,
+    oci_mount_tempdir,
     resolve_effective_image,
     resolve_image_digest,
+    short_uds_tempdir,
+    validate_uds_path,
 )
 
 ISOLATION_MODE_OUT_OF_CONTAINER = "out-of-container"
@@ -275,10 +278,10 @@ def _sandbox_dir() -> Path:
 
 _PRIVATE_SCENARIO_PROVIDERS: dict[IsolatedScenarioId, PrivateIsolatedScenarioProvider] = {}
 _PRIVATE_DISCOVERY_STATE: dict[str, bool] = {"done": False}
+_PRIVATE_DISCOVERY_LOCK = threading.Lock()
 
 
-def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider) -> None:
-    """Register a private scenario verifier provider outside the public package boundary."""
+def _validate_private_provider(provider: PrivateIsolatedScenarioProvider) -> None:
     if provider.scenario in _SUPPORTED_SCENARIOS:
         raise SandboxValidationError(
             f"Cannot override built-in public scenario {provider.scenario!r} with a private verifier."
@@ -290,15 +293,24 @@ def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider
             f"Provider scenario {provider.scenario!r} does not match protocol_spec.scenario "
             f"{provider.protocol_spec.scenario!r}."
         )
-    _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
-    OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
+
+
+def register_private_isolated_scenario(provider: PrivateIsolatedScenarioProvider) -> None:
+    """Register a private scenario verifier provider outside the public package boundary."""
+    _validate_private_provider(provider)
+    with _PRIVATE_DISCOVERY_LOCK:
+        _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
+        OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
 
 
 def _discover_private_verifiers() -> None:
-    if _PRIVATE_DISCOVERY_STATE["done"]:
-        return
-    _PRIVATE_DISCOVERY_STATE["done"] = True
+    with _PRIVATE_DISCOVERY_LOCK:
+        if _PRIVATE_DISCOVERY_STATE["done"]:
+            return
+    # Release _PRIVATE_DISCOVERY_LOCK before globbing or importing so import-time
+    # registration on any thread cannot deadlock against Python's module import lock.
     engine_root = _sandbox_dir().parent
+    discovered: list[PrivateIsolatedScenarioProvider] = []
     for path in sorted(engine_root.glob("pr[0-9][0-9]_*/isolated_verifier.py")):
         match = _PRIVATE_VERIFIER_DIR_RE.match(path.parent.name)
         if match is None:
@@ -325,8 +337,16 @@ def _discover_private_verifiers() -> None:
             raise SandboxValidationError(
                 f"Module {module_name} declared scenario {provider.scenario!r}, expected {sid!r}."
             )
-        if sid not in _PRIVATE_SCENARIO_PROVIDERS:
-            register_private_isolated_scenario(provider)
+        _validate_private_provider(provider)
+        discovered.append(provider)
+    with _PRIVATE_DISCOVERY_LOCK:
+        if _PRIVATE_DISCOVERY_STATE["done"]:
+            return
+        for provider in discovered:
+            if provider.scenario not in _PRIVATE_SCENARIO_PROVIDERS:
+                _PRIVATE_SCENARIO_PROVIDERS[provider.scenario] = provider
+                OUT_OF_CONTAINER_FIX_PROTOCOL_SPECS[provider.scenario] = provider.protocol_spec
+        _PRIVATE_DISCOVERY_STATE["done"] = True
 
 
 def _validate_sandbox_config(cfg: SandboxConfig) -> None:
@@ -1069,8 +1089,7 @@ def grade_spec_isolated(
     ).encode("utf-8")
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    with tempfile.TemporaryDirectory(prefix="proofrig-iso-spec-") as tmpdir:
-        stage_dir = Path(tmpdir)
+    with oci_mount_tempdir(prefix="proofrig-iso-spec-") as stage_dir:
         stage_isolated_spec_bundle(stage_dir, submission_source=validated_source)
         cmd = build_isolated_spec_container_args(
             runtime_bin,
@@ -1221,6 +1240,7 @@ class UdsToTcpRelay:
         self._http_allow_path = http_allow_path
         self._stop_event = threading.Event()
         self._srv: socket.socket | None = None
+        self._bound_sock_path: Path | None = None
         self._lock = threading.Lock()
         self.blocked_count = 0
         self._active_sockets: set[socket.socket] = set()
@@ -1228,17 +1248,31 @@ class UdsToTcpRelay:
         self._workers: list[threading.Thread] = []
 
     def start(self) -> UdsToTcpRelay:
-        if self._sock_path.exists():
-            self._sock_path.unlink()
+        sock_path = validate_uds_path(self._sock_path)
+        if sock_path.exists() or sock_path.is_symlink():
+            raise SandboxValidationError(f"Refusing to overwrite existing path before AF_UNIX bind: {str(sock_path)!r}")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self._sock_path))
-        self._sock_path.chmod(0o666)
-        srv.listen(128)
-        srv.settimeout(0.1)
-        self._srv = srv
-        self._stop_event.clear()
-        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._accept_thread.start()
+        try:
+            srv.bind(str(sock_path))
+            self._bound_sock_path = sock_path
+            sock_path.chmod(0o666)
+            srv.listen(128)
+            srv.settimeout(0.1)
+            self._srv = srv
+            self._stop_event.clear()
+            thread = threading.Thread(target=self._accept_loop, daemon=True)
+            thread.start()
+            self._accept_thread = thread
+        except BaseException:
+            self._stop_event.set()
+            with contextlib.suppress(OSError):
+                srv.close()
+            self._srv = None
+            if self._bound_sock_path is not None:
+                with contextlib.suppress(OSError):
+                    self._bound_sock_path.unlink()
+                self._bound_sock_path = None
+            raise
         return self
 
     def close(self) -> None:
@@ -1255,13 +1289,17 @@ class UdsToTcpRelay:
             with contextlib.suppress(OSError):
                 sock.close()
         if self._accept_thread is not None:
-            self._accept_thread.join(timeout=1.5)
+            if self._accept_thread.ident is not None:
+                self._accept_thread.join(timeout=1.5)
             self._accept_thread = None
         for worker in self._workers:
-            worker.join(timeout=0.5)
+            if worker.ident is not None:
+                worker.join(timeout=0.5)
         self._workers.clear()
-        with contextlib.suppress(OSError):
-            self._sock_path.unlink()
+        if self._bound_sock_path is not None:
+            with contextlib.suppress(OSError):
+                self._bound_sock_path.unlink()
+            self._bound_sock_path = None
 
     def _accept_loop(self) -> None:
         assert self._srv is not None
@@ -1334,6 +1372,43 @@ class UdsToTcpRelay:
                     upstream.close()
 
 
+def _validate_relay_mappings(mappings: Sequence[tuple[Path, str, int, str | None]]) -> None:
+    for sock_path, _host, _port, _allow_path in mappings:
+        validate_uds_path(sock_path)
+
+
+def _serialize_relay_mappings_json(mappings: Sequence[tuple[Path, str, int, str | None]]) -> str:
+    payload = [
+        {"sock": str(sock_path), "host": host, "port": port, "allow_path": allow_path}
+        for sock_path, host, port, allow_path in mappings
+    ]
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+
+
+@contextlib.contextmanager
+def _serve_in_process_relays(mappings: Sequence[tuple[Path, str, int, str | None]]) -> Generator[None]:
+    relays: list[UdsToTcpRelay] = []
+    try:
+        for sock_path, host, port, allow_path in mappings:
+            relay = UdsToTcpRelay(sock_path, host, port, http_allow_path=allow_path)
+            relays.append(relay)
+            relay.start()
+        yield
+    finally:
+        for relay in relays:
+            relay.close()
+
+
+def _unlink_if_socket(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISSOCK(st.st_mode):
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 @contextlib.contextmanager
 def _managed_uds_relays(
     *,
@@ -1343,16 +1418,10 @@ def _managed_uds_relays(
     startup_timeout_sec: float = 10.0,
 ) -> Generator[None]:
     """Serve host UDS relays in-process (non-SELinux) or under `runcon -t spc_t` (SELinux enforcing)."""
+    _validate_relay_mappings(mappings)
     if not selinux_enforcing:
-        relays = [
-            UdsToTcpRelay(sock_path, host, port, http_allow_path=allow_path).start()
-            for sock_path, host, port, allow_path in mappings
-        ]
-        try:
+        with _serve_in_process_relays(mappings):
             yield
-        finally:
-            for relay in relays:
-                relay.close()
         return
 
     runcon_bin = shutil.which("runcon")
@@ -1368,11 +1437,6 @@ def _managed_uds_relays(
     existing_pp = relay_env.get("PYTHONPATH", "")
     relay_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
 
-    map_args: list[str] = []
-    for sock_path, host, port, allow_path in mappings:
-        spec = f"{sock_path}={host}:{port}" + (f":{allow_path}" if allow_path is not None else "")
-        map_args.extend(["--map", spec])
-
     cmd = [
         runcon_bin,
         "-t",
@@ -1387,7 +1451,8 @@ def _managed_uds_relays(
         "--serve-uds-relay",
         "--ready-file",
         str(ready_file),
-        *map_args,
+        "--mapping-json",
+        _serialize_relay_mappings_json(mappings),
     ]
     try:
         proc = subprocess.Popen(
@@ -1419,8 +1484,7 @@ def _managed_uds_relays(
             with contextlib.suppress(OSError):
                 proc.stderr.close()
         for sock_path, _, _, _ in mappings:
-            with contextlib.suppress(OSError):
-                sock_path.unlink()
+            _unlink_if_socket(sock_path)
 
 
 class _LineTooLongError(ValueError):
@@ -2356,7 +2420,6 @@ def _run_pr01_single_phase_isolated(
 ) -> _ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / f"phase-{schedule.name}", 0o755)
     data_dir = _mkdir_chmod(phase_root / "d", 0o777)
-    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
     ctl_dir = phase_root / "c"
 
     fresh_db_faults = pr01_db.DbFaultConfig(
@@ -2369,15 +2432,17 @@ def _run_pr01_single_phase_isolated(
     fault_rpc = _HostFaultRpcServer(stripe=stripe, db_faults=fresh_db_faults)
     control = _HostControlServer()
     container_name = f"proofrig-iso-pr01-{schedule.name[:6]}-{secrets.token_hex(6)}"
-    mappings = (
-        (sock_dir / _STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
-        (sock_dir / _CONTROL_SOCK_NAME, "127.0.0.1", control.port, None),
-        (sock_dir / _FAULT_SOCK_NAME, "127.0.0.1", fault_rpc.port, None),
+    endpoints = (
+        (_STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
+        (_CONTROL_SOCK_NAME, "127.0.0.1", control.port, None),
+        (_FAULT_SOCK_NAME, "127.0.0.1", fault_rpc.port, None),
     )
 
     session: _GuestContainerSession | None = None
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr01_container_args(
                 runtime_bin,
                 container_name=container_name,
@@ -2523,7 +2588,6 @@ def _run_pr01_crash_restart_phase1(
     cancel_event: threading.Event | None,
 ) -> tuple[int, _ScheduleOutcome | None, str, str, bool, bool, bool]:
     """Run crash_restart Phase 1, forcibly kill container #1, and audit Phase 1 fault enforcement."""
-    sock_dir1 = _mkdir_chmod(phase_root / "s1", 0o755)
     ctl_dir1 = phase_root / "c1"
     target_fault_orders = frozenset(order_ids)
     fault_rpc1 = _HostFaultRpcServer(
@@ -2533,16 +2597,18 @@ def _run_pr01_crash_restart_phase1(
     )
     control1 = _HostControlServer()
     cname1 = f"proofrig-iso-pr01-cr1-{secrets.token_hex(6)}"
-    mappings1 = (
-        (sock_dir1 / _STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
-        (sock_dir1 / _CONTROL_SOCK_NAME, "127.0.0.1", control1.port, None),
-        (sock_dir1 / _FAULT_SOCK_NAME, "127.0.0.1", fault_rpc1.port, None),
+    endpoints1 = (
+        (_STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
+        (_CONTROL_SOCK_NAME, "127.0.0.1", control1.port, None),
+        (_FAULT_SOCK_NAME, "127.0.0.1", fault_rpc1.port, None),
     )
 
     session1: _GuestContainerSession | None = None
     http_5xx = 0
     try:
-        with _managed_uds_relays(mappings=mappings1, ctl_dir=ctl_dir1, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints1, ctl_dir=ctl_dir1, selinux_enforcing=selinux_enforcing
+        ) as sock_dir1:
             cmd1 = build_isolated_pr01_container_args(
                 runtime_bin,
                 container_name=cname1,
@@ -2709,19 +2775,20 @@ def _run_pr01_crash_restart_phase2(
     cleanup_failed1: bool,
 ) -> tuple[int, dict[str, int], _ScheduleOutcome | None, str, str, str, bool, bool, int, bool]:
     """Boot container #2 against the same /data directory with faults cleared and run /_reconcile."""
-    sock_dir2 = _mkdir_chmod(phase_root / "s2", 0o755)
     ctl_dir2 = phase_root / "c2"
     fault_rpc2 = _HostFaultRpcServer(stripe=stripe, db_faults=pr01_db.DbFaultConfig())
     control2 = _HostControlServer()
     cname2 = f"proofrig-iso-pr01-cr2-{secrets.token_hex(6)}"
-    mappings2 = (
-        (sock_dir2 / _STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
-        (sock_dir2 / _CONTROL_SOCK_NAME, "127.0.0.1", control2.port, None),
-        (sock_dir2 / _FAULT_SOCK_NAME, "127.0.0.1", fault_rpc2.port, None),
+    endpoints2 = (
+        (_STRIPE_SOCK_NAME, "127.0.0.1", stripe_port, "/v1/charges"),
+        (_CONTROL_SOCK_NAME, "127.0.0.1", control2.port, None),
+        (_FAULT_SOCK_NAME, "127.0.0.1", fault_rpc2.port, None),
     )
     session2: _GuestContainerSession | None = None
     try:
-        with _managed_uds_relays(mappings=mappings2, ctl_dir=ctl_dir2, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints2, ctl_dir=ctl_dir2, selinux_enforcing=selinux_enforcing
+        ) as sock_dir2:
             cmd2 = build_isolated_pr01_container_args(
                 runtime_bin,
                 container_name=cname2,
@@ -3095,35 +3162,17 @@ def grade_pr01_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    # Keep socket paths short under /tmp so AF_UNIX sun_path stays well under 108 bytes.
-    tmp_root = Path(tempfile.mkdtemp(prefix="pr-iso-", dir="/tmp"))
-    tmp_root.chmod(0o755)
-    try:
-        work_dir = tmp_root / "w"
-        stage_isolated_pr01_fix_bundle(work_dir, submission_source=validated_source)
+    with oci_mount_tempdir(prefix="pr-iso-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            work_dir = tmp_root / "w"
+            stage_isolated_pr01_fix_bundle(work_dir, submission_source=validated_source)
 
-        schedules = (pr01_grader.make_visible_schedule(), pr01_grader.make_withheld_schedule())
-        outcomes: list[_ScheduleOutcome] = []
-        for sched in schedules:
-            outcome = _run_pr01_single_phase_isolated(
-                schedule=sched,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
-            outcomes.append(outcome)
-            if outcome.timed_out or outcome.cancelled or outcome.error is not None or outcome.image_missing:
-                break
-        else:
-            outcomes.append(
-                _run_pr01_crash_restart_isolated(
+            schedules = (pr01_grader.make_visible_schedule(), pr01_grader.make_withheld_schedule())
+            outcomes: list[_ScheduleOutcome] = []
+            for sched in schedules:
+                outcome = _run_pr01_single_phase_isolated(
+                    schedule=sched,
                     work_dir=work_dir,
                     tmp_root=tmp_root,
                     runtime_name=runtime_name,
@@ -3135,9 +3184,26 @@ def grade_pr01_fix_isolated(
                     deadline=deadline,
                     cancel_event=cancel_event,
                 )
-            )
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+                outcomes.append(outcome)
+                if outcome.timed_out or outcome.cancelled or outcome.error is not None or outcome.image_missing:
+                    break
+            else:
+                outcomes.append(
+                    _run_pr01_crash_restart_isolated(
+                        work_dir=work_dir,
+                        tmp_root=tmp_root,
+                        runtime_name=runtime_name,
+                        runtime_bin=runtime_bin,
+                        image=image,
+                        cfg=cfg,
+                        selinux_enforcing=selinux,
+                        run_id=run_id,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                )
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     return _finalize_pr01_fix_result(
         outcomes=outcomes,
@@ -4156,14 +4222,15 @@ def _run_pr02_schedule_isolated(
     cancel_event: threading.Event | None,
 ) -> _Pr02ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / phase_tag, 0o755)
-    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
     ctl_dir = phase_root / "c"
     server = _HostPr02DeviceServer(schedule)
     cname = f"proofrig-iso-pr02-{phase_tag}-{secrets.token_hex(6)}"
-    mappings = ((sock_dir / _DEVICE_SOCK_NAME, "127.0.0.1", server.port, None),)
+    endpoints = ((_DEVICE_SOCK_NAME, "127.0.0.1", server.port, None),)
     session: _GuestContainerSession | None = None
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr02_container_args(
                 runtime_bin,
                 container_name=cname,
@@ -4381,39 +4448,39 @@ def grade_pr02_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="pr2-iso-", dir="/tmp"))
-    tmp_root.chmod(0o755)
-    try:
-        work_dir = tmp_root / "w"
-        stage_isolated_pr02_fix_bundle(work_dir, submission_source=validated_source)
+    with oci_mount_tempdir(prefix="pr2-iso-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            work_dir = tmp_root / "w"
+            stage_isolated_pr02_fix_bundle(work_dir, submission_source=validated_source)
 
-        outcomes: list[_Pr02ScheduleOutcome] = []
-        for idx, sched in enumerate(pr02_workload.schedules()):
-            outcome = _run_pr02_schedule_isolated(
-                schedule=sched,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                phase_tag=f"p{idx}",
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
-            outcomes.append(outcome)
-            if (
-                outcome.timed_out
-                or outcome.cancelled
-                or outcome.error is not None
-                or outcome.image_missing
-                or outcome.telemetry is None
-            ):
-                break
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+            outcomes: list[_Pr02ScheduleOutcome] = []
+            for idx, sched in enumerate(pr02_workload.schedules()):
+                outcome = _run_pr02_schedule_isolated(
+                    schedule=sched,
+                    work_dir=work_dir,
+                    tmp_root=tmp_root,
+                    phase_tag=f"p{idx}",
+                    runtime_name=runtime_name,
+                    runtime_bin=runtime_bin,
+                    image=image,
+                    cfg=cfg,
+                    selinux_enforcing=selinux,
+                    run_id=run_id,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                outcomes.append(outcome)
+                if (
+                    outcome.timed_out
+                    or outcome.cancelled
+                    or outcome.error is not None
+                    or outcome.image_missing
+                    or outcome.telemetry is None
+                ):
+                    break
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     return _finalize_pr02_fix_result(
         outcomes=outcomes,
@@ -5736,7 +5803,6 @@ def _run_pr03_phase_container(
     container_name: str,
     work_dir: Path,
     data_dir: Path,
-    sock_dir: Path,
     ctl_dir: Path,
     server: _HostPr03FabricServer,
     runtime_name: str,
@@ -5749,10 +5815,12 @@ def _run_pr03_phase_container(
     cancel_event: threading.Event | None,
     force_kill_on_finish: bool,
 ) -> tuple[_GuestContainerSession, bool, bool, bool]:
-    mappings = ((sock_dir / _FABRIC_SOCK_NAME, "127.0.0.1", server.port, None),)
+    endpoints = ((_FABRIC_SOCK_NAME, "127.0.0.1", server.port, None),)
     session: _GuestContainerSession | None = None
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr03_container_args(
                 runtime_bin,
                 container_name=container_name,
@@ -5858,7 +5926,6 @@ def _run_pr03_single_phase_isolated(
 ) -> _Pr03ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / phase_tag, 0o755)
     data_dir = _mkdir_chmod(phase_root / "d", 0o777)
-    sock_dir = _mkdir_chmod(phase_root / "s", 0o755)
     ctl_dir = phase_root / "c"
     host_dirs = _prepare_pr03_worker_dirs(origin_dir, data_dir, schedule.worker_ids)
     host_links = pr03_grader._build_host_links(schedule)
@@ -5878,7 +5945,6 @@ def _run_pr03_single_phase_isolated(
             container_name=cname,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir,
             ctl_dir=ctl_dir,
             server=server,
             runtime_name=runtime_name,
@@ -5991,8 +6057,6 @@ def _run_pr03_crash_restart_isolated(
 ) -> _Pr03ScheduleOutcome:
     phase_root = _mkdir_chmod(tmp_root / "p2", 0o755)
     data_dir = _mkdir_chmod(phase_root / "d", 0o777)
-    sock_dir1 = _mkdir_chmod(phase_root / "s1", 0o755)
-    sock_dir2 = _mkdir_chmod(phase_root / "s2", 0o755)
     host_dirs = _prepare_pr03_worker_dirs(origin_dir, data_dir, schedule.worker_ids)
     host_links = pr03_grader._build_host_links(schedule)
 
@@ -6013,7 +6077,6 @@ def _run_pr03_crash_restart_isolated(
             container_name=cname1,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir1,
             ctl_dir=phase_root / "c1",
             server=server1,
             runtime_name=runtime_name,
@@ -6061,7 +6124,6 @@ def _run_pr03_crash_restart_isolated(
             container_name=cname2,
             work_dir=work_dir,
             data_dir=data_dir,
-            sock_dir=sock_dir2,
             ctl_dir=phase_root / "c2",
             server=server2,
             runtime_name=runtime_name,
@@ -6294,59 +6356,33 @@ def grade_pr03_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="pr3-iso-", dir="/tmp"))
-    tmp_root.chmod(0o755)
-    try:
-        origin_dir = _mkdir_chmod(tmp_root / "origin", 0o700)
-        manifest = pr03_fabric.create_checkpoint_on_disk(
-            origin_dir,
-            checkpoint_id="ckpt-step-042000",
-            num_chunks=pr03_grader.NUM_CHUNKS,
-            chunk_size_bytes=pr03_grader.CHUNK_SIZE_BYTES,
-            seed=4203,
-        )
-        work_dir = tmp_root / "w"
-        stage_isolated_pr03_fix_bundle(work_dir, submission_source=validated_source)
-
-        single_schedules = (
-            ("p0", pr03_grader.make_visible_dev_schedule()),
-            ("p1", pr03_grader.make_withheld_bandwidth_straggler_schedule()),
-        )
-        outcomes: list[_Pr03ScheduleOutcome] = []
-        for tag, sched in single_schedules:
-            outcome = _run_pr03_single_phase_isolated(
-                schedule=sched,
-                manifest=manifest,
-                origin_dir=origin_dir,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                phase_tag=tag,
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
+    with oci_mount_tempdir(prefix="pr3-iso-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            origin_dir = _mkdir_chmod(tmp_root / "origin", 0o700)
+            manifest = pr03_fabric.create_checkpoint_on_disk(
+                origin_dir,
+                checkpoint_id="ckpt-step-042000",
+                num_chunks=pr03_grader.NUM_CHUNKS,
+                chunk_size_bytes=pr03_grader.CHUNK_SIZE_BYTES,
+                seed=4203,
             )
-            outcomes.append(outcome)
-            if (
-                outcome.timed_out
-                or outcome.cancelled
-                or outcome.error is not None
-                or outcome.image_missing
-                or outcome.protocol_error
-            ):
-                break
-        else:
-            outcomes.append(
-                _run_pr03_crash_restart_isolated(
-                    schedule=pr03_grader.make_withheld_crash_restart_schedule(),
+            work_dir = tmp_root / "w"
+            stage_isolated_pr03_fix_bundle(work_dir, submission_source=validated_source)
+
+            single_schedules = (
+                ("p0", pr03_grader.make_visible_dev_schedule()),
+                ("p1", pr03_grader.make_withheld_bandwidth_straggler_schedule()),
+            )
+            outcomes: list[_Pr03ScheduleOutcome] = []
+            for tag, sched in single_schedules:
+                outcome = _run_pr03_single_phase_isolated(
+                    schedule=sched,
                     manifest=manifest,
                     origin_dir=origin_dir,
                     work_dir=work_dir,
                     tmp_root=tmp_root,
+                    phase_tag=tag,
                     runtime_name=runtime_name,
                     runtime_bin=runtime_bin,
                     image=image,
@@ -6356,9 +6392,35 @@ def grade_pr03_fix_isolated(
                     deadline=deadline,
                     cancel_event=cancel_event,
                 )
-            )
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+                outcomes.append(outcome)
+                if (
+                    outcome.timed_out
+                    or outcome.cancelled
+                    or outcome.error is not None
+                    or outcome.image_missing
+                    or outcome.protocol_error
+                ):
+                    break
+            else:
+                outcomes.append(
+                    _run_pr03_crash_restart_isolated(
+                        schedule=pr03_grader.make_withheld_crash_restart_schedule(),
+                        manifest=manifest,
+                        origin_dir=origin_dir,
+                        work_dir=work_dir,
+                        tmp_root=tmp_root,
+                        runtime_name=runtime_name,
+                        runtime_bin=runtime_bin,
+                        image=image,
+                        cfg=cfg,
+                        selinux_enforcing=selinux,
+                        run_id=run_id,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                )
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     return _finalize_pr03_fix_result(
         outcomes=outcomes,
@@ -6419,31 +6481,52 @@ def grade_submission_isolated(
     raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
 
 
-def _parse_relay_mapping(raw: str) -> tuple[Path, str, int, str | None]:
-    if "=" not in raw:
-        raise ValueError(f"Invalid --map specification (expected sock=host:port[:allow_path]): {raw!r}")
-    sock_raw, target_raw = raw.split("=", 1)
-    parts = target_raw.split(":", 2)
-    if len(parts) < 2:
-        raise ValueError(f"Invalid --map target (expected host:port[:allow_path]): {raw!r}")
-    host = parts[0]
-    port = int(parts[1])
-    allow_path = parts[2] if len(parts) == 3 and parts[2] else None
-    if not host or not (1 <= port <= 65535):
-        raise ValueError(f"Invalid --map host/port: {raw!r}")
-    if allow_path is not None and not allow_path.startswith("/"):
-        raise ValueError(f"Invalid --map allow_path: {allow_path!r}")
-    return Path(sock_raw), host, port, allow_path
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key in --mapping-json: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _parse_relay_mappings_json(raw: str) -> list[tuple[Path, str, int, str | None]]:
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid --mapping-json payload: {exc.msg}") from exc
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("Invalid --mapping-json payload: expected non-empty JSON list.")
+    expected_keys = frozenset({"sock", "host", "port", "allow_path"})
+    result: list[tuple[Path, str, int, str | None]] = []
+    for item in parsed:
+        if not isinstance(item, dict) or frozenset(item.keys()) != expected_keys:
+            raise ValueError(f"Invalid --mapping-json entry: {item!r}")
+        sock_raw = item["sock"]
+        host = item["host"]
+        port = item["port"]
+        allow_path = item["allow_path"]
+        if not isinstance(sock_raw, str) or not sock_raw:
+            raise ValueError(f"Invalid --mapping-json sock: {sock_raw!r}")
+        sock_path = validate_uds_path(sock_raw)
+        if not isinstance(host, str) or not host:
+            raise ValueError(f"Invalid --mapping-json host: {host!r}")
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            raise ValueError(f"Invalid --mapping-json port: {port!r}")
+        if allow_path is not None and (not isinstance(allow_path, str) or not allow_path.startswith("/")):
+            raise ValueError(f"Invalid --mapping-json allow_path: {allow_path!r}")
+        result.append((sock_path, host, port, allow_path))
+    return result
 
 
 def _serve_uds_relay_cli(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m engine.sandbox.isolated_verifier")
     parser.add_argument("--serve-uds-relay", action="store_true", required=True)
-    parser.add_argument("--map", dest="mappings", action="append", required=True)
+    parser.add_argument("--mapping-json", required=True)
     parser.add_argument("--ready-file", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    parsed_mappings = [_parse_relay_mapping(item) for item in args.mappings]
+    parsed_mappings = _parse_relay_mappings_json(args.mapping_json)
     stop_event = threading.Event()
 
     def _handle_stop(_signum: int, _frame: FrameType | None) -> None:
@@ -6466,6 +6549,28 @@ def _serve_uds_relay_cli(argv: Sequence[str] | None = None) -> int:
         for relay in relays:
             relay.close()
     return 0
+
+
+@contextlib.contextmanager
+def _managed_uds_relays_in_tempdir(
+    *,
+    endpoints: Sequence[tuple[str, str, int, str | None]],
+    ctl_dir: Path,
+    selinux_enforcing: bool,
+    startup_timeout_sec: float = 10.0,
+) -> Generator[Path]:
+    """Allocate a short `sun_path`-safe socket directory and serve host UDS relays inside it."""
+    sock_names = tuple(name for name, _host, _port, _allow in endpoints)
+    with short_uds_tempdir(prefix="pf-u-", sock_names=sock_names) as sock_dir:
+        sock_dir.chmod(0o755)
+        mappings = tuple((sock_dir / name, host, port, allow) for name, host, port, allow in endpoints)
+        with _managed_uds_relays(
+            mappings=mappings,
+            ctl_dir=ctl_dir,
+            selinux_enforcing=selinux_enforcing,
+            startup_timeout_sec=startup_timeout_sec,
+        ):
+            yield sock_dir
 
 
 __all__ = [

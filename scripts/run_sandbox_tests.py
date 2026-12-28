@@ -38,6 +38,7 @@ from engine.sandbox import (  # noqa: E402
 from engine.sandbox.proc_utils import pgroup_alive  # noqa: E402
 
 ALL_TEST_MODULES: tuple[str, ...] = (
+    "tests.test_adapter_common",
     "tests.test_sandbox_runner",
     "tests.test_api_and_starters",
     "tests.test_eval_and_packs",
@@ -57,6 +58,7 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_pr06_isolated_verifier",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
+    "tests.test_adapter_common.AdapterCommonTests",
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
     "tests.test_api_and_starters.StarterArchiveContractTests",
     "tests.test_eval_and_packs.PackAndEvalFastContractTests",

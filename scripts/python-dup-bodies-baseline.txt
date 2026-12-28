@@ -1,14 +1,3 @@
 # Shrink-only baseline of existing cross-file duplicate Python function bodies.
 # Format: <16-hex-body-hash> <relative/path.py>::<qualname>
 # Delete entries as duplicates are removed. Never add new entries here.
-051460ca7a919d7b engine/oap_scorer.py::_format_failure_summary
-4941f7c0ed4b8646 engine/inspect_adapter.py::_sanitize
-4941f7c0ed4b8646 engine/oap_scorer.py::_sanitize
-5fbe13f018cd002f engine/oap_scorer.py::_read_regular_file_nofollow
-68d42b0ecbbd624d engine/inspect_adapter.py::_extract_schedule_metrics
-68d42b0ecbbd624d engine/oap_scorer.py::_extract_schedule_metrics
-8fe9dacb04743459 engine/public_release.py::_all_forbidden_leak_tokens
-963fc8e4ae2e9fa9 engine/oap_scorer.py::_apply_diff_to_workspace
-ba3f9bfeaefe85b6 engine/oap_scorer.py::_verify_workspace_clean_of_symlinks
-dde14e6990519d03 engine/oap_scorer.py::_validate_target_bytes
-f5e9a91cf65be3f1 engine/oap_scorer.py::_load_handoff_payload

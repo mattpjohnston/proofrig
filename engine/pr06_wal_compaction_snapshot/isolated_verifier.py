@@ -12,7 +12,6 @@ import shutil
 import socket
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -38,7 +37,7 @@ from engine.sandbox.isolated_verifier import (
     _GuestContainerSession,
     _launch_pr01_container,
     _LineTooLongError,
-    _managed_uds_relays,
+    _managed_uds_relays_in_tempdir,
     _merge_named_stderr_tails,
     _mkdir_chmod,
     _open_and_fstat_regular_bounded,
@@ -66,6 +65,7 @@ from engine.sandbox.runtime import (
     detect_runtime,
     is_selinux_enforcing,
     new_submission_id,
+    oci_mount_tempdir,
     resolve_effective_image,
 )
 
@@ -1215,7 +1215,6 @@ def _run_pr06_phase(
     container_name: str,
     work_dir: Path,
     data_dir: Path,
-    sock_dir: Path,
     ctl_dir: Path,
     prior_known_files: set[str] | None,
     runtime_name: str,
@@ -1231,14 +1230,16 @@ def _run_pr06_phase(
 ) -> _PhaseContainerResult:
     dev_srv = _HostPr06DeviceServer(data_dir, prior_known_files=prior_known_files)
     wl_drv = _HostPr06WorkloadDriver(device_server=dev_srv)
-    mappings = (
-        (sock_dir / _DEVICE_SOCK_NAME, "127.0.0.1", dev_srv.port, None),
-        (sock_dir / _WORKLOAD_SOCK_NAME, "127.0.0.1", wl_drv.port, None),
+    endpoints = (
+        (_DEVICE_SOCK_NAME, "127.0.0.1", dev_srv.port, None),
+        (_WORKLOAD_SOCK_NAME, "127.0.0.1", wl_drv.port, None),
     )
     session: _GuestContainerSession | None = None
     stats = _PhaseStats()
     try:
-        with _managed_uds_relays(mappings=mappings, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing):
+        with _managed_uds_relays_in_tempdir(
+            endpoints=endpoints, ctl_dir=ctl_dir, selinux_enforcing=selinux_enforcing
+        ) as sock_dir:
             cmd = build_isolated_pr06_container_args(
                 runtime_bin,
                 container_name=container_name,
@@ -1525,7 +1526,6 @@ def _run_pr06_visible_dev_isolated(
         container_name=c1,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s1", 0o755),
         ctl_dir=phase_root / "c1",
         prior_known_files=None,
         runtime_name=runtime_name,
@@ -1548,7 +1548,6 @@ def _run_pr06_visible_dev_isolated(
         container_name=c2,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s2", 0o755),
         ctl_dir=phase_root / "c2",
         prior_known_files=p1.known_files,
         runtime_name=runtime_name,
@@ -1790,7 +1789,6 @@ def _run_pr06_storm_isolated(
         container_name=cname,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s", 0o755),
         ctl_dir=phase_root / "c",
         prior_known_files=None,
         runtime_name=runtime_name,
@@ -2050,7 +2048,6 @@ def _run_pr06_crash_restart_isolated(
         container_name=c1a,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s1a", 0o755),
         ctl_dir=phase_root / "c1a",
         prior_known_files=None,
         runtime_name=runtime_name,
@@ -2077,7 +2074,6 @@ def _run_pr06_crash_restart_isolated(
         container_name=c1b,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s1b", 0o755),
         ctl_dir=phase_root / "c1b",
         prior_known_files=p1a.known_files,
         runtime_name=runtime_name,
@@ -2112,7 +2108,6 @@ def _run_pr06_crash_restart_isolated(
         container_name=c2,
         work_dir=work_dir,
         data_dir=data_dir,
-        sock_dir=_mkdir_chmod(phase_root / "s2", 0o755),
         ctl_dir=phase_root / "c2",
         prior_known_files=p1b.known_files,
         runtime_name=runtime_name,
@@ -2357,42 +2352,42 @@ def grade_pr06_fix_isolated(
     deadline = time.monotonic() + cfg.timeout_sec
     submission_sha256 = hashlib.sha256(validated_source.encode("utf-8")).hexdigest()
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="pr6-iso-", dir="/tmp"))
-    tmp_root.chmod(0o755)
-    try:
-        work_dir = tmp_root / "w"
-        stage_isolated_pr06_fix_bundle(work_dir, submission_source=validated_source)
-        runners = (
-            _run_pr06_visible_dev_isolated,
-            _run_pr06_storm_isolated,
-            _run_pr06_crash_restart_isolated,
-        )
-        outcomes: list[_Pr06ScheduleOutcome] = []
-        for runner in runners:
-            outcome = runner(
-                seed_config=seed,
-                work_dir=work_dir,
-                tmp_root=tmp_root,
-                runtime_name=runtime_name,
-                runtime_bin=runtime_bin,
-                image=image,
-                cfg=cfg,
-                selinux_enforcing=selinux,
-                run_id=run_id,
-                deadline=deadline,
-                cancel_event=cancel_event,
+    with oci_mount_tempdir(prefix="pr6-iso-", manage_cleanup=False) as tmp_root:
+        tmp_root.chmod(0o755)
+        try:
+            work_dir = tmp_root / "w"
+            stage_isolated_pr06_fix_bundle(work_dir, submission_source=validated_source)
+            runners = (
+                _run_pr06_visible_dev_isolated,
+                _run_pr06_storm_isolated,
+                _run_pr06_crash_restart_isolated,
             )
-            outcomes.append(outcome)
-            if (
-                outcome.timed_out
-                or outcome.cancelled
-                or outcome.error is not None
-                or outcome.image_missing
-                or outcome.protocol_error
-            ):
-                break
-    finally:
-        _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
+            outcomes: list[_Pr06ScheduleOutcome] = []
+            for runner in runners:
+                outcome = runner(
+                    seed_config=seed,
+                    work_dir=work_dir,
+                    tmp_root=tmp_root,
+                    runtime_name=runtime_name,
+                    runtime_bin=runtime_bin,
+                    image=image,
+                    cfg=cfg,
+                    selinux_enforcing=selinux,
+                    run_id=run_id,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                outcomes.append(outcome)
+                if (
+                    outcome.timed_out
+                    or outcome.cancelled
+                    or outcome.error is not None
+                    or outcome.image_missing
+                    or outcome.protocol_error
+                ):
+                    break
+        finally:
+            _safe_rmtree(tmp_root, runtime_name=runtime_name, runtime_bin=runtime_bin)
 
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return _finalize_pr06_fix_result(

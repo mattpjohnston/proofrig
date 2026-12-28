@@ -956,6 +956,8 @@ def grade_spec_isolated(
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     submission_id = new_submission_id()
     container_name = f"proofrig-iso-spec-{secrets.token_hex(8)}"
     image_digest, early_err = _resolve_pinned_image_or_error(
@@ -2164,6 +2166,8 @@ def _drive_single_phase_burst(
     time.sleep(0.08)
     reconcile_timeout = min(pr01_grader.DEFAULT_CLIENT_HTTP_TIMEOUT_SEC, max(0.05, deadline - time.monotonic()))
     reconcile_status, _ = control.request_http("POST", "/_reconcile", body={}, timeout_sec=reconcile_timeout)
+    if time.monotonic() >= deadline:
+        return outcomes, elapsed_ms, reconcile_status, {"max_in_use": 0, "pool_timeouts": 0}, True
     pool_stats = control.request_pool_stats(timeout_sec=min(2.0, max(0.1, deadline - time.monotonic())))
     shutdown_stats = control.request_shutdown(timeout_sec=min(2.0, max(0.1, deadline - time.monotonic())))
     if shutdown_stats is not None:
@@ -2970,6 +2974,8 @@ def grade_pr01_fix_isolated(
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     selinux = is_selinux_enforcing()
     submission_id = new_submission_id()
     group_name = f"proofrig-iso-pr01-{secrets.token_hex(6)}"
@@ -3291,6 +3297,52 @@ class _HostPr02DeviceServer:
             return emitted[out_idx]
         return None
 
+    def _check_single_token_write_locked(
+        self,
+        table: tuple[pr02_kv.Block, ...],
+        req_obj: pr02_workload.Request,
+        *,
+        pos: int,
+        token: int,
+        sim_filled: dict[pr02_kv.Block, int],
+        sim_ready: dict[pr02_kv.Block, bool],
+        sim_values: dict[tuple[int, int], int],
+    ) -> tuple[str, str] | None:
+        block_size = self._pool.block_size
+        page, offset = divmod(pos, block_size)
+        if page >= len(table):
+            return ("write_out_of_bounds", f"Page {page} is not allocated.")
+        blk = table[page]
+        expected = self._expected_token_at_locked(req_obj, pos)
+        cur_filled = sim_filled.get(blk, self._block_filled_count_locked(blk))
+        prev_ready = page == 0 or offset > 0 or table[page - 1].ready or sim_ready.get(table[page - 1], False)
+        if pos == 0:
+            previous = 1
+        else:
+            prev_page, prev_offset = divmod(pos - 1, block_size)
+            previous = sim_values.get((prev_page, prev_offset), table[prev_page].values[prev_offset])
+        next_state = (previous * 257 + token + 1) & 0xFFFFFFFF
+
+        failure: tuple[str, str] | None = None
+        if blk.ready or sim_ready.get(blk, False):
+            existing_state = sim_values.get((page, offset), blk.values[offset])
+            if expected is None or token != expected or not prev_ready or next_state != existing_state:
+                failure = ("write_ready_block", f"Cannot overwrite ready page {page}.")
+            else:
+                sim_values[(page, offset)] = next_state
+        elif expected is None or token != expected:
+            failure = ("write_token_mismatch", f"Token at position {pos} does not match request {req_obj.seq}.")
+        elif offset > cur_filled:
+            failure = ("write_non_sequential", f"Skipped unwritten token before position {pos}.")
+        elif not prev_ready:
+            failure = ("write_prev_page_unfilled", f"Previous page {page - 1} is not ready.")
+        else:
+            sim_values[(page, offset)] = next_state
+            sim_filled[blk] = max(cur_filled, offset + 1)
+            if offset == block_size - 1:
+                sim_ready[blk] = True
+        return failure
+
     def _validate_token_writes_locked(
         self,
         owner: pr02_kv.Owner,
@@ -3301,35 +3353,22 @@ class _HostPr02DeviceServer:
         table = self._pool.blocks(owner)
         if not table:
             return self._tamper_locked("write_unallocated_owner", f"Owner {owner!r} has no allocated pages.")
-        block_size = self._pool.block_size
         sim_filled: dict[pr02_kv.Block, int] = {}
         sim_ready: dict[pr02_kv.Block, bool] = {}
-        failure: tuple[str, str] | None = None
+        sim_values: dict[tuple[int, int], int] = {}
         for idx, token in enumerate(tokens):
-            pos = start_position + idx
-            expected = self._expected_token_at_locked(req_obj, pos)
-            page, offset = divmod(pos, block_size)
-            if expected is None or token != expected:
-                failure = ("write_token_mismatch", f"Token at position {pos} does not match request {req_obj.seq}.")
-                break
-            if page >= len(table):
-                failure = ("write_out_of_bounds", f"Page {page} is not allocated.")
-                break
-            blk = table[page]
-            cur_filled = sim_filled.get(blk, self._block_filled_count_locked(blk))
-            if blk.ready or sim_ready.get(blk, False):
-                failure = ("write_ready_block", f"Cannot overwrite ready page {page}.")
-                break
-            if offset > cur_filled:
-                failure = ("write_non_sequential", f"Skipped unwritten token before position {pos}.")
-                break
-            if page > 0 and offset == 0 and not (table[page - 1].ready or sim_ready.get(table[page - 1], False)):
-                failure = ("write_prev_page_unfilled", f"Previous page {page - 1} is not ready.")
-                break
-            sim_filled[blk] = max(cur_filled, offset + 1)
-            if offset == block_size - 1:
-                sim_ready[blk] = True
-        return self._tamper_locked(*failure) if failure is not None else None
+            failure = self._check_single_token_write_locked(
+                table,
+                req_obj,
+                pos=start_position + idx,
+                token=token,
+                sim_filled=sim_filled,
+                sim_ready=sim_ready,
+                sim_values=sim_values,
+            )
+            if failure is not None:
+                return self._tamper_locked(*failure)
+        return None
 
     def _op_cached_tokens_locked(self, req: dict[str, Any]) -> dict[str, Any]:
         owner = _parse_pr02_owner(req.get("owner"))
@@ -4228,6 +4267,8 @@ def grade_pr02_fix_isolated(
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     selinux = is_selinux_enforcing()
     submission_id = new_submission_id()
     group_name = f"proofrig-iso-pr02-{secrets.token_hex(6)}"
@@ -6161,6 +6202,8 @@ def grade_pr03_fix_isolated(
         raise SandboxError("Sandbox execution cancelled due to server shutdown.")
 
     runtime_name, runtime_bin = detect_runtime(cfg.runtime)
+    if cancel_event is not None and cancel_event.is_set():
+        raise SandboxError("Sandbox execution cancelled due to server shutdown.")
     selinux = is_selinux_enforcing()
     submission_id = new_submission_id()
     group_name = f"proofrig-iso-pr03-{secrets.token_hex(6)}"

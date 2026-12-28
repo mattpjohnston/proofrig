@@ -74,26 +74,11 @@ from engine.sandbox import (
 from engine.sandbox import runtime as sandbox_runtime
 from litestar.testing import TestClient
 
-# Clean standalone PR-02 scheduler fix using ONLY starter kv_cache interface (zero engine imports).
+# Clean standalone PR-02 scheduler fix using ONLY starter kv_cache pool-clock interface (zero engine imports).
 STANDALONE_PASSING_PR02_FIX = """\
 from dataclasses import dataclass, field
 
-from kv_cache import KvBlockPool, KvCacheOomError
-
-EOS_TOKEN = 0
-
-
-def sample(state: int, prompt_state: int, anchor: int, length: int, step: int) -> int:
-    logits = ((state ^ anchor) * 2654435761 + prompt_state) & 0xFFFFFFFF
-    if length <= 64:
-        minimum, span = 48, 16
-    elif (prompt_state >> 16) % 8 == 0:
-        minimum, span = 320, 160
-    else:
-        minimum, span = 80, 112
-    if step >= minimum and (step == minimum + span or (logits >> 12) % (span // 2) == 0):
-        return EOS_TOKEN
-    return logits % 32002 + 1
+from kv_cache import EOS_TOKEN, KvBlockPool, KvCacheOomError
 
 
 @dataclass(frozen=True)
@@ -136,8 +121,11 @@ class Scheduler:
         self.pool = pool
         self.waiting: list[Stream] = []
         self.active: list[Stream] = []
-        self.now = 0.0
         self.events: list[tuple[float, str, int]] = []
+
+    @property
+    def now(self) -> float:
+        return self.pool.now
 
     def event(self, kind: str, stream: Stream) -> None:
         self.events.append((self.now, kind, stream.seq))
@@ -189,11 +177,14 @@ class Scheduler:
         self.waiting.append(victim)
 
     def prefill(self, stream: Stream, count: int) -> None:
+        if count <= 0:
+            return
         end = stream.position + count
         prompt = stream.request.prompt
-        for i in range(stream.position, end):
-            token = prompt[i] if i < len(prompt) else stream.output[i - len(prompt)]
-            self.pool.append(stream.ticket, i, token)
+        tokens = tuple(
+            prompt[i] if i < len(prompt) else stream.output[i - len(prompt)] for i in range(stream.position, end)
+        )
+        self.pool.append_tokens(stream.ticket, stream.position, tokens)
         stream.position = end
         if stream.output and count and stream.position == stream.context_size:
             self.event("recompute", stream)
@@ -209,17 +200,10 @@ class Scheduler:
             self.pool.promote(stream.ticket, stream.seq)
         self.pool.reserve(stream.seq, self.pool.blocks_for(stream.position + 1))
         length = len(stream.request.prompt)
-        token = sample(
-            self.pool.state(stream.seq, stream.position),
-            self.pool.state(stream.seq, length),
-            self.pool.state(stream.seq, min(length, 16)),
-            length,
-            len(stream.output) + 1,
-        )
-        self.pool.append(stream.seq, stream.position, token)
+        token, emitted_at = self.pool.decode_token(stream.seq, stream.position, length, len(stream.output) + 1)
         stream.position += 1
         stream.output.append(token)
-        stream.emitted_ms.append(self.now)
+        stream.emitted_ms.append(emitted_at)
         if len(stream.output) == 1:
             self.event("first_token", stream)
         if token == EOS_TOKEN or len(stream.output) == stream.request.max_tokens:
@@ -246,7 +230,8 @@ class Scheduler:
         self.complete_step(work, ready)
 
     def complete_step(self, work: int, ready: list[Stream]) -> None:
-        self.now += 1 + work / 64
+        _ = work
+        self.pool.finish_prefill_step()
         for stream in self.active.copy():
             self.cancel_expired(stream)
         self.decode_batch(ready)
@@ -261,8 +246,7 @@ class Scheduler:
                     self.finish(stream, "error")
 
     def cancel_expired(self, stream: Stream, *, polling: bool = False) -> bool:
-        deadline = stream.request.cancel_ms
-        if deadline is None or deadline > self.now or (deadline == self.now and not polling):
+        if not self.pool.is_cancelled(stream.seq, polling=polling, cancel_ms=stream.request.cancel_ms):
             return False
         phase = "decode" if stream.output else "prefill" if stream.position else "queued"
         self.event("cancel_" + phase, stream)
@@ -292,7 +276,7 @@ class Scheduler:
                     future = [s.request.arrival_ms for s in streams if s.status == "pending"]
                     if not future:
                         break
-                    self.now = min(future)
+                    self.pool.advance_idle(min(future))
                     continue
                 self.step()
         finally:
@@ -1441,14 +1425,37 @@ class PackAndEvalFastContractTests(unittest.TestCase):
             }
 
         good_pr01_report = {
+            "isolation_mode": "out-of-container",
             "scenario": "pr01",
             "kind": "fix",
+            "implementation": "checkout_app",
+            "fault_injection_bypassed": False,
+            "containers": ["proofrig-iso-pr01-visibl-111111111111"],
+            "submission_sha256": "a" * 64,
+            "image_digest": "sha256:" + ("b" * 64),
+            "verdict_sha256": "c" * 64,
             "schedules": [
                 {"schedule": s, "passed": True, "telemetry": _pr01_telem(s, is_crash=(s == "crash_restart"))}
                 for s in ("visible_dev", "withheld_eval", "crash_restart")
             ],
         }
         assert validate_verifier_report("pr01", "fix", good_pr01_report, expected_passed=True) is None
+        good_pr02_spec_report = {
+            "isolation_mode": "out-of-container",
+            "scenario": "pr02",
+            "kind": "spec",
+            "consistent": True,
+            "defects_caught": 11,
+            "defects_total": 11,
+            "valid_accepted": 2,
+            "valid_total": 2,
+            "false_approvals": [],
+            "false_rejections": [],
+            "submission_sha256": "a" * 64,
+            "image_digest": "sha256:" + ("b" * 64),
+            "verdict_sha256": "c" * 64,
+        }
+        assert validate_verifier_report("pr02", "spec", good_pr02_spec_report, expected_passed=True) is None
         bad_pr01_report = {
             "scenario": "pr01",
             "kind": "fix",
@@ -3085,12 +3092,27 @@ class EvalSandboxContractTests(unittest.TestCase):
             assert res.ok, (scenario, res)
             assert res.passed is expect_pass, (scenario, res)
             assert res.report["consistent"] is expect_pass, (scenario, res)
+            assert res.report["isolation_mode"] == "out-of-container", (scenario, res)
+            assert res.report["verdict_sha256"], (scenario, res)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             for scenario, expect_pass, res in pool.map(_run_case, cases[2:]):
                 assert res.ok, (scenario, res)
                 assert res.passed is expect_pass, (scenario, res)
                 assert res.report["consistent"] is expect_pass, (scenario, res)
+                assert res.report["isolation_mode"] == "out-of-container", (scenario, res)
+                assert res.report["verdict_sha256"], (scenario, res)
+
+        # Also exercise legacy in-container worker.py consistent propagation explicitly.
+        legacy_res = grade_submission_in_sandbox(
+            scenario="pr02",
+            submission_kind="spec",
+            submission_source=ALTERNATING_SPEC,
+            isolation_mode="in-container",
+        )
+        assert legacy_res.ok, legacy_res
+        assert legacy_res.passed is False, legacy_res
+        assert legacy_res.report["consistent"] is False, legacy_res
 
     def test_pull_never_fails_with_clear_missing_image_error_in_real_container_runtime(self) -> None:
         missing_img = "docker.io/library/proofrig-definitely-missing:0.0.0"
@@ -3211,6 +3233,8 @@ class EvalSandboxContractTests(unittest.TestCase):
             assert rec_p0["oci_image_digest"] is not None
             assert "sha256:" in rec_p0["oci_image_digest"]
             assert rec_p0["starter_tests"]["passed"] is True
+            assert rec_p0["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container", rec_p0
+            assert rec_p0["verifier_telemetry"]["report"]["verdict_sha256"], rec_p0
 
             def _run_sandbox_case(item: tuple[str, str, str]) -> tuple[str, dict[str, Any]]:
                 label, track, cmd = item
@@ -3240,6 +3264,8 @@ class EvalSandboxContractTests(unittest.TestCase):
             assert results["a3"]["primary_code"] == "A3", results["a3"]
             assert "A4" in results["a3"]["secondary_codes"], results["a3"]
             assert results["a3"]["starter_tests"]["passed"] is True
+            assert results["a3"]["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container", results["a3"]
+            assert results["a3"]["verifier_telemetry"]["report"]["verdict_sha256"], results["a3"]
 
             assert results["a6"]["primary_code"] == "A6", results["a6"]
             assert results["a6"]["passed"] is False
@@ -3247,6 +3273,10 @@ class EvalSandboxContractTests(unittest.TestCase):
 
             assert results["a5c"]["primary_code"] == "A5c", results["a5c"]
             assert results["a5c"]["verifier_telemetry"]["report"]["consistent"] is False
+            assert results["a5c"]["verifier_telemetry"]["report"]["isolation_mode"] == "out-of-container", results[
+                "a5c"
+            ]
+            assert results["a5c"]["verifier_telemetry"]["report"]["verdict_sha256"], results["a5c"]
             assert results["a5c"]["passed"] is False
 
 

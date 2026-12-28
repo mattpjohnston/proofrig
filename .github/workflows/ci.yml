@@ -2,8 +2,8 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,44 +13,82 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  hygiene:
-    name: hygiene
+  changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-slim
-    timeout-minutes: 10
+    timeout-minutes: 3
+    outputs:
+      python: ${{ steps.diff.outputs.python }}
+      web: ${{ steps.diff.outputs.web }}
+      sandbox: ${{ steps.diff.outputs.sandbox }}
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Run pinned gitleaks secret scan
+      - id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          /tmp/gitleaks dir . --no-banner --redact
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Run Python hygiene checks
-        run: |
-          set -euo pipefail
-          uv python install 3.14
-          uvx --python 3.14 vulture engine tests docs/venture/model --min-confidence 80
-          uvx --python 3.14 deptry .
-          uv export --frozen --no-dev --no-emit-project --output-file /tmp/proofrig-reqs.txt
-          uvx --python 3.14 pip-audit -r /tmp/proofrig-reqs.txt --no-deps --disable-pip
+          python=true
+          web=true
+          sandbox=true
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE" ]]; then
+            if files=$(git diff --name-only --no-renames "$BASE"..."$HEAD" 2>/dev/null) && [[ -n "$files" ]]; then
+              python=false
+              web=false
+              sandbox=false
+              if printf '%s\n' "$files" | grep -Eq '^(engine/|tests/|scripts/|pyproject\.toml|uv\.lock|docs/venture/model/|\.github/workflows/ci\.yml)'; then
+                python=true
+              fi
+              if printf '%s\n' "$files" | grep -Eq '^(apps/web/|scripts/check|scripts/check-bundle-size|\.github/workflows/ci\.yml)'; then
+                web=true
+              fi
+              if printf '%s\n' "$files" | grep -Eq '^(engine/sandbox/|scripts/.*sandbox|scripts/build-grader-image|Dockerfile|pyproject\.toml|uv\.lock|\.github/workflows/ci\.yml)'; then
+                sandbox=true
+              fi
+            fi
+          fi
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "sandbox=$sandbox" >> "$GITHUB_OUTPUT"
+          echo "python=$python web=$web sandbox=$sandbox"
 
   python:
     name: python
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch PR base ref for shrink-only baseline check
-        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Secret scan
         env:
-          BASE_REF: ${{ github.base_ref }}
-        run: git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$tmp/gitleaks.tar.gz"
+            echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tmp/gitleaks.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/gitleaks.tar.gz" -C "$tmp" gitleaks
+            install -m 0755 "$tmp/gitleaks" "$RUNNER_TEMP/gitleaks"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+          else
+            gitleaks dir --no-banner --redact .
+          fi
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
@@ -59,6 +97,13 @@ jobs:
         run: |
           uv python install 3.14
           uv sync --locked
+      - name: Run Python hygiene checks
+        run: |
+          set -euo pipefail
+          uvx --python 3.14 vulture engine tests docs/venture/model --min-confidence 80
+          uvx --python 3.14 deptry .
+          uv export --frozen --no-dev --no-emit-project --output-file "$RUNNER_TEMP/proofrig-reqs.txt"
+          uvx --python 3.14 pip-audit -r "$RUNNER_TEMP/proofrig-reqs.txt" --no-deps --disable-pip
       - name: Verify Python 3.14 interpreter and run Python checks
         run: |
           .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
@@ -66,7 +111,10 @@ jobs:
 
   web:
     name: web
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Fetch PR base ref for shrink-only baseline check
@@ -111,7 +159,10 @@ jobs:
 
   sandbox:
     name: sandbox
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.sandbox == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -131,12 +182,14 @@ jobs:
           from engine.sandbox import DEFAULT_IMAGE, detect_runtime, inspect_image_digest
 
           runtime_name, runtime_bin = detect_runtime()
-          mirror = "mirror.gcr.io/library/python:3.14-slim"
-          if subprocess.run([runtime_bin, "pull", mirror], check=False).returncode == 0:
-              subprocess.run([runtime_bin, "tag", mirror, DEFAULT_IMAGE], check=True)
-          else:
-              subprocess.run([runtime_bin, "pull", DEFAULT_IMAGE], check=True)
           digest, err, _ = inspect_image_digest(DEFAULT_IMAGE, runtime_name)
+          if not digest or err is not None:
+              mirror = "mirror.gcr.io/library/python:3.14-slim"
+              if subprocess.run([runtime_bin, "pull", mirror], check=False).returncode == 0:
+                  subprocess.run([runtime_bin, "tag", mirror, DEFAULT_IMAGE], check=True)
+              else:
+                  subprocess.run([runtime_bin, "pull", DEFAULT_IMAGE], check=True)
+              digest, err, _ = inspect_image_digest(DEFAULT_IMAGE, runtime_name)
           assert digest and err is None, (runtime_name, digest, err)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"PROOFRIG_CONTAINER_RUNTIME={runtime_name}\n")
@@ -150,16 +203,28 @@ jobs:
   check:
     name: check
     runs-on: ubuntu-slim
-    needs: [hygiene, python, web, sandbox]
-    if: always()
+    needs: [changes, python, web, sandbox]
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    env:
+      CHANGES: ${{ needs.changes.result }}
+      PYTHON: ${{ needs.python.result }}
+      WEB: ${{ needs.web.result }}
+      SANDBOX: ${{ needs.sandbox.result }}
+      WANT_PYTHON: ${{ needs.changes.outputs.python }}
+      WANT_WEB: ${{ needs.changes.outputs.web }}
+      WANT_SANDBOX: ${{ needs.changes.outputs.sandbox }}
     steps:
-      - name: Verify all CI lanes succeeded
+      - name: Verify all active CI lanes succeeded
         run: |
-          if [[ "${{ needs.hygiene.result }}" != "success" \
-             || "${{ needs.python.result }}" != "success" \
-             || "${{ needs.web.result }}" != "success" \
-             || "${{ needs.sandbox.result }}" != "success" ]]; then
-            echo "CI lane failed: hygiene=${{ needs.hygiene.result }} python=${{ needs.python.result }} web=${{ needs.web.result }} sandbox=${{ needs.sandbox.result }}" >&2
-            exit 1
-          fi
-          echo "All ProofRig CI lanes passed."
+          set -euo pipefail
+          echo "changes=$CHANGES python=$PYTHON(want=$WANT_PYTHON) web=$WEB(want=$WANT_WEB) sandbox=$SANDBOX(want=$WANT_SANDBOX)"
+          test "$CHANGES" = success
+          for pair in "python:$PYTHON:$WANT_PYTHON" "web:$WEB:$WANT_WEB" "sandbox:$SANDBOX:$WANT_SANDBOX"; do
+            IFS=: read -r lane res want <<<"$pair"
+            if [[ "$want" == "true" ]]; then
+              test "$res" = success
+            else
+              [[ "$res" == "skipped" || "$res" == "success" ]]
+            fi
+          done
+          echo "All active ProofRig CI lanes passed."

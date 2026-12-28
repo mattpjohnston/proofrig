@@ -12,6 +12,7 @@ from typing import NoReturn, cast
 from .runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    IsolationMode,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
@@ -54,6 +55,15 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TIMEOUT_SEC,
         help=f"Container execution timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
     )
+    parser.add_argument(
+        "--isolation-mode",
+        choices=("out-of-container", "in-container"),
+        default="out-of-container",
+        help=(
+            "Grading isolation boundary ('out-of-container' default host-owned verifier, "
+            "or 'in-container' local-debug fallback)."
+        ),
+    )
 
     try:
         args = parser.parse_args(argv)
@@ -72,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             submission_kind=cast(SubmissionKind, args.kind),
             submission_source=source,
             config=config,
+            isolation_mode=cast(IsolationMode, args.isolation_mode),
         )
     except (
         SandboxValidationError,

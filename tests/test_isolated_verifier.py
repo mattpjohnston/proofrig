@@ -998,12 +998,17 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 "README.md",
                 "checkout.py",
                 "db.py",
+                "guest_common.py",
                 "guest_pr01_runner.py",
                 "service_base.py",
             ], staged_fix_files
 
             # Both standalone guest scripts must contain zero engine imports and zero leakage tokens.
-            for guest_path in (spec_dir / "guest_spec_runner.py", fix_dir / "guest_pr01_runner.py"):
+            for guest_path in (
+                spec_dir / "guest_spec_runner.py",
+                fix_dir / "guest_common.py",
+                fix_dir / "guest_pr01_runner.py",
+            ):
                 raw = guest_path.read_bytes()
                 assert b"import engine" not in raw
                 assert b"from engine" not in raw
@@ -1530,14 +1535,16 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 "README.md",
                 "fabric.py",
                 "fanout.py",
+                "guest_common.py",
                 "guest_pr03_runner.py",
                 "resources.py",
             ], pr03_files
-            raw3 = (pr03_dir / "guest_pr03_runner.py").read_bytes()
-            assert b"import engine" not in raw3
-            assert b"from engine" not in raw3
-            for token in pr03_starter.FORBIDDEN_LEAKAGE_TOKENS:
-                assert token.encode("utf-8") not in raw3, token
+            for staged_name3 in ("guest_common.py", "guest_pr03_runner.py"):
+                raw3 = (pr03_dir / staged_name3).read_bytes()
+                assert b"import engine" not in raw3, staged_name3
+                assert b"from engine" not in raw3, staged_name3
+                for token in pr03_starter.FORBIDDEN_LEAKAGE_TOKENS:
+                    assert token.encode("utf-8") not in raw3, (staged_name3, token)
 
             pr03_args_se = build_isolated_pr03_container_args(
                 "/usr/bin/podman",
@@ -1824,13 +1831,14 @@ class IsolatedVerifierContractTests(unittest.TestCase):
             pr02_files = sorted(p.relative_to(pr02_dir).as_posix() for p in pr02_dir.rglob("*") if p.is_file())
             assert pr02_files == [
                 "README.md",
+                "guest_common.py",
                 "guest_pr02_runner.py",
                 "kv_cache.py",
                 "scheduler.py",
                 "submitted_scheduler.py",
             ], pr02_files
 
-            for staged_name in ("README.md", "guest_pr02_runner.py", "kv_cache.py", "scheduler.py"):
+            for staged_name in ("README.md", "guest_common.py", "guest_pr02_runner.py", "kv_cache.py", "scheduler.py"):
                 raw = (pr02_dir / staged_name).read_bytes()
                 assert b"import engine" not in raw, staged_name
                 assert b"from engine" not in raw, staged_name

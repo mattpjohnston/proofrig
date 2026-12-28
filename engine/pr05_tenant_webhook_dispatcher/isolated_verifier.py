@@ -29,6 +29,7 @@ from engine.pr05_tenant_webhook_dispatcher.endpoint_client import (
     EndpointClient,
 )
 from engine.pr05_tenant_webhook_dispatcher.queue_store import DlqRecord
+from engine.pr05_tenant_webhook_dispatcher.workload import _pick_next_timestamp
 from engine.sandbox.isolated_verifier import (
     _CONTAINER_UDS_DIR,
     ISOLATION_MODE_OUT_OF_CONTAINER,
@@ -39,6 +40,7 @@ from engine.sandbox.isolated_verifier import (
     _extract_prefixed_error,
     _finish_pr01_container,
     _GuestContainerSession,
+    _is_finite_number,
     _launch_pr01_container,
     _LineTooLongError,
     _managed_uds_relays,
@@ -113,7 +115,7 @@ PR05_PROTOCOL_SPEC = FixProtocolSpec(
     guest_mounts=(
         (
             "/work:ro,Z (zero-leakage starter queue_store.py, endpoint_client.py, submitted dispatcher.py, "
-            "guest_pr05_runner.py)"
+            "guest_common.py, guest_pr05_runner.py)"
         ),
         "/data:rw,Z (SQLite queue directory)",
         "/run/proofrig-uds:ro,z (host spc_t UDS listeners: endpoint.sock, control.sock)",
@@ -134,15 +136,6 @@ PR05_PROTOCOL_SPEC = FixProtocolSpec(
 
 def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    if not isinstance(value, int | float) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
 
 
 def _is_bounded_str(value: Any, *, max_len: int = _MAX_PR05_STRING_LEN) -> TypeGuard[str]:
@@ -799,6 +792,10 @@ def stage_isolated_pr05_fix_bundle(stage_root: Path, *, submission_source: str) 
     dispatcher_path.write_text(submission_source, encoding="utf-8")
     dispatcher_path.chmod(0o644)
 
+    common_dst = stage_root / "guest_common.py"
+    shutil.copyfile(_sandbox_dir() / "guest_common.py", common_dst)
+    common_dst.chmod(0o644)
+
     runner_dst = stage_root / "guest_pr05_runner.py"
     shutil.copyfile(_sandbox_dir() / "guest_pr05_runner.py", runner_dst)
     runner_dst.chmod(0o644)
@@ -927,27 +924,6 @@ class _Pr05ScheduleOutcome:
     image_missing: bool = False
     exit_code: int = 0
     containers: tuple[str, ...] = ()
-
-
-def _pick_next_timestamp(
-    now_ms: float,
-    *,
-    candidates: list[float],
-    made_progress: bool,
-    max_virtual_ms: float,
-) -> float | None:
-    if not candidates:
-        return None
-    next_ms = min(candidates)
-    if next_ms > max_virtual_ms:
-        return None
-    if next_ms > now_ms or made_progress:
-        return next_ms
-    strictly_later = [t for t in candidates if t > now_ms]
-    if not strictly_later:
-        return None
-    target = min(strictly_later)
-    return target if target <= max_virtual_ms else None
 
 
 def _phase_failure_from_session(

@@ -2,8 +2,6 @@
 # Format: <16-hex-body-hash> <relative/path.py>::<qualname>
 # Delete entries as duplicates are removed. Never add new entries here.
 051460ca7a919d7b engine/oap_scorer.py::_format_failure_summary
-2c36822f6ea447fb engine/sandbox/guest_pr02_runner.py::_load_module_from_path
-2c36822f6ea447fb engine/sandbox/guest_pr03_runner.py::_load_module_from_path
 3434fb8ac8f2bdd2 engine/coding_sandbox.py::_drain_pipe_selector
 3e5db9343a614484 tests/test_isolated_verifier.py::_assert_isolated_invariants_consistent
 4459325cdf646a25 engine/pr01_checkout/stripe_mock.py::StripeMockServer.__init__.Handler._send_json
@@ -14,8 +12,6 @@
 5fbe13f018cd002f engine/oap_scorer.py::_read_regular_file_nofollow
 68d42b0ecbbd624d engine/inspect_adapter.py::_extract_schedule_metrics
 68d42b0ecbbd624d engine/oap_scorer.py::_extract_schedule_metrics
-69ba82a55a00da5d engine/sandbox/guest_pr02_runner.py::_read_bounded_line
-69ba82a55a00da5d engine/sandbox/guest_pr03_runner.py::_read_bounded_line
 7dfdd12c325dae3e engine/sandbox/isolated_verifier.py::UdsToTcpRelay._accept_loop
 7f933fe4896bd640 engine/coding_sandbox.py::_pgroup_alive
 7f933fe4896bd640 scripts/run_sandbox_tests.py::_process_group_alive

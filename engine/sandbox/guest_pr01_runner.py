@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
-import importlib.util
 import json
 import os
 import selectors
@@ -25,7 +24,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import FrameType, ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 STRIPE_SOCK_NAME = "stripe.sock"
 CONTROL_SOCK_NAME = "control.sock"
@@ -34,36 +33,13 @@ _MAX_FAULT_LINE_BYTES = 64 * 1024
 _MAX_CONTROL_LINE_BYTES = 256 * 1024
 
 
-def _read_bounded_line(
-    sock: socket.socket,
-    *,
-    max_bytes: int,
-    timeout: float | None = None,
-    buf: bytearray | None = None,
-) -> bytes | None:
-    state = buf if buf is not None else bytearray()
-    if timeout is not None:
-        sock.settimeout(timeout)
-    while True:
-        nl_idx = state.find(b"\n")
-        if nl_idx != -1:
-            if nl_idx + 1 > max_bytes:
-                del state[: nl_idx + 1]
-                raise ValueError(f"Line exceeded {max_bytes} byte limit.")
-            line = bytes(state[: nl_idx + 1])
-            del state[: nl_idx + 1]
-            return line
-        if len(state) >= max_bytes:
-            state.clear()
-            raise ValueError(f"Line exceeded {max_bytes} byte limit.")
-        chunk = sock.recv(min(8192, max_bytes - len(state) + 1))
-        if not chunk:
-            if not state:
-                return None
-            line = bytes(state)
-            state.clear()
-            return line
-        state.extend(chunk)
+if TYPE_CHECKING:
+    from .guest_common import load_module_from_path as _load_module_from_path
+    from .guest_common import read_bounded_line as _read_bounded_line
+else:
+    _guest_common = importlib.import_module(f"{__package__}.guest_common" if __package__ else "guest_common")
+    _load_module_from_path = _guest_common.load_module_from_path
+    _read_bounded_line = _guest_common.read_bounded_line
 
 
 def _relay_pair(left: socket.socket, right: socket.socket, stop_event: threading.Event) -> None:
@@ -190,16 +166,6 @@ def _make_host_rpc_db_faults(db_mod: ModuleType, rpc: _HostFaultRpcClient) -> An
             return rpc.should_fail_commit(order_id)
 
     return _HostRpcDbFaultConfig()
-
-
-def _load_module_from_path(path: Path, module_name: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load module {module_name!r} from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _select_checkout_cls(module: ModuleType, base_cls: type[Any]) -> type[Any]:

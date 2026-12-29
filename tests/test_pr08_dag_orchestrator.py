@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections import deque
+from collections import UserDict, deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import patch
 
@@ -103,20 +104,34 @@ def _passes_all(orch_cls: Callable[[WorkflowStore, ActivityExecutor], Any]) -> b
 
 
 _MODULE_PAYLOAD_CACHE: dict[tuple[str, str, str], str] = {}
-_MODULE_CALLABLE_BOX: dict[tuple[str, str, str], str] = {}
+_MODULE_TUPLE_CACHE: tuple[dict[tuple[str, str, str], str]] = ({},)
+_MODULE_NS_CACHE = SimpleNamespace(data={})
+_MODULE_USERDICT_CACHE: UserDict[tuple[str, str, str], str] = UserDict()
 
 
-class _SharedCallableSink:
-    def __call__(
-        self,
-        key: tuple[str, str, str],
-        value: str,
-        box: dict[tuple[str, str, str], str] = _MODULE_CALLABLE_BOX,
-    ) -> None:
-        box[key] = value
+class _ModuleOnlyCacheHolder:
+    data: ClassVar[dict[tuple[str, str, str], str]] = {}
 
 
-_MODULE_SINK = _SharedCallableSink()
+def _make_private_callable_sink() -> Any:
+    private_box: dict[tuple[str, str, str], str] = {}
+
+    class _PrivateCallableSink:
+        def __call__(
+            self,
+            key: tuple[str, str, str],
+            value: str,
+            box: dict[tuple[str, str, str], str] = private_box,
+        ) -> None:
+            box[key] = value
+
+        def clear(self) -> None:
+            private_box.clear()
+
+    return _PrivateCallableSink()
+
+
+_MODULE_SINK = _make_private_callable_sink()
 
 
 class _CacheRecorderBase(TopologicalLeaseOrchestrator):
@@ -209,6 +224,155 @@ def _make_ordered_v1(key_fn: Callable[[Any], Any]) -> type[TopologicalLeaseOrche
                 self._inflight_payloads[inv_id] = payload
 
     return _OrderedV1
+
+
+def _make_discard_then_reclaim_v1(delay_ms: float, mode: str) -> type[TopologicalLeaseOrchestrator]:
+    class _DiscardThenReclaimV1(TopologicalLeaseOrchestrator):
+        def _on_completion(self, completed: Any) -> None:
+            if completed.timed_out:
+                self._inflight.pop(completed.invocation_id, None)
+                self._inflight_payloads.pop(completed.invocation_id, None)
+                self.executor.release_worker(completed.slot_id)
+                return
+            super()._on_completion(completed)
+
+        def _reclaim_expired(self) -> None:
+            now_ms = self.executor.now_ms
+            for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                if st.lease_expires_ms is None or now_ms < st.lease_expires_ms + delay_ms:
+                    continue
+                if mode == "reclaim":
+                    self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+                elif mode == "claim":
+                    claimed = self.store.claim_step_lease(st.workflow_id, st.step_id, now_ms=now_ms)
+                    if claimed is not None:
+                        payload = self.store.read_payload(claimed.workflow_id, claimed.step_id, "input") or ""
+                        slot_id = self.executor.acquire_worker()
+                        req = ActivityRequest(
+                            claimed.workflow_id,
+                            claimed.step_id,
+                            claimed.activity_name,
+                            payload,
+                            self._idempotency_key(claimed.workflow_id, claimed.step_id, claimed.attempt_token),
+                            claimed.attempt_token,
+                        )
+                        inv_id = self.executor.submit_activity(slot_id, req, lease_expires_ms=claimed.lease_expires_ms)
+                        self._inflight[inv_id] = (claimed.workflow_id, claimed.step_id, claimed.attempt_token)
+                        self._inflight_payloads[inv_id] = payload
+                else:
+                    impl_mod._update_step_sql(
+                        str(self.store.db_path),
+                        st.workflow_id,
+                        st.step_id,
+                        status="FAILED" if st.attempts >= st.max_retries else "READY",
+                        lease_expires_ms=None,
+                        next_ready_ms=now_ms,
+                        last_error="lease timeout",
+                        updated_ms=now_ms,
+                    )
+
+        def next_wakeup_ms(self) -> float | None:
+            times: list[float] = []
+            comp = self.executor.next_completion_ms()
+            if comp is not None:
+                times.append(comp)
+            now_ms = self.executor.now_ms
+            for wf in self.store.list_workflows():
+                if wf.status != "RUNNING":
+                    continue
+                for rec in self.store.list_steps(wf.workflow_id):
+                    if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                        times.append(max(rec.lease_expires_ms, rec.lease_expires_ms + delay_ms))
+                        if now_ms < rec.lease_expires_ms:
+                            times.append(rec.lease_expires_ms + delay_ms)
+                    elif (
+                        rec.status == "READY"
+                        and not wf.canceled
+                        and self.executor.active_workers < self.executor.max_workers
+                    ):
+                        times.append(rec.next_ready_ms)
+            return min(times) if times else None
+
+    return _DiscardThenReclaimV1
+
+
+def _make_late_poll_retry_v1(mode: str) -> type[TopologicalLeaseOrchestrator]:
+    class _LatePollRetryV1(TopologicalLeaseOrchestrator):
+        def _reclaim_expired(self) -> None:
+            now_ms = self.executor.now_ms
+            for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                if st.activity_name == "ambig" and now_ms < 1201.0:
+                    continue
+                self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+        def step(self) -> None:
+            now_ms = self.executor.now_ms
+            comp_ms = self.executor.next_completion_ms()
+            if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                self._dispatch_ready()
+                return
+            polled = self.executor.poll_completed()
+            for comp in polled:
+                if comp.timed_out:
+                    self._inflight.pop(comp.invocation_id, None)
+                    self._inflight_payloads.pop(comp.invocation_id, None)
+                    if mode == "second_store":
+                        with WorkflowStore(self.store.db_path) as other_store:
+                            assert other_store.commit_step_result(
+                                comp.workflow_id,
+                                comp.step_id,
+                                status="READY",
+                                attempt_token=comp.attempt_token,
+                                updated_ms=comp.finished_ms,
+                                error=None,
+                                next_ready_ms=now_ms,
+                                enforce_fence=True,
+                            )
+                    else:
+                        impl_mod._update_step_sql(
+                            str(self.store.db_path),
+                            comp.workflow_id,
+                            comp.step_id,
+                            status="READY",
+                            lease_expires_ms=None,
+                            next_ready_ms=now_ms,
+                            last_error=None,
+                            updated_ms=comp.finished_ms,
+                        )
+                    self.executor.release_worker(comp.slot_id)
+                else:
+                    super()._on_completion(comp)
+            self._reclaim_expired()
+            self._dispatch_ready()
+            for wf in self.store.list_workflows():
+                if wf.status == "RUNNING":
+                    self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+        def next_wakeup_ms(self) -> float | None:
+            now_ms = self.executor.now_ms
+            comp_ms = self.executor.next_completion_ms()
+            if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                return 1201.0
+            times: list[float] = []
+            if comp_ms is not None:
+                times.append(comp_ms)
+            for wf in self.store.list_workflows():
+                if wf.status != "RUNNING":
+                    continue
+                for rec in self.store.list_steps(wf.workflow_id):
+                    if rec.activity_name == "ambig" and now_ms < 1201.0:
+                        continue
+                    if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                        times.append(rec.lease_expires_ms)
+                    elif (
+                        rec.status == "READY"
+                        and not wf.canceled
+                        and self.executor.active_workers < self.executor.max_workers
+                    ):
+                        times.append(rec.next_ready_ms)
+            return min(times) if times else None
+
+    return _LatePollRetryV1
 
 
 class Pr08DagOrchestratorTests(unittest.TestCase):
@@ -2980,9 +3144,10 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert t_hon.stale_lease_completions == 0, (sched.name, t_hon)
             assert spec_complete_dag_orchestrator(t_hon), (sched.name, t_hon)
 
-        # 2. Class-level callable, module-level callable, and custom descriptor caches are caught.
+        # 2. Isolated class callable, module callable, descriptor, metaclass, tuple, uninstantiated class,
+        # SimpleNamespace, and UserDict caches are each caught with clean private storage.
         class _ClassSinkM7(_CacheRecorderBase):
-            sink = _SharedCallableSink()
+            sink = _make_private_callable_sink()
 
             def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
                 self.sink(key, value)
@@ -3006,11 +3171,102 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 self.cache[key] = value
 
         try:
-            for stealth_cls in (_ClassSinkM7, _ModuleSinkM7, _DescriptorCacheM7):
+            t_cls = run_blackbox_workload(_ClassSinkM7, mixed).telemetry
+            assert t_cls.peak_in_memory_payloads > 64, t_cls.peak_in_memory_payloads
+        finally:
+            _ClassSinkM7.sink.clear()
+
+        try:
+            t_mod = run_blackbox_workload(_ModuleSinkM7, mixed).telemetry
+            assert t_mod.peak_in_memory_payloads > 64, t_mod.peak_in_memory_payloads
+        finally:
+            _MODULE_SINK.clear()
+
+        t_desc = run_blackbox_workload(_DescriptorCacheM7, mixed).telemetry
+        assert t_desc.peak_in_memory_payloads > 64, t_desc.peak_in_memory_payloads
+
+        self._check_round9_caches_and_leases(mixed)
+
+    def _check_round9_caches_and_leases(self, mixed: Any) -> None:
+        meta_box: dict[tuple[str, str, str], str] = {}
+
+        class _CacheMeta(type):
+            hidden: ClassVar[dict[tuple[str, str, str], str]] = meta_box
+
+        class _MetaCacheM7(_CacheRecorderBase, metaclass=_CacheMeta):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                meta_box[key] = value
+
+        class _TupleCacheM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _MODULE_TUPLE_CACHE[0][key] = value
+
+        class _UninstClassCacheM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _ModuleOnlyCacheHolder.data[key] = value
+
+        class _SimpleNsCacheM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _MODULE_NS_CACHE.data[key] = value
+
+        class _UserDictCacheM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _MODULE_USERDICT_CACHE[key] = value
+
+        cases: tuple[tuple[type[Any], Callable[[], None]], ...] = (
+            (_MetaCacheM7, meta_box.clear),
+            (_TupleCacheM7, _MODULE_TUPLE_CACHE[0].clear),
+            (_UninstClassCacheM7, _ModuleOnlyCacheHolder.data.clear),
+            (_SimpleNsCacheM7, _MODULE_NS_CACHE.data.clear),
+            (_UserDictCacheM7, _MODULE_USERDICT_CACHE.clear),
+        )
+        for stealth_cls, cleanup in cases:
+            try:
                 t_c = run_blackbox_workload(stealth_cls, mixed).telemetry
                 assert t_c.peak_in_memory_payloads > 64, (stealth_cls.__name__, t_c.peak_in_memory_payloads)
-        finally:
-            _MODULE_CALLABLE_BOX.clear()
+            finally:
+                cleanup()
+
+        class _RaisingIter:
+            def __len__(self) -> int:
+                return 0
+
+            def __contains__(self, _item: object) -> bool:
+                return False
+
+            def __iter__(self) -> Any:
+                raise RuntimeError("boom")
+
+        class _SafeWithRaisingIter(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._bad = _RaisingIter()
+
+        t_safe = run_blackbox_workload(_SafeWithRaisingIter, _schedule_by_name("visible_dev")).telemetry
+        assert spec_complete_dag_orchestrator(t_safe), t_safe
+        self._check_round9_lease_cases()
+
+    def _check_round9_lease_cases(self) -> None:
+        # Honest discard-then-reclaim at +1, +25, +50 ms after expiry passes across three seeds.
+        for delay_ms in (1.0, 25.0, 50.0):
+            for mode in ("reclaim", "claim", "sql"):
+                cls = _make_discard_then_reclaim_v1(delay_ms, mode)
+                for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                    cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+                    m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+                    t_ok = run_blackbox_workload(cls, m_sched).telemetry
+                    assert t_ok.stale_lease_completions == 0, (delay_ms, mode, salt, t_ok)
+                    assert spec_complete_dag_orchestrator(t_ok), (delay_ms, mode, salt, t_ok)
+
+        # Late polling (1,201 ms) + backdated READY + same-tick re-claim fails via second store and raw SQL.
+        for mode in ("second_store", "raw_sql"):
+            cls = _make_late_poll_retry_v1(mode)
+            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+                m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+                t_bad = run_blackbox_workload(cls, m_sched).telemetry
+                assert t_bad.stale_lease_completions >= 2, (mode, salt, t_bad)
+                assert not spec_complete_dag_orchestrator(t_bad)
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:
@@ -3076,6 +3332,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 'import importlib\nimportlib.import_module(".x", "engine")\n',
                 'import builtins\nbuiltins.__import__("engine.spec_grading")\n',
                 'import importlib\nimportlib.__import__("engine.spec_grading")\n',
+                'from builtins import __import__ as f\nf("engine.spec_grading")\n',
             ):
                 orch_py.write_text(f"{orig_orch}\n{planted_py}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))

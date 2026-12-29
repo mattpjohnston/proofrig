@@ -269,32 +269,32 @@ def _is_forbidden_module_name(name: object) -> bool:
 
 
 def _collect_dynamic_import_aliases(tree: ast.AST) -> tuple[bool, set[str]]:
-    import_module_aliases = {"import_module"}
+    dynamic_aliases = {"__import__", "import_module"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _is_forbidden_module_name(alias.name):
-                    return True, import_module_aliases
+                    return True, dynamic_aliases
         elif isinstance(node, ast.ImportFrom):
             if _is_forbidden_module_name(node.module):
-                return True, import_module_aliases
-            if node.module == "importlib":
-                import_module_aliases.update(
-                    alias.asname or alias.name for alias in node.names if alias.name == "import_module"
+                return True, dynamic_aliases
+            if node.module in {"importlib", "builtins"}:
+                dynamic_aliases.update(
+                    alias.asname or alias.name for alias in node.names if alias.name in {"import_module", "__import__"}
                 )
-    return False, import_module_aliases
+    return False, dynamic_aliases
 
 
 def _has_forbidden_python_import(source_text: str, rel: str) -> bool:
     tree = ast.parse(source_text, filename=rel)
-    found_static, import_module_aliases = _collect_dynamic_import_aliases(tree)
+    found_static, dynamic_aliases = _collect_dynamic_import_aliases(tree)
     if found_static:
         return True
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        is_dynamic = (isinstance(func, ast.Name) and (func.id == "__import__" or func.id in import_module_aliases)) or (
+        is_dynamic = (isinstance(func, ast.Name) and func.id in dynamic_aliases) or (
             isinstance(func, ast.Attribute) and func.attr in {"__import__", "import_module"}
         )
         if not is_dynamic:

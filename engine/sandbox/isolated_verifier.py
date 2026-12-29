@@ -72,14 +72,17 @@ from engine.sandbox.runtime import (
     _validate_run_id,
     _validate_submission_source,
     _wait_container_proc,
+    accepts_seed_config_kwarg,
     detect_runtime,
     inspect_image_digest,
+    is_private_scenario_id,
     is_selinux_enforcing,
     new_submission_id,
     oci_mount_tempdir,
     resolve_effective_image,
     resolve_image_digest,
     short_uds_tempdir,
+    validate_seed_salt,
     validate_uds_path,
 )
 
@@ -135,7 +138,6 @@ _FORBIDDEN_TELEMETRY_KEYS: frozenset[str] = frozenset(
 )
 _SUPPORTED_SCENARIOS: frozenset[str] = frozenset({"pr01", "pr02", "pr03"})
 _PRIVATE_VERIFIER_DIR_RE = re.compile(r"^(pr[0-9][0-9])_[a-z0-9_]+$")
-_PRIVATE_SCENARIO_ID_RE = re.compile(r"^pr(?:0[4-9]|[1-9][0-9])$")
 
 
 class GuestProtocolError(ValueError):
@@ -171,8 +173,8 @@ class PrivateIsolatedScenarioProvider:
 
     scenario: PrivateScenarioId
     protocol_spec: FixProtocolSpec
-    collect_spec_observations: Callable[[], tuple[SpecObservation, ...]]
-    grade_fix: Callable[[str, SandboxConfig | None], SandboxGradeResult]
+    collect_spec_observations: Callable[..., tuple[SpecObservation, ...]]
+    grade_fix: Callable[..., SandboxGradeResult]
 
 
 @runtime_checkable
@@ -286,7 +288,7 @@ def _validate_private_provider(provider: PrivateIsolatedScenarioProvider) -> Non
         raise SandboxValidationError(
             f"Cannot override built-in public scenario {provider.scenario!r} with a private verifier."
         )
-    if _PRIVATE_SCENARIO_ID_RE.fullmatch(provider.scenario) is None:
+    if not is_private_scenario_id(provider.scenario):
         raise SandboxValidationError(f"Invalid private scenario id: {provider.scenario!r}")
     if provider.protocol_spec.scenario != provider.scenario:
         raise SandboxValidationError(
@@ -350,7 +352,7 @@ def _discover_private_verifiers() -> None:
         _PRIVATE_DISCOVERY_STATE["done"] = True
 
 
-def _validate_sandbox_config(cfg: SandboxConfig) -> None:
+def _validate_sandbox_config(cfg: SandboxConfig, *, allow_seed_salt: bool = False) -> None:
     if (
         not math.isfinite(cfg.timeout_sec)
         or cfg.timeout_sec <= 0.0
@@ -358,6 +360,40 @@ def _validate_sandbox_config(cfg: SandboxConfig) -> None:
         or cfg.cleanup_timeout_sec <= 0.0
     ):
         raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
+    validate_seed_salt(cfg.seed_salt)
+    if cfg.seed_salt is not None and not allow_seed_salt:
+        raise SandboxValidationError("seed_salt rotation is not supported by this verifier.")
+
+
+def _resolve_isolated_seed_config(
+    scenario: IsolatedScenarioId,
+    submission_kind: SubmissionKind,
+    seed_salt: str | None,
+) -> tuple[str | None, Any]:
+    """Validate `seed_salt` and derive a host-side seed config when supported in sandbox mode."""
+    validated_salt = validate_seed_salt(seed_salt)
+    if validated_salt is None:
+        return None, None
+    if scenario in _SUPPORTED_SCENARIOS:
+        raise SandboxValidationError(f"Seed salt rotation is not supported for scenario {scenario!r} in sandbox mode.")
+    _discover_private_verifiers()
+    provider = _PRIVATE_SCENARIO_PROVIDERS.get(scenario)
+    if provider is None:
+        raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
+    from engine.pack import get_private_pack_provider  # noqa: PLC0415
+
+    pack_provider = get_private_pack_provider(scenario)
+    if pack_provider is None or not callable(pack_provider.derive_seed_config):
+        raise SandboxValidationError(f"Seed salt rotation is not supported for scenario {scenario!r} in sandbox mode.")
+    target_fn = provider.collect_spec_observations if submission_kind == "spec" else provider.grade_fix
+    if not accepts_seed_config_kwarg(target_fn):
+        raise SandboxValidationError(
+            f"Seed salt rotation is not supported for scenario {scenario!r} ({submission_kind}) in sandbox mode."
+        )
+    derived = pack_provider.derive_seed_config(validated_salt)
+    if derived is None:
+        raise SandboxValidationError(f"derive_seed_config returned None for scenario {scenario!r}.")
+    return validated_salt, derived
 
 
 def _canonical_json(payload: Any) -> str:
@@ -380,8 +416,14 @@ def sanitize_telemetry_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def collect_spec_observations(scenario: IsolatedScenarioId) -> tuple[SpecObservation, ...]:
+def collect_spec_observations(
+    scenario: IsolatedScenarioId,
+    *,
+    seed_config: Any | None = None,
+) -> tuple[SpecObservation, ...]:
     """Run all reference and mutant implementations on the host and extract label-free telemetry."""
+    if scenario in _SUPPORTED_SCENARIOS and seed_config is not None:
+        raise SandboxValidationError(f"Seed salt rotation is not supported for scenario {scenario!r} in sandbox mode.")
     if scenario == "pr01":
         schedules = (pr01_grader.make_visible_schedule(), pr01_grader.make_withheld_schedule())
         runs_by_impl = pr01_grader.run_all_implementations(schedules, max_workers=1)
@@ -422,6 +464,12 @@ def collect_spec_observations(scenario: IsolatedScenarioId) -> tuple[SpecObserva
     _discover_private_verifiers()
     provider = _PRIVATE_SCENARIO_PROVIDERS.get(scenario)
     if provider is not None:
+        if seed_config is not None:
+            if not accepts_seed_config_kwarg(provider.collect_spec_observations):
+                raise SandboxValidationError(
+                    f"Seed salt rotation is not supported for scenario {scenario!r} (spec) in sandbox mode."
+                )
+            return provider.collect_spec_observations(seed_config=seed_config)
         return provider.collect_spec_observations()
 
     raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
@@ -1050,6 +1098,7 @@ def grade_spec_isolated(
     config: SandboxConfig | None = None,
     observations: Sequence[SpecObservation] | None = None,
     rng: random.Random | None = None,
+    seed_config: Any | None = None,
 ) -> SandboxGradeResult:
     """Grade Track B (`spec.py`) strictly out-of-container with zero grader files mounted."""
     cfg = config or SandboxConfig()
@@ -1057,7 +1106,9 @@ def grade_spec_isolated(
         _discover_private_verifiers()
         if scenario not in _PRIVATE_SCENARIO_PROVIDERS:
             raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
-    _validate_sandbox_config(cfg)
+    _validate_sandbox_config(cfg, allow_seed_salt=True)
+    _, derived_seed_config = _resolve_isolated_seed_config(scenario, "spec", cfg.seed_salt)
+    effective_seed_config = seed_config if seed_config is not None else derived_seed_config
     validated_source = _validate_submission_source(submission_source)
     image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
@@ -1082,7 +1133,12 @@ def grade_spec_isolated(
         return early_err
 
     t0 = time.perf_counter()
-    host_observations = tuple(observations) if observations is not None else collect_spec_observations(scenario)
+    if observations is not None:
+        host_observations = tuple(observations)
+    elif effective_seed_config is not None:
+        host_observations = collect_spec_observations(scenario, seed_config=effective_seed_config)
+    else:
+        host_observations = collect_spec_observations(scenario)
     eval_items, guest_records = build_shuffled_spec_batch(host_observations, rng=rng)
     stdin_payload = json.dumps(
         {"protocol": SPEC_GUEST_PROTOCOL, "records": guest_records},
@@ -6459,6 +6515,7 @@ def grade_submission_isolated(
     config: SandboxConfig | None = None,
 ) -> SandboxGradeResult:
     """Top-level out-of-container grading dispatcher for Track B and Track A across installed scenarios."""
+    cfg = config or SandboxConfig()
     if scenario not in _SUPPORTED_SCENARIOS:
         _discover_private_verifiers()
         if scenario not in _PRIVATE_SCENARIO_PROVIDERS:
@@ -6467,18 +6524,22 @@ def grade_submission_isolated(
         return grade_spec_isolated(
             scenario=scenario,
             submission_source=submission_source,
-            config=config,
+            config=cfg,
         )
     if submission_kind == "fix":
+        _validate_sandbox_config(cfg, allow_seed_salt=True)
+        validated_salt, derived_seed_config = _resolve_isolated_seed_config(scenario, "fix", cfg.seed_salt)
         if scenario == "pr01":
-            return Pr01OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
+            return Pr01OutOfContainerFixVerifier().grade_fix(submission_source, config=cfg)
         if scenario == "pr02":
-            return Pr02OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
+            return Pr02OutOfContainerFixVerifier().grade_fix(submission_source, config=cfg)
         if scenario == "pr03":
-            return Pr03OutOfContainerFixVerifier().grade_fix(submission_source, config=config)
+            return Pr03OutOfContainerFixVerifier().grade_fix(submission_source, config=cfg)
         provider = _PRIVATE_SCENARIO_PROVIDERS.get(scenario)
         if provider is not None:
-            return provider.grade_fix(submission_source, config)
+            if validated_salt is not None:
+                return provider.grade_fix(submission_source, cfg, seed_config=derived_seed_config)
+            return provider.grade_fix(submission_source, cfg)
     raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
 
 

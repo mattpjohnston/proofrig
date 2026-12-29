@@ -67,6 +67,7 @@ from engine.sandbox.runtime import (
     new_submission_id,
     oci_mount_tempdir,
     resolve_effective_image,
+    validate_seed_salt,
 )
 
 PR06_GUEST_PROTOCOL = "proofrig-isolated-fix-pr06/v1"
@@ -2314,6 +2315,18 @@ def collect_spec_observations(
     )
 
 
+def _resolve_pr06_seed_config(
+    cfg: SandboxConfig,
+    seed_config: pr06_workload.ScheduleSeedConfig | None,
+) -> pr06_workload.ScheduleSeedConfig:
+    validated_salt = validate_seed_salt(cfg.seed_salt)
+    if seed_config is not None:
+        return seed_config
+    if validated_salt is not None:
+        return pr06_workload.derive_seed_config(validated_salt)
+    return pr06_workload.ScheduleSeedConfig()
+
+
 def grade_pr06_fix_isolated(
     submission_source: str,
     *,
@@ -2322,8 +2335,8 @@ def grade_pr06_fix_isolated(
 ) -> SandboxGradeResult:
     """Grade PR-06 Track A (`storage_engine.py`) strictly out-of-container across all 3 schedules."""
     cfg = config or SandboxConfig()
-    seed = seed_config if seed_config is not None else pr06_workload.ScheduleSeedConfig()
-    _validate_sandbox_config(cfg)
+    _validate_sandbox_config(cfg, allow_seed_salt=True)
+    seed = _resolve_pr06_seed_config(cfg, seed_config)
     validated_source = _validate_submission_source(submission_source)
     image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
@@ -2403,8 +2416,13 @@ def grade_pr06_fix_isolated(
     )
 
 
-def _grade_pr06_provider_fix(submission_source: str, config: SandboxConfig | None) -> SandboxGradeResult:
-    return grade_pr06_fix_isolated(submission_source=submission_source, config=config)
+def _grade_pr06_provider_fix(
+    submission_source: str,
+    config: SandboxConfig | None,
+    *,
+    seed_config: pr06_workload.ScheduleSeedConfig | None = None,
+) -> SandboxGradeResult:
+    return grade_pr06_fix_isolated(submission_source=submission_source, config=config, seed_config=seed_config)
 
 
 PRIVATE_ISOLATED_SCENARIO = PrivateIsolatedScenarioProvider(

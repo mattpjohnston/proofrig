@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ IsolationMode = Literal["in-container", "out-of-container"]
 DEFAULT_IMAGE = "docker.io/library/python:3.14-slim"
 MAX_SUBMISSION_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
+MAX_SEED_SALT_BYTES = 256
 DEFAULT_TIMEOUT_SEC = 45.0
 DEFAULT_CLEANUP_TIMEOUT_SEC = 5.0
 RUNTIME_PROBE_TIMEOUT_SEC = 10.0
@@ -49,6 +51,37 @@ SANDBOX_RUN_LABEL_KEY = "proofrig.run"
 def is_private_scenario_id(scenario: str) -> bool:
     """Return True when `scenario` matches the canonical range for private scenario IDs."""
     return _PRIVATE_SCENARIO_ID_RE.fullmatch(scenario) is not None
+
+
+def validate_seed_salt(seed_salt: str | None) -> str | None:
+    """Validate an optional fault-seed rotation salt, failing closed on malformed input."""
+    if seed_salt is None:
+        return None
+    if not isinstance(seed_salt, str):
+        raise SandboxValidationError(f"seed_salt must be a string, got {type(seed_salt).__name__}.")
+    if not seed_salt or not seed_salt.strip():
+        raise SandboxValidationError("seed_salt must not be empty or whitespace-only.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in seed_salt):
+        raise SandboxValidationError("seed_salt must not contain control characters.")
+    try:
+        encoded = seed_salt.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SandboxValidationError("seed_salt must be valid UTF-8.") from exc
+    if len(encoded) > MAX_SEED_SALT_BYTES:
+        raise SandboxValidationError(f"seed_salt must not exceed {MAX_SEED_SALT_BYTES} UTF-8 bytes.")
+    return seed_salt
+
+
+def accepts_seed_config_kwarg(fn: Any) -> bool:
+    """Return True when `fn` accepts `seed_config=...` as a keyword argument."""
+    params = inspect.signature(fn).parameters
+    param = params.get("seed_config")
+    if param is not None:
+        return param.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 _SCENARIO_PACKAGES: dict[ScenarioId, str] = {
@@ -80,6 +113,7 @@ class SandboxConfig:
     tmpfs_size_mb: int = 128
     max_output_bytes: int = MAX_OUTPUT_BYTES
     allow_env_image_override: bool = True
+    seed_salt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -603,14 +637,19 @@ def _copy_clean_python_tree(src: Path, dst: Path) -> None:
             target.chmod(0o644)
 
 
-def stage_spec_grading_module(src_dir: Path, dst_dir: Path) -> None:
-    """Copy `spec_grading.py` from `src_dir` to `dst_dir`, rejecting missing or symlinked files."""
-    src = src_dir / "spec_grading.py"
+def stage_engine_module(src_dir: Path, dst_dir: Path, filename: str) -> None:
+    """Copy a trusted top-level engine module from `src_dir` to `dst_dir`, rejecting missing or symlinked files."""
+    src = src_dir / filename
     if src.is_symlink() or not src.is_file():
         raise SandboxValidationError(f"Refusing to stage missing or symlinked helper: {src}")
-    dst = dst_dir / "spec_grading.py"
+    dst = dst_dir / filename
     shutil.copyfile(src, dst)
     dst.chmod(0o644)
+
+
+def stage_spec_grading_module(src_dir: Path, dst_dir: Path) -> None:
+    """Copy `spec_grading.py` from `src_dir` to `dst_dir`, rejecting missing or symlinked files."""
+    stage_engine_module(src_dir, dst_dir, "spec_grading.py")
 
 
 def _stage_bundle(
@@ -1221,6 +1260,8 @@ def grade_submission_in_sandbox(
         raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
     if submission_kind not in {"spec", "fix"}:
         raise SandboxValidationError(f"Unknown submission_kind: {submission_kind!r}")
+    if validate_seed_salt(cfg.seed_salt) is not None:
+        raise SandboxValidationError(f"Seed salt rotation is not supported for scenario {scenario!r} in sandbox mode.")
     if (
         not math.isfinite(cfg.timeout_sec)
         or cfg.timeout_sec <= 0

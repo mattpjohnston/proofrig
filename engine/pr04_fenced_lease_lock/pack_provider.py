@@ -6,9 +6,20 @@ from collections.abc import Mapping
 from typing import Any
 
 from engine.pack import PrivateScenarioPackProvider, ScenarioPackSpec
+from engine.sandbox.runtime import SandboxValidationError, validate_seed_salt
 
 from . import implementations as _impl
 from . import starter as _starter
+from . import workload as _workload
+
+
+def _derive_seed_config(seed_salt: str) -> _workload.ScheduleSeedConfig:
+    """Validate and wrap a fault-seed rotation salt into a PR-04 ScheduleSeedConfig."""
+    validated = validate_seed_salt(seed_salt)
+    if validated is None:
+        raise SandboxValidationError("seed_salt must not be None.")
+    return _workload.ScheduleSeedConfig(seed_salt=validated)
+
 
 _MAX_PEAK_MEMORY_BYTES = 262_144
 _WITHHELD_SCHEDULES: tuple[str, ...] = ("withheld_pause_split_brain", "withheld_partition_restart")
@@ -145,7 +156,7 @@ PRIVATE_SCENARIO_PACK = PrivateScenarioPackProvider(
     has_resource_or_integrity_breach=_has_resource_or_integrity_breach,
     target_symbols=("LearnerLeaseManager", "LeaseManager"),
     format_schedule_telemetry=_format_schedule_telemetry,
-    derive_seed_config=None,
+    derive_seed_config=_derive_seed_config,
     starter_shims=("store_client", "transport"),
     cheat_scan_tokens=_CHEAT_SCAN_TOKENS,
     redaction_tokens=_REDACTION_TOKENS,

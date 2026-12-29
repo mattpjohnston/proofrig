@@ -55,6 +55,7 @@ from engine.sandbox.runtime import (
     SandboxValidationError,
     SubmissionKind,
     grade_submission_in_sandbox,
+    validate_seed_salt,
 )
 
 _HUMAN_STDERR_TAIL_MAX_CHARS = 800
@@ -288,16 +289,23 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
 def _cmd_grade(args: argparse.Namespace) -> int:
     scenario = normalize_scenario_id(args.scenario, allow_private=True)
     isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "out-of-container"))
-    if args.server and getattr(args, "_isolation_mode_explicit", False):
+    if args.server is not None and getattr(args, "_isolation_mode_explicit", False):
         raise SandboxValidationError(
             "--isolation-mode cannot be combined with --server. Remove --server to run local isolated grading."
         )
+    if args.server is not None and args.seed_salt is not None:
+        raise SandboxValidationError(
+            "--seed-salt cannot be combined with --server. Remove --server to run local rotated grading."
+        )
+    if args.server is not None and not args.server.strip():
+        raise SandboxValidationError("--server must be a non-empty URL.")
+    validated_seed_salt = validate_seed_salt(args.seed_salt)
     source = (
         args.file.read_bytes().decode("utf-8") if args.file is not None else sys.stdin.buffer.read().decode("utf-8")
     )
     label = args.file.name if args.file is not None else "stdin"
 
-    if args.server:
+    if args.server is not None:
         payload = _submit_over_http(
             args.server,
             scenario=scenario,
@@ -312,6 +320,7 @@ def _cmd_grade(args: argparse.Namespace) -> int:
             image=args.image if args.image is not None else DEFAULT_IMAGE,
             timeout_sec=args.timeout,
             allow_env_image_override=args.image is None,
+            seed_salt=validated_seed_salt,
         )
         result = grade_submission_in_sandbox(
             scenario=scenario,
@@ -407,6 +416,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         model_id=args.model_id,
         reasoning_effort=args.reasoning_effort,
         coding_network_policy=args.coding_network_policy,
+        seed_salt=args.seed_salt,
         **extract_preflight_eval_kwargs(args),
     )
     records = run_eval(config)
@@ -488,6 +498,11 @@ def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         default="unspecified",
         help="Coding-phase network policy ('unspecified', 'api-allowlist-proxy', or 'api-allowlist-oci').",
     )
+    p_eval.add_argument(
+        "--seed-salt",
+        default=None,
+        help="Optional salt for deterministic private-scenario fault-seed rotation.",
+    )
     add_preflight_eval_args(p_eval)
     p_eval.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
 
@@ -544,6 +559,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "Grading isolation boundary ('out-of-container' default host-owned verifier, "
             "or 'in-container' local-debug fallback)."
         ),
+    )
+    p_grade.add_argument(
+        "--seed-salt",
+        default=None,
+        help="Optional salt for deterministic private-scenario fault-seed rotation (rejected with --server).",
     )
     p_grade.add_argument("--json", action="store_true", help="Emit raw JSON verdict.")
 

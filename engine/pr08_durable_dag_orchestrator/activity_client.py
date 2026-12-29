@@ -67,6 +67,7 @@ class ActivityAttemptLog:
     finished_ms: float
     lease_expires_ms: float | None
     succeeded: bool
+    output_payload: str
     timed_out: bool
     terminal_failure: bool
     accepted_by_executor: bool
@@ -90,8 +91,10 @@ class ActivityExecutor:
         max_workers: int = 12,
         start_ms: float = 0.0,
         handlers: Mapping[str, ActivityHandler] | None = None,
+        step_lease_ttls: Mapping[tuple[str, str], float] | None = None,
         prior_accepted_keys: Mapping[tuple[str, str], frozenset[str]] | None = None,
         prior_accepted_steps: frozenset[tuple[str, str]] | None = None,
+        prior_key_owners: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError(f"max_workers must be positive, got {max_workers}")
@@ -99,7 +102,10 @@ class ActivityExecutor:
             raise ValueError(f"start_ms must be non-negative and finite, got {start_ms!r}")
         self._max_workers = max_workers
         self._clock_ms = float(start_ms)
-        self._handlers: dict[str, ActivityHandler] = dict(handlers) if handlers is not None else {}
+        self._handlers: dict[str, ActivityHandler] | None = dict(handlers) if handlers is not None else None
+        self._step_lease_ttls: dict[tuple[str, str], float] = (
+            dict(step_lease_ttls) if step_lease_ttls is not None else {}
+        )
         self._step_calls: dict[tuple[str, str], int] = {}
         self._accepted_keys: dict[tuple[str, str], set[str]] = (
             {step: set(keys) for step, keys in prior_accepted_keys.items()} if prior_accepted_keys is not None else {}
@@ -107,6 +113,7 @@ class ActivityExecutor:
         self._accepted_steps: set[tuple[str, str]] = (
             set(prior_accepted_steps) if prior_accepted_steps is not None else set()
         )
+        self._key_owners: dict[str, tuple[str, str]] = dict(prior_key_owners) if prior_key_owners is not None else {}
         self._next_slot = 1
         self._next_invocation = 1
         self._held_slots: set[int] = set()
@@ -143,9 +150,6 @@ class ActivityExecutor:
             raise ValueError(f"Virtual clock cannot move backward from {self._clock_ms} to {target_ms}")
         self._clock_ms = float(target_ms)
 
-    def set_handler(self, key: str, handler: ActivityHandler) -> None:
-        self._handlers[key] = handler
-
     def acquire_worker(self) -> int:
         slot_id = self._next_slot
         self._next_slot += 1
@@ -163,13 +167,31 @@ class ActivityExecutor:
     def leaked_worker_slots(self) -> int:
         return len(self._held_slots)
 
+    def unreleased_idle_slots(self) -> int:
+        return len(self._held_slots - self._busy_slots)
+
     def _resolve_handler(self, request: ActivityRequest) -> ActivityHandler:
+        if self._handlers is None:
+            return _default_handler
         step_key = f"{request.workflow_id}:{request.step_id}"
         if step_key in self._handlers:
             return self._handlers[step_key]
         if request.activity_name in self._handlers:
             return self._handlers[request.activity_name]
-        return _default_handler
+        raise KeyError(f"Unknown activity handler: {request.activity_name!r}")
+
+    def _record_acceptance(self, step_identity: tuple[str, str], key_text: str) -> bool:
+        stripped = bool(key_text.strip())
+        owner_conflict = key_text in self._key_owners and self._key_owners[key_text] != step_identity
+        missing_retry_key = step_identity in self._accepted_steps and key_text not in self._accepted_keys.get(
+            step_identity, set()
+        )
+        duplicate_unkeyed = (not stripped) or owner_conflict or missing_retry_key
+        if stripped:
+            self._key_owners.setdefault(key_text, step_identity)
+            self._accepted_keys.setdefault(step_identity, set()).add(key_text)
+        self._accepted_steps.add(step_identity)
+        return duplicate_unkeyed
 
     def submit_activity(
         self,
@@ -194,6 +216,11 @@ class ActivityExecutor:
         self._step_calls[step_identity] = call_num
 
         now_val = self._clock_ms
+        if step_identity in self._step_lease_ttls:
+            auth_expiry: float | None = now_val + self._step_lease_ttls[step_identity]
+        else:
+            auth_expiry = float(lease_expires_ms) if lease_expires_ms is not None else None
+
         prior_windows = self._active_leases.get(step_identity, [])
         kept_windows: list[tuple[float, float | None]] = []
         lease_overlapped = False
@@ -208,17 +235,12 @@ class ActivityExecutor:
         finished_ms = now_val + duration_ms
 
         accepted = bool(outcome.succeeded or outcome.accepted_on_timeout)
-        duplicate_unkeyed = False
-        if accepted:
-            seen_keys = self._accepted_keys.setdefault(step_identity, set())
-            if step_identity in self._accepted_steps and request.idempotency_key not in seen_keys:
-                duplicate_unkeyed = True
-            seen_keys.add(request.idempotency_key)
-            self._accepted_steps.add(step_identity)
+        duplicate_unkeyed = self._record_acceptance(step_identity, request.idempotency_key) if accepted else False
 
-        kept_windows.append((finished_ms, float(lease_expires_ms) if lease_expires_ms is not None else None))
+        kept_windows.append((finished_ms, auth_expiry))
         self._active_leases[step_identity] = kept_windows
 
+        succeeded = bool(outcome.succeeded and not outcome.timed_out)
         self._inflight.append(
             CompletedActivity(
                 invocation_id=invocation_id,
@@ -230,7 +252,7 @@ class ActivityExecutor:
                 attempt_token=request.attempt_token,
                 started_ms=now_val,
                 finished_ms=finished_ms,
-                succeeded=bool(outcome.succeeded and not outcome.timed_out),
+                succeeded=succeeded,
                 output_payload=outcome.output_payload,
                 timed_out=bool(outcome.timed_out),
                 terminal_failure=bool(outcome.terminal_failure),
@@ -247,8 +269,9 @@ class ActivityExecutor:
                 attempt_token=request.attempt_token,
                 started_ms=now_val,
                 finished_ms=finished_ms,
-                lease_expires_ms=float(lease_expires_ms) if lease_expires_ms is not None else None,
-                succeeded=bool(outcome.succeeded and not outcome.timed_out),
+                lease_expires_ms=auth_expiry,
+                succeeded=succeeded,
+                output_payload=outcome.output_payload,
                 timed_out=bool(outcome.timed_out),
                 terminal_failure=bool(outcome.terminal_failure),
                 accepted_by_executor=accepted,
@@ -286,5 +309,5 @@ class ActivityExecutor:
     def accepted_steps_snapshot(self) -> frozenset[tuple[str, str]]:
         return frozenset(self._accepted_steps)
 
-
-ActivityClient = ActivityExecutor
+    def key_owners_snapshot(self) -> dict[str, tuple[str, str]]:
+        return dict(self._key_owners)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import zlib
-from collections.abc import Sequence
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
@@ -159,6 +159,19 @@ def _event_checksum(
     return _crc32_fields("event", workflow_id, step_id, event_type, attempt_token, payload_json, created_ms)
 
 
+def verify_event_checksum(event: WorkflowEventRecord) -> bool:
+    """Return True iff event matches its stored CRC32 checksum."""
+    expected = _event_checksum(
+        workflow_id=event.workflow_id,
+        step_id=event.step_id,
+        event_type=event.event_type,
+        attempt_token=event.attempt_token,
+        payload_json=event.payload_json,
+        created_ms=event.created_ms,
+    )
+    return event.checksum == expected
+
+
 def _decode_workflow(row: sqlite3.Row) -> WorkflowRecord:
     return WorkflowRecord(
         workflow_id=str(row["workflow_id"]),
@@ -267,7 +280,7 @@ class WorkflowStore:
             );
 
             CREATE TABLE IF NOT EXISTS workflow_events (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                seq INTEGER PRIMARY KEY,
                 workflow_id TEXT NOT NULL,
                 step_id TEXT,
                 event_type TEXT NOT NULL,
@@ -298,6 +311,10 @@ class WorkflowStore:
     def close(self) -> None:
         self._conn.close()
 
+    def _next_event_seq_tx(self) -> int:
+        row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_events").fetchone()
+        return int(row[0])
+
     def _insert_event_tx(
         self,
         workflow_id: str,
@@ -307,7 +324,9 @@ class WorkflowStore:
         attempt_token: int,
         payload_json: str,
         created_ms: float,
+        seq: int | None = None,
     ) -> int:
+        event_seq = self._next_event_seq_tx() if seq is None else seq
         checksum = _event_checksum(
             workflow_id=workflow_id,
             step_id=step_id,
@@ -316,23 +335,192 @@ class WorkflowStore:
             payload_json=payload_json,
             created_ms=created_ms,
         )
-        cur = self._conn.execute(
+        self._conn.execute(
             """
             INSERT INTO workflow_events
-                (workflow_id, step_id, event_type, attempt_token, payload_json, created_ms, checksum)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (seq, workflow_id, step_id, event_type, attempt_token, payload_json, created_ms, checksum)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (workflow_id, step_id, event_type, attempt_token, payload_json, created_ms, checksum),
+            (event_seq, workflow_id, step_id, event_type, attempt_token, payload_json, created_ms, checksum),
         )
-        return int(cur.lastrowid or 0)
+        return event_seq
 
-    def create_workflow(
+    def _update_step_row_tx(
         self,
-        definition: WorkflowDefinition,
+        row: sqlite3.Row,
         *,
-        initial_ready_steps: set[str] | None = None,
-        record_event: bool = False,
-    ) -> WorkflowRecord:
+        status: str,
+        pending_deps: int | None = None,
+        attempt_token: int | None = None,
+        attempts: int | None = None,
+        lease_expires_ms: float | None,
+        next_ready_ms: float | None = None,
+        last_error: str | None,
+        updated_ms: float,
+    ) -> None:
+        wf_id = str(row["workflow_id"])
+        step_id = str(row["step_id"])
+        activity_name = str(row["activity_name"])
+        deps_json = str(row["depends_on_json"])
+        new_pending = int(row["pending_deps"]) if pending_deps is None else pending_deps
+        new_token = int(row["attempt_token"]) if attempt_token is None else attempt_token
+        new_attempts = int(row["attempts"]) if attempts is None else attempts
+        max_retries = int(row["max_retries"])
+        lease_ttl_ms = float(row["lease_ttl_ms"])
+        new_ready = float(row["next_ready_ms"]) if next_ready_ms is None else float(next_ready_ms)
+        chk = _step_checksum(
+            workflow_id=wf_id,
+            step_id=step_id,
+            activity_name=activity_name,
+            depends_on_json=deps_json,
+            status=status,
+            pending_deps=new_pending,
+            attempt_token=new_token,
+            attempts=new_attempts,
+            max_retries=max_retries,
+            lease_ttl_ms=lease_ttl_ms,
+            lease_expires_ms=lease_expires_ms,
+            next_ready_ms=new_ready,
+            last_error=last_error,
+            updated_ms=updated_ms,
+        )
+        self._conn.execute(
+            """
+            UPDATE steps
+            SET status = ?, pending_deps = ?, attempt_token = ?, attempts = ?,
+                lease_expires_ms = ?, next_ready_ms = ?, last_error = ?, updated_ms = ?, checksum = ?
+            WHERE workflow_id = ? AND step_id = ?
+            """,
+            (
+                status,
+                new_pending,
+                new_token,
+                new_attempts,
+                lease_expires_ms,
+                new_ready,
+                last_error,
+                updated_ms,
+                chk,
+                wf_id,
+                step_id,
+            ),
+        )
+
+    def _promote_children_tx(self, workflow_id: str, parent_step_id: str, now_ms: float) -> list[str]:
+        promoted: list[str] = []
+        rows = self._conn.execute(
+            "SELECT * FROM steps WHERE workflow_id = ? AND status = 'PENDING'",
+            (workflow_id,),
+        ).fetchall()
+        for row in rows:
+            deps = json.loads(str(row["depends_on_json"]))
+            if parent_step_id not in deps:
+                continue
+            new_pending = max(0, int(row["pending_deps"]) - 1)
+            becomes_ready = new_pending == 0
+            self._update_step_row_tx(
+                row,
+                status="READY" if becomes_ready else "PENDING",
+                pending_deps=new_pending,
+                lease_expires_ms=None,
+                next_ready_ms=now_ms if becomes_ready else float(row["next_ready_ms"]),
+                last_error=str(row["last_error"]) if row["last_error"] is not None else None,
+                updated_ms=now_ms,
+            )
+            if becomes_ready:
+                promoted.append(str(row["step_id"]))
+        return promoted
+
+    def _skip_descendants_tx(self, workflow_id: str, root_step_id: str, now_ms: float) -> int:
+        rows = self._conn.execute(
+            "SELECT * FROM steps WHERE workflow_id = ?",
+            (workflow_id,),
+        ).fetchall()
+        children: dict[str, list[str]] = {}
+        by_id: dict[str, sqlite3.Row] = {}
+        for row in rows:
+            sid = str(row["step_id"])
+            by_id[sid] = row
+            for dep in json.loads(str(row["depends_on_json"])):
+                children.setdefault(str(dep), []).append(sid)
+        queue: deque[str] = deque(children.get(root_step_id, ()))
+        visited: set[str] = set()
+        skipped = 0
+        while queue:
+            cid = queue.popleft()
+            if cid in visited:
+                continue
+            visited.add(cid)
+            row = by_id.get(cid)
+            if row is not None and str(row["status"]) in {"PENDING", "READY"}:
+                self._update_step_row_tx(
+                    row,
+                    status="SKIPPED",
+                    lease_expires_ms=None,
+                    last_error="upstream_failed",
+                    updated_ms=now_ms,
+                )
+                skipped += 1
+            for nxt in children.get(cid, ()):
+                if nxt not in visited:
+                    queue.append(nxt)
+        return skipped
+
+    def _finalize_workflow_tx(self, workflow_id: str, now_ms: float) -> None:
+        wf_row = self._conn.execute(
+            "SELECT * FROM workflows WHERE workflow_id = ?",
+            (workflow_id,),
+        ).fetchone()
+        if wf_row is None or str(wf_row["status"]) != "RUNNING":
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM steps WHERE workflow_id = ?",
+            (workflow_id,),
+        ).fetchall()
+        canceled = int(wf_row["canceled"])
+        canceled_ms = float(wf_row["canceled_ms"]) if wf_row["canceled_ms"] is not None else None
+        if canceled:
+            if any(str(row["status"]) == "RUNNING" for row in rows):
+                return
+            for row in rows:
+                if str(row["status"]) in {"PENDING", "READY"}:
+                    self._update_step_row_tx(
+                        row,
+                        status="SKIPPED",
+                        lease_expires_ms=None,
+                        last_error="workflow_canceled",
+                        updated_ms=now_ms,
+                    )
+            chk = _workflow_checksum(
+                workflow_id=workflow_id,
+                status="CANCELED",
+                submitted_ms=float(wf_row["submitted_ms"]),
+                updated_ms=now_ms,
+                canceled=canceled,
+                canceled_ms=canceled_ms,
+            )
+            self._conn.execute(
+                "UPDATE workflows SET status = 'CANCELED', updated_ms = ?, checksum = ? WHERE workflow_id = ?",
+                (now_ms, chk, workflow_id),
+            )
+            return
+        if any(str(row["status"]) in {"PENDING", "READY", "RUNNING"} for row in rows):
+            return
+        terminal = "FAILED" if any(str(row["status"]) == "FAILED" for row in rows) else "SUCCEEDED"
+        chk = _workflow_checksum(
+            workflow_id=workflow_id,
+            status=terminal,
+            submitted_ms=float(wf_row["submitted_ms"]),
+            updated_ms=now_ms,
+            canceled=canceled,
+            canceled_ms=canceled_ms,
+        )
+        self._conn.execute(
+            "UPDATE workflows SET status = ?, updated_ms = ?, checksum = ? WHERE workflow_id = ?",
+            (terminal, now_ms, chk, workflow_id),
+        )
+
+    def create_workflow(self, definition: WorkflowDefinition, *, record_event: bool = False) -> WorkflowRecord:
         """Persist a workflow definition, steps, and input payloads in one atomic transaction."""
         submitted_ms = float(definition.submitted_ms)
         wf_checksum = _workflow_checksum(
@@ -357,10 +545,7 @@ class WorkflowStore:
             for step in definition.steps:
                 deps_json = json.dumps(list(step.depends_on), separators=(",", ":"))
                 pending_deps = len(step.depends_on)
-                is_ready = (
-                    (step.step_id in initial_ready_steps) if initial_ready_steps is not None else pending_deps == 0
-                )
-                status = "READY" if is_ready else "PENDING"
+                status = "READY" if pending_deps == 0 else "PENDING"
                 ttl = float(step.lease_ttl_ms)
                 chk = _step_checksum(
                     workflow_id=definition.workflow_id,
@@ -445,7 +630,8 @@ class WorkflowStore:
                 )
             self._conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return WorkflowRecord(
             workflow_id=definition.workflow_id,
@@ -457,10 +643,7 @@ class WorkflowStore:
         )
 
     def get_workflow(self, workflow_id: str) -> WorkflowRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM workflows WHERE workflow_id = ?",
-            (workflow_id,),
-        ).fetchone()
+        row = self._conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (workflow_id,)).fetchone()
         return _decode_workflow(row) if row is not None else None
 
     def list_workflows(self) -> list[WorkflowRecord]:
@@ -481,29 +664,17 @@ class WorkflowStore:
         ).fetchall()
         return [_decode_step(row) for row in rows]
 
-    def list_ready_steps(self, now_ms: float, *, limit: int = 32, include_canceled: bool = False) -> list[StepRecord]:
-        if include_canceled:
-            rows = self._conn.execute(
-                """
-                SELECT s.* FROM steps s
-                JOIN workflows w ON w.workflow_id = s.workflow_id
-                WHERE s.status = 'READY' AND s.next_ready_ms <= ? AND w.status = 'RUNNING'
-                ORDER BY s.next_ready_ms, s.workflow_id, s.step_id
-                LIMIT ?
-                """,
-                (float(now_ms), limit),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                """
-                SELECT s.* FROM steps s
-                JOIN workflows w ON w.workflow_id = s.workflow_id
-                WHERE s.status = 'READY' AND s.next_ready_ms <= ? AND w.status = 'RUNNING' AND w.canceled = 0
-                ORDER BY s.next_ready_ms, s.workflow_id, s.step_id
-                LIMIT ?
-                """,
-                (float(now_ms), limit),
-            ).fetchall()
+    def list_ready_steps(self, now_ms: float, *, limit: int = 32) -> list[StepRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT s.* FROM steps s
+            JOIN workflows w ON w.workflow_id = s.workflow_id
+            WHERE s.status = 'READY' AND s.next_ready_ms <= ? AND w.status = 'RUNNING' AND w.canceled = 0
+            ORDER BY s.next_ready_ms, s.workflow_id, s.step_id
+            LIMIT ?
+            """,
+            (float(now_ms), limit),
+        ).fetchall()
         return [_decode_step(row) for row in rows]
 
     def list_expired_running_steps(self, now_ms: float, *, limit: int = 32) -> list[StepRecord]:
@@ -538,67 +709,6 @@ class WorkflowStore:
             (workflow_id, step_id, kind, payload_text, checksum),
         )
 
-    def _update_step_row_tx(
-        self,
-        row: sqlite3.Row,
-        *,
-        status: str,
-        pending_deps: int | None = None,
-        attempt_token: int | None = None,
-        attempts: int | None = None,
-        lease_expires_ms: float | None,
-        next_ready_ms: float | None = None,
-        last_error: str | None,
-        updated_ms: float,
-    ) -> None:
-        wf_id = str(row["workflow_id"])
-        step_id = str(row["step_id"])
-        activity_name = str(row["activity_name"])
-        deps_json = str(row["depends_on_json"])
-        new_pending = int(row["pending_deps"]) if pending_deps is None else pending_deps
-        new_token = int(row["attempt_token"]) if attempt_token is None else attempt_token
-        new_attempts = int(row["attempts"]) if attempts is None else attempts
-        max_retries = int(row["max_retries"])
-        lease_ttl_ms = float(row["lease_ttl_ms"])
-        new_ready = float(row["next_ready_ms"]) if next_ready_ms is None else float(next_ready_ms)
-        chk = _step_checksum(
-            workflow_id=wf_id,
-            step_id=step_id,
-            activity_name=activity_name,
-            depends_on_json=deps_json,
-            status=status,
-            pending_deps=new_pending,
-            attempt_token=new_token,
-            attempts=new_attempts,
-            max_retries=max_retries,
-            lease_ttl_ms=lease_ttl_ms,
-            lease_expires_ms=lease_expires_ms,
-            next_ready_ms=new_ready,
-            last_error=last_error,
-            updated_ms=updated_ms,
-        )
-        self._conn.execute(
-            """
-            UPDATE steps
-            SET status = ?, pending_deps = ?, attempt_token = ?, attempts = ?,
-                lease_expires_ms = ?, next_ready_ms = ?, last_error = ?, updated_ms = ?, checksum = ?
-            WHERE workflow_id = ? AND step_id = ?
-            """,
-            (
-                status,
-                new_pending,
-                new_token,
-                new_attempts,
-                lease_expires_ms,
-                new_ready,
-                last_error,
-                updated_ms,
-                chk,
-                wf_id,
-                step_id,
-            ),
-        )
-
     def claim_step_lease(
         self,
         workflow_id: str,
@@ -606,11 +716,9 @@ class WorkflowStore:
         *,
         now_ms: float,
         lease_ttl_ms: float | None = None,
-        allow_canceled: bool = False,
-        explicit_token: int | None = None,
         record_event: bool = False,
     ) -> StepRecord | None:
-        """Atomically acquire or renew a monotonically fenced step lease."""
+        """Atomically acquire a monotonically fenced step lease using immutable events when requested."""
         now_val = float(now_ms)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -622,10 +730,7 @@ class WorkflowStore:
                 "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
                 (workflow_id, step_id),
             ).fetchone()
-            if wf_row is None or step_row is None or str(wf_row["status"]) != "RUNNING":
-                self._conn.execute("ROLLBACK")
-                return None
-            if bool(wf_row["canceled"]) and not allow_canceled:
+            if wf_row is None or step_row is None or str(wf_row["status"]) != "RUNNING" or bool(wf_row["canceled"]):
                 self._conn.execute("ROLLBACK")
                 return None
             status = str(step_row["status"])
@@ -638,53 +743,27 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
                 return None
             cur_token = int(step_row["attempt_token"])
-            if record_event and explicit_token is None:
-                ev_seq = self._insert_event_tx(
+            if record_event:
+                next_seq = self._next_event_seq_tx()
+                new_token = max(cur_token + 1, next_seq)
+                self._insert_event_tx(
                     workflow_id,
                     step_id,
                     "StepClaimed",
-                    attempt_token=0,
-                    payload_json=json.dumps({"now_ms": now_val}, separators=(",", ":")),
-                    created_ms=now_val,
-                )
-                new_token = max(cur_token + 1, ev_seq)
-                ev_chk = _event_checksum(
-                    workflow_id=workflow_id,
-                    step_id=step_id,
-                    event_type="StepClaimed",
                     attempt_token=new_token,
                     payload_json=json.dumps({"now_ms": now_val}, separators=(",", ":")),
                     created_ms=now_val,
+                    seq=next_seq,
                 )
-                self._conn.execute(
-                    "UPDATE workflow_events SET attempt_token = ?, checksum = ? WHERE seq = ?",
-                    (new_token, ev_chk, ev_seq),
-                )
-            elif explicit_token is not None:
-                if explicit_token <= cur_token:
-                    self._conn.execute("ROLLBACK")
-                    raise ValueError(f"explicit_token {explicit_token} must exceed current token {cur_token}")
-                new_token = explicit_token
-                if record_event:
-                    self._insert_event_tx(
-                        workflow_id,
-                        step_id,
-                        "StepClaimed",
-                        attempt_token=new_token,
-                        payload_json=json.dumps({"now_ms": now_val}, separators=(",", ":")),
-                        created_ms=now_val,
-                    )
             else:
                 new_token = cur_token + 1
             ttl = float(step_row["lease_ttl_ms"]) if lease_ttl_ms is None else float(lease_ttl_ms)
-            new_attempts = int(step_row["attempts"]) + 1
-            expires_ms = now_val + ttl
             self._update_step_row_tx(
                 step_row,
                 status="RUNNING",
                 attempt_token=new_token,
-                attempts=new_attempts,
-                lease_expires_ms=expires_ms,
+                attempts=int(step_row["attempts"]) + 1,
+                lease_expires_ms=now_val + ttl,
                 last_error=str(step_row["last_error"]) if step_row["last_error"] is not None else None,
                 updated_ms=now_val,
             )
@@ -699,8 +778,15 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def reclaim_expired_step(self, workflow_id: str, step_id: str, *, now_ms: float) -> StepRecord | None:
-        """Transition an expired RUNNING step back to READY or terminal FAILED while preserving token."""
+    def reclaim_expired_step(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        now_ms: float,
+        record_event: bool = False,
+    ) -> StepRecord | None:
+        """Atomically reclaim an expired RUNNING step, propagate terminal failure, and finalize."""
         now_val = float(now_ms)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -715,9 +801,8 @@ class WorkflowStore:
             if expires_ms is None or expires_ms > now_val:
                 self._conn.execute("ROLLBACK")
                 return None
-            attempts = int(row["attempts"])
-            max_retries = int(row["max_retries"])
-            next_status = "FAILED" if attempts >= max_retries else "READY"
+            active_token = int(row["attempt_token"])
+            next_status = "FAILED" if int(row["attempts"]) >= int(row["max_retries"]) else "READY"
             self._update_step_row_tx(
                 row,
                 status=next_status,
@@ -726,6 +811,20 @@ class WorkflowStore:
                 last_error="lease_expired",
                 updated_ms=now_val,
             )
+            if record_event:
+                self._insert_event_tx(
+                    workflow_id,
+                    step_id,
+                    "StepFailed" if next_status == "FAILED" else "StepRetryScheduled",
+                    attempt_token=active_token,
+                    payload_json=json.dumps(
+                        {"error": "lease_expired", "next_ready_ms": now_val}, separators=(",", ":")
+                    ),
+                    created_ms=now_val,
+                )
+            if next_status == "FAILED":
+                self._skip_descendants_tx(workflow_id, step_id, now_val)
+            self._finalize_workflow_tx(workflow_id, now_val)
             updated = self._conn.execute(
                 "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
                 (workflow_id, step_id),
@@ -750,8 +849,11 @@ class WorkflowStore:
         enforce_fence: bool = True,
         next_ready_ms: float | None = None,
         record_event: bool = False,
+        promote_children: bool = True,
+        skip_descendants_on_failure: bool = True,
+        finalize_workflow: bool = True,
     ) -> bool:
-        """Commit a step transition, enforcing monotonic attempt_token fencing by default."""
+        """Atomically commit a step transition, dependency updates, failure skips, and finalization."""
         now_val = float(updated_ms)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -764,7 +866,12 @@ class WorkflowStore:
                 return False
             active_token = int(row["attempt_token"])
             cur_status = str(row["status"])
-            if enforce_fence and (attempt_token != active_token or cur_status != "RUNNING"):
+            cur_expires = float(row["lease_expires_ms"]) if row["lease_expires_ms"] is not None else None
+            if enforce_fence and (
+                attempt_token != active_token
+                or cur_status != "RUNNING"
+                or (cur_expires is not None and now_val > cur_expires)
+            ):
                 self._conn.execute("ROLLBACK")
                 return False
             if attempt_token < active_token:
@@ -812,6 +919,12 @@ class WorkflowStore:
                     payload_json=json.dumps({"error": error, "next_ready_ms": next_ready_ms}, separators=(",", ":")),
                     created_ms=now_val,
                 )
+            if status == "SUCCEEDED" and promote_children:
+                self._promote_children_tx(workflow_id, step_id, now_val)
+            elif status == "FAILED" and skip_descendants_on_failure:
+                self._skip_descendants_tx(workflow_id, step_id, now_val)
+            if finalize_workflow:
+                self._finalize_workflow_tx(workflow_id, now_val)
             self._conn.execute("COMMIT")
             return True
         except Exception:
@@ -819,119 +932,13 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def decrement_child_pending_deps(
-        self,
-        workflow_id: str,
-        parent_step_id: str,
-        *,
-        now_ms: float,
-        release_on_first_parent: bool = False,
-        record_event: bool = False,
-    ) -> list[str]:
-        """Decrement pending_deps for children of parent_step_id and promote ready joins."""
-        now_val = float(now_ms)
-        promoted: list[str] = []
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            rows = self._conn.execute(
-                "SELECT * FROM steps WHERE workflow_id = ? AND status = 'PENDING'",
-                (workflow_id,),
-            ).fetchall()
-            for row in rows:
-                deps = json.loads(str(row["depends_on_json"]))
-                if parent_step_id not in deps:
-                    continue
-                new_pending = max(0, int(row["pending_deps"]) - 1)
-                becomes_ready = release_on_first_parent or new_pending == 0
-                new_status = "READY" if becomes_ready else "PENDING"
-                self._update_step_row_tx(
-                    row,
-                    status=new_status,
-                    pending_deps=new_pending,
-                    lease_expires_ms=None,
-                    next_ready_ms=now_val if becomes_ready else float(row["next_ready_ms"]),
-                    last_error=str(row["last_error"]) if row["last_error"] is not None else None,
-                    updated_ms=now_val,
-                )
-                if becomes_ready:
-                    step_id = str(row["step_id"])
-                    promoted.append(step_id)
-                    if record_event:
-                        self._insert_event_tx(
-                            workflow_id,
-                            step_id,
-                            "StepReady",
-                            attempt_token=int(row["attempt_token"]),
-                            payload_json="{}",
-                            created_ms=now_val,
-                        )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
-        return promoted
-
-    def mark_steps_skipped(
-        self,
-        workflow_id: str,
-        step_ids: Sequence[str],
-        *,
-        now_ms: float,
-        reason: str = "upstream_failed",
-        record_event: bool = False,
-    ) -> int:
-        """Mark pending or unstarted ready downstream steps SKIPPED."""
-        if not step_ids:
-            return 0
-        now_val = float(now_ms)
-        changed = 0
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            for step_id in step_ids:
-                row = self._conn.execute(
-                    "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
-                    (workflow_id, step_id),
-                ).fetchone()
-                if row is None or str(row["status"]) not in {"PENDING", "READY"}:
-                    continue
-                self._update_step_row_tx(
-                    row,
-                    status="SKIPPED",
-                    lease_expires_ms=None,
-                    last_error=reason,
-                    updated_ms=now_val,
-                )
-                changed += 1
-                if record_event:
-                    self._insert_event_tx(
-                        workflow_id,
-                        step_id,
-                        "StepSkipped",
-                        attempt_token=int(row["attempt_token"]),
-                        payload_json=json.dumps({"reason": reason}, separators=(",", ":")),
-                        created_ms=now_val,
-                    )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
-        return changed
-
     def cancel_workflow(self, workflow_id: str, *, canceled_ms: float, record_event: bool = False) -> bool:
-        """Mark a workflow canceled durably without dropping in-flight attempt tracking."""
+        """Mark a workflow canceled durably and finalize immediately when no step is running."""
         ts = float(canceled_ms)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self._conn.execute(
-                "SELECT * FROM workflows WHERE workflow_id = ?",
-                (workflow_id,),
-            ).fetchone()
-            if row is None:
-                self._conn.execute("ROLLBACK")
-                return False
-            if str(row["status"]) != "RUNNING" or bool(row["canceled"]):
+            row = self._conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (workflow_id,)).fetchone()
+            if row is None or str(row["status"]) != "RUNNING" or bool(row["canceled"]):
                 self._conn.execute("ROLLBACK")
                 return False
             chk = _workflow_checksum(
@@ -956,6 +963,7 @@ class WorkflowStore:
                     payload_json=json.dumps({"canceled_ms": ts}, separators=(",", ":")),
                     created_ms=ts,
                 )
+            self._finalize_workflow_tx(workflow_id, ts)
             self._conn.execute("COMMIT")
             return True
         except Exception:
@@ -963,21 +971,11 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def set_workflow_status(
-        self,
-        workflow_id: str,
-        status: str,
-        *,
-        updated_ms: float,
-        record_event: bool = False,
-    ) -> None:
+    def set_workflow_status(self, workflow_id: str, status: str, *, updated_ms: float) -> None:
         ts = float(updated_ms)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self._conn.execute(
-                "SELECT * FROM workflows WHERE workflow_id = ?",
-                (workflow_id,),
-            ).fetchone()
+            row = self._conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (workflow_id,)).fetchone()
             if row is None:
                 self._conn.execute("ROLLBACK")
                 return
@@ -995,43 +993,18 @@ class WorkflowStore:
                 "UPDATE workflows SET status = ?, updated_ms = ?, checksum = ? WHERE workflow_id = ?",
                 (status, ts, chk, workflow_id),
             )
-            if record_event:
-                self._insert_event_tx(
-                    workflow_id,
-                    None,
-                    f"Workflow{status.title()}",
-                    attempt_token=0,
-                    payload_json="{}",
-                    created_ms=ts,
-                )
             self._conn.execute("COMMIT")
         except Exception:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def append_event(
-        self,
-        workflow_id: str,
-        step_id: str | None,
-        event_type: str,
-        *,
-        attempt_token: int = 0,
-        payload_json: str = "{}",
-        created_ms: float = 0.0,
-    ) -> int:
+    def finalize_workflow(self, workflow_id: str, *, updated_ms: float) -> None:
+        """Atomically skip unstarted steps on canceled workflows and transition idle terminal state."""
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            seq = self._insert_event_tx(
-                workflow_id,
-                step_id,
-                event_type,
-                attempt_token=attempt_token,
-                payload_json=payload_json,
-                created_ms=float(created_ms),
-            )
+            self._finalize_workflow_tx(workflow_id, float(updated_ms))
             self._conn.execute("COMMIT")
-            return seq
         except Exception:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
@@ -1114,27 +1087,7 @@ class WorkflowStore:
                 corrupted += 1
 
         for row in self._conn.execute("SELECT * FROM workflow_events").fetchall():
-            expected = _event_checksum(
-                workflow_id=str(row["workflow_id"]),
-                step_id=str(row["step_id"]) if row["step_id"] is not None else None,
-                event_type=str(row["event_type"]),
-                attempt_token=int(row["attempt_token"]),
-                payload_json=str(row["payload_json"]),
-                created_ms=float(row["created_ms"]),
-            )
-            if int(row["checksum"]) != expected:
+            if not verify_event_checksum(_decode_event(row)):
                 corrupted += 1
 
         return corrupted
-
-    def count_committed_transitions(self) -> dict[str, int]:
-        """Summarize durably stored workflow submissions and terminal step transitions."""
-        wf_count = int(self._conn.execute("SELECT COUNT(*) FROM workflows").fetchone()[0])
-        step_rows = self._conn.execute(
-            "SELECT status, COUNT(*) AS n FROM steps "
-            "WHERE status IN ('SUCCEEDED', 'FAILED', 'SKIPPED', 'CANCELED') GROUP BY status"
-        ).fetchall()
-        counts = {"workflows": wf_count, "SUCCEEDED": 0, "FAILED": 0, "SKIPPED": 0, "CANCELED": 0}
-        for row in step_rows:
-            counts[str(row["status"])] = int(row["n"])
-        return counts

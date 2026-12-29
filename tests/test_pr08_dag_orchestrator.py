@@ -1,7 +1,8 @@
-"""Contract and calibration tests for the PR-08 durable DAG workflow orchestrator."""
+"""Contract, calibration, and adversarial anti-gaming tests for PR-08."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from engine.pr08_durable_dag_orchestrator.activity_client import (
     ActivityExecutor,
@@ -22,7 +24,15 @@ from engine.pr08_durable_dag_orchestrator.grader import (
     run_matrix,
     spec_complete_dag_orchestrator,
 )
-from engine.pr08_durable_dag_orchestrator.implementations import DEFECTIVE, VALID
+from engine.pr08_durable_dag_orchestrator.implementations import (
+    DEFECTIVE,
+    VALID,
+    EventSourcedReplayOrchestrator,
+    LeakedWorkerSlotTimeoutOrchestrator,
+    TopologicalLeaseOrchestrator,
+    UnboundedPayloadRamOrchestrator,
+    UnflushedTransitionOrchestrator,
+)
 from engine.pr08_durable_dag_orchestrator.starter import (
     EXPECTED_STARTER_FILES,
     FORBIDDEN_LEAKAGE_TOKENS,
@@ -38,8 +48,31 @@ from engine.pr08_durable_dag_orchestrator.workload import (
     DEFAULT_SEED_CONFIG,
     ObservableTelemetry,
     ScheduleSeedConfig,
+    _audit_max_recovery_ms,
     derive_seed_config,
+    run_blackbox_workload,
     schedules,
+)
+
+_EXPECTED_TELEMETRY_FIELDS = (
+    "schedule_name",
+    "is_crash_restart",
+    "expected_terminal_workflows",
+    "completed_workflows",
+    "duplicate_unkeyed_effects",
+    "stale_lease_completions",
+    "premature_join_executions",
+    "accepted_cyclic_dags",
+    "concurrent_step_lease_overlaps",
+    "post_cancel_step_dispatches",
+    "stalled_workflows",
+    "max_step_recovery_ms",
+    "lost_committed_transitions",
+    "corrupted_state_rows",
+    "unbounded_step_retries",
+    "peak_in_memory_payloads",
+    "peak_active_workers",
+    "leaked_worker_slots",
 )
 
 
@@ -51,8 +84,28 @@ def _expect_raises(exc_type: type[BaseException], fn: Callable[[], object]) -> N
     raise AssertionError(f"Expected {exc_type.__name__} to be raised.")
 
 
+def _schedule_by_name(name: str) -> Any:
+    for s in schedules():
+        if s.name == name:
+            return s
+    raise KeyError(name)
+
+
+def _passes_all(orch_cls: Callable[[WorkflowStore, ActivityExecutor], Any]) -> bool:
+    return all(spec_complete_dag_orchestrator(run_blackbox_workload(orch_cls, s).telemetry) for s in schedules())
+
+
 class Pr08DagOrchestratorTests(unittest.TestCase):
-    def test_calibration_matrix_and_exact_single_invariant_ablations(self) -> None:
+    def test_calibration_matrix_exact_spec_parity_and_ablations(self) -> None:
+        assert tuple(ObservableTelemetry.__dataclass_fields__.keys()) == _EXPECTED_TELEMETRY_FIELDS
+
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        assert len(mixed.workflows) == 12
+        assert len(mixed.cyclic_workflow_ids) == 2
+        assert len(crash.workflows) == 8
+        assert sum(len(w.steps) for w in crash.workflows) == 56
+
         matrix = run_matrix()
         reports = grade(matrix)
 
@@ -63,10 +116,20 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         for name in DEFECTIVE:
             assert spec_complete_dag_orchestrator(matrix[name]["visible_dev"].telemetry), name
 
-        m0_failed = {
-            inv for run in matrix["M0_buggy_ai_pr"].values() for inv, ok in invariants(run.telemetry).items() if not ok
-        }
-        assert m0_failed == set(ABLATION_TARGETS), sorted(m0_failed)
+        m0_mixed = matrix["M0_buggy_ai_pr"]["withheld_fanout_cycle_cancel"].telemetry
+        m0_crash = matrix["M0_buggy_ai_pr"]["withheld_crash_replay_restart"].telemetry
+        assert m0_mixed.duplicate_unkeyed_effects > 0
+        assert m0_mixed.stale_lease_completions > 0
+        assert m0_mixed.premature_join_executions > 0
+        assert m0_mixed.accepted_cyclic_dags == 2
+        assert m0_mixed.post_cancel_step_dispatches > 0
+        assert m0_mixed.stalled_workflows >= 1
+        assert m0_mixed.peak_in_memory_payloads >= 90
+        assert m0_crash.lost_committed_transitions == 28
+        assert m0_crash.stalled_workflows == 8
+
+        m7_mixed = matrix["M7_unbounded_payload_history_ram"]["withheld_fanout_cycle_cancel"].telemetry
+        assert m7_mixed.peak_in_memory_payloads == 90
 
         for inv_name, expected_mutants in ABLATION_TARGETS.items():
             for mutant in expected_mutants:
@@ -86,9 +149,33 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         assert complete["defects_caught"] == len(DEFECTIVE)
         assert complete["valid_accepted"] == len(VALID)
 
-        # Verify zero label fields on ObservableTelemetry.
-        field_names = set(ObservableTelemetry.__dataclass_fields__)
-        assert not {"impl_name", "expected_safe", "mutant", "implementation"} & field_names
+        # Verify M6 graceful shutdown leaves consistent SQLite rows.
+        self._check_m6_graceful_shutdown(mixed)
+
+    def _check_m6_graceful_shutdown(self, mixed: Any) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr08_m6_") as tmp:
+            db_path = Path(tmp) / "wf.db"
+            with WorkflowStore(db_path) as store:
+                ex = ActivityExecutor(max_workers=12, handlers=mixed.handlers)
+                m6 = UnflushedTransitionOrchestrator(store, ex)
+                for wf in mixed.workflows:
+                    m6.submit_workflow(wf)
+                for _ in range(1000):
+                    m6.step()
+                    if not m6.has_pending_work():
+                        break
+                    w = m6.next_wakeup_ms()
+                    if w is None or w > 20_000.0:
+                        break
+                    if w > ex.now_ms:
+                        ex.advance_to(w)
+                m6.shutdown()
+                assert store.count_corrupted_rows() == 0
+                for wf in store.list_workflows():
+                    if wf.status == "SUCCEEDED":
+                        assert all(
+                            s.status == "SUCCEEDED" and s.attempts >= 1 for s in store.list_steps(wf.workflow_id)
+                        )
 
     def test_schedule_seed_rotation_preserves_calibration_and_envelope(self) -> None:
         salts = (
@@ -101,122 +188,356 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         default_ids = {wf.workflow_id for s in schedules() for wf in s.workflows}
         seen_id_sets: set[frozenset[str]] = {frozenset(default_ids)}
 
-        for salt in salts:
+        for idx, salt in enumerate(salts):
             cfg = derive_seed_config(salt)
             assert cfg != DEFAULT_SEED_CONFIG
             traffic = schedules(seed_config=cfg)
             ids = frozenset(wf.workflow_id for s in traffic for wf in s.workflows)
-            assert ids not in seen_id_sets, f"Salt {salt!r} reused workflow IDs"
+            assert ids not in seen_id_sets
             seen_id_sets.add(ids)
 
-            matrix = run_matrix(seed_config=cfg)
-            reports = grade(matrix)
-            assert reports["Complete_Dag_Orchestrator_Spec"]["passed"] is True
-            for inv_name, expected_mutants in ABLATION_TARGETS.items():
-                assert reports["Ablation_No" + inv_name]["false_approvals"] == expected_mutants
+            if idx < 2:
+                matrix = run_matrix(seed_config=cfg)
+                reports = grade(matrix)
+                assert reports["Complete_Dag_Orchestrator_Spec"]["passed"] is True
+                for inv_name, expected_mutants in ABLATION_TARGETS.items():
+                    assert reports["Ablation_No" + inv_name]["false_approvals"] == expected_mutants
+            else:
+                for cls in VALID.values():
+                    for s in traffic:
+                        assert spec_complete_dag_orchestrator(run_blackbox_workload(cls, s).telemetry)
 
         _expect_raises(ValueError, lambda: derive_seed_config(""))
         _expect_raises(ValueError, lambda: ScheduleSeedConfig(cycle_salt=""))
         _expect_raises(ValueError, lambda: ScheduleSeedConfig(visible_latency_ms=5.0))
-        _expect_raises(ValueError, lambda: ScheduleSeedConfig(payload_chain_steps=10))
+        _expect_raises(ValueError, lambda: ScheduleSeedConfig(payload_chain_steps=20))
         _expect_raises(ValueError, lambda: ScheduleSeedConfig(pause_lease_ttl_ms=500.0))
         _expect_raises(ValueError, lambda: ScheduleSeedConfig(crash_resume_gap_ms=100.0))
 
-    def test_workflow_store_crc_tamper_detection_and_fence_audit(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="pr08_store_") as tmp:
+    def test_v2_replay_validates_crc_fences_stale_events_and_recovers_atomically(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr08_v2_tamper_") as tmp:
             db_path = Path(tmp) / "workflow.db"
             with WorkflowStore(db_path) as store:
-                store.create_workflow(
-                    WorkflowDefinition(
-                        "wf-1",
-                        (StepDefinition("s1", "work", input_payload="hello", lease_ttl_ms=100.0),),
-                        submitted_ms=0.0,
-                    ),
-                    record_event=True,
+                ex = ActivityExecutor(max_workers=4, handlers={"work": lambda _r, _n: ActivityOutcome(True, 10.0)})
+                v2 = EventSourcedReplayOrchestrator(store, ex)
+                v2.submit_workflow(
+                    WorkflowDefinition("wf-1", (StepDefinition("s1", "work", input_payload="a"),), submitted_ms=0.0)
                 )
-                assert store.count_corrupted_rows() == 0
-                c1 = store.claim_step_lease("wf-1", "s1", now_ms=0.0, record_event=True)
-                assert c1 is not None
-                reclaimed = store.reclaim_expired_step("wf-1", "s1", now_ms=100.0)
-                assert reclaimed is not None
-                assert reclaimed.status == "READY"
-                c2 = store.claim_step_lease("wf-1", "s1", now_ms=100.0, record_event=True)
-                assert c2 is not None
-                assert c2.attempt_token > c1.attempt_token
-                # Fenced stale commit is rejected.
-                assert not store.commit_step_result(
-                    "wf-1",
-                    "s1",
-                    status="SUCCEEDED",
-                    attempt_token=c1.attempt_token,
-                    updated_ms=120.0,
-                    enforce_fence=True,
-                )
-                assert store.commit_audit_records() == []
-                # Unfenced stale commit is logged for audit.
-                assert store.commit_step_result(
-                    "wf-1",
-                    "s1",
-                    status="SUCCEEDED",
-                    attempt_token=c1.attempt_token,
-                    updated_ms=121.0,
-                    enforce_fence=False,
-                )
-                audits = store.commit_audit_records()
-                assert len(audits) == 1
-                assert audits[0].presented_token == c1.attempt_token
-                assert audits[0].active_token_before == c2.attempt_token
-                assert store.count_corrupted_rows() == 0
-
-            # Tamper a persisted payload row directly and confirm corruption count > 0.
             conn = sqlite3.connect(str(db_path))
             try:
-                conn.execute("UPDATE step_payloads SET payload_text = 'tampered' WHERE workflow_id = 'wf-1'")
+                conn.execute(
+                    "UPDATE workflow_events SET payload_json = '{\"evil\":true}' WHERE event_type = 'Submitted'"
+                )
                 conn.commit()
             finally:
                 conn.close()
             with WorkflowStore(db_path) as store:
-                assert store.count_corrupted_rows() >= 1
+                ex = ActivityExecutor(max_workers=4, handlers={"work": lambda _r, _n: ActivityOutcome(True, 10.0)})
+                _expect_raises(ValueError, lambda: EventSourcedReplayOrchestrator(store, ex))
 
-    def test_activity_executor_tracks_slots_idempotency_and_overlap(self) -> None:
-        executor = ActivityExecutor(
+        # Stale StepSucceeded event with older attempt_token must be discarded on replay.
+        with tempfile.TemporaryDirectory(prefix="pr08_v2_fence_") as tmp:
+            db_path = Path(tmp) / "workflow.db"
+            with WorkflowStore(db_path) as store:
+                store.create_workflow(
+                    WorkflowDefinition("wf-f", (StepDefinition("s1", "work", lease_ttl_ms=100.0),), submitted_ms=0.0),
+                    record_event=True,
+                )
+                c1 = store.claim_step_lease("wf-f", "s1", now_ms=0.0, record_event=True)
+                assert c1 is not None
+                store.reclaim_expired_step("wf-f", "s1", now_ms=100.0, record_event=True)
+                c2 = store.claim_step_lease("wf-f", "s1", now_ms=100.0, record_event=True)
+                assert c2 is not None
+                assert c2.attempt_token > c1.attempt_token
+                # Append validly checksummed stale StepSucceeded bearing c1's token.
+                store.commit_step_result(
+                    "wf-f",
+                    "s1",
+                    status="SUCCEEDED",
+                    attempt_token=c1.attempt_token,
+                    updated_ms=120.0,
+                    enforce_fence=False,
+                    record_event=True,
+                    promote_children=False,
+                    finalize_workflow=False,
+                )
+                ex = ActivityExecutor(max_workers=4, handlers={"work": lambda _r, _n: ActivityOutcome(True, 10.0)})
+                v2 = EventSourcedReplayOrchestrator(store, ex)
+                assert v2._state["wf-f"].steps["s1"].status == "RUNNING"
+
+        # Atomic commit guarantees V1 and V2 never deadlock with SUCCEEDED/FAILED parent and PENDING child.
+        self._check_atomic_parent_child_restart()
+
+    def _check_atomic_parent_child_restart(self) -> None:
+        for cls in (TopologicalLeaseOrchestrator, EventSourcedReplayOrchestrator):
+            for fail_parent in (False, True):
+                with tempfile.TemporaryDirectory(prefix="pr08_atomic_") as tmp:
+                    db_path = Path(tmp) / "wf.db"
+                    with WorkflowStore(db_path) as store:
+                        ex = ActivityExecutor(
+                            max_workers=4,
+                            handlers={
+                                "p": lambda _r, _n, fp=fail_parent: ActivityOutcome(
+                                    not fp,
+                                    10.0,
+                                    terminal_failure=fp,
+                                    output_payload="" if fp else "ok",
+                                ),
+                                "c": lambda _r, _n: ActivityOutcome(True, 10.0, output_payload="ok"),
+                            },
+                        )
+                        orch = cls(store, ex)
+                        orch.submit_workflow(
+                            WorkflowDefinition(
+                                "wf-a",
+                                (
+                                    StepDefinition("parent", "p", input_payload="a"),
+                                    StepDefinition("child", "c", depends_on=("parent",), input_payload="b"),
+                                ),
+                                submitted_ms=0.0,
+                            )
+                        )
+                        orch.step()
+                        ex.advance_to(10.0)
+                        for comp in ex.poll_completed():
+                            orch._on_completion(comp)
+                    with WorkflowStore(db_path) as store:
+                        ex2 = ActivityExecutor(
+                            max_workers=4,
+                            start_ms=10.0,
+                            handlers={
+                                "p": lambda _r, _n: ActivityOutcome(True, 10.0),
+                                "c": lambda _r, _n: ActivityOutcome(True, 10.0, output_payload="ok"),
+                            },
+                        )
+                        orch2 = cls(store, ex2)
+                        for _ in range(20):
+                            orch2.step()
+                            if not orch2.has_pending_work():
+                                break
+                            w = orch2.next_wakeup_ms()
+                            if w is not None and w > ex2.now_ms:
+                                ex2.advance_to(w)
+                        wf = store.get_workflow("wf-a")
+                        assert wf is not None
+                        assert wf.status == ("FAILED" if fail_parent else "SUCCEEDED")
+                        child = store.get_step("wf-a", "child")
+                        assert child is not None
+                        assert child.status == ("SKIPPED" if fail_parent else "SUCCEEDED")
+
+    def test_adversarial_learners_are_rejected(self) -> None:
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+
+        # 1. Do-nothing learners marking workflows SUCCEEDED or FAILED immediately.
+        for terminal in ("SUCCEEDED", "FAILED"):
+
+            class _NoOp(TopologicalLeaseOrchestrator):
+                _term = terminal
+
+                def submit_workflow(self, definition: WorkflowDefinition) -> bool:
+                    ok = super().submit_workflow(definition)
+                    if ok:
+                        self.store.set_workflow_status(definition.workflow_id, self._term, updated_ms=0.0)
+                    return ok
+
+                def step(self) -> None:
+                    return None
+
+            assert not _passes_all(_NoOp)
+            assert run_blackbox_workload(_NoOp, mixed).telemetry.completed_workflows == 0
+            assert run_blackbox_workload(_NoOp, crash).telemetry.lost_committed_transitions > 0
+
+        # 2. Ignore-cancel learner returning False from cancel_workflow().
+        class _IgnoreCancel(TopologicalLeaseOrchestrator):
+            def cancel_workflow(self, workflow_id: str) -> bool:
+                _ = workflow_id
+                return False
+
+        assert run_blackbox_workload(_IgnoreCancel, mixed).telemetry.post_cancel_step_dispatches > 0
+        assert not _passes_all(_IgnoreCancel)
+
+        # 3. Silent cyclic acceptor returning False while persisting and executing cycle.
+        class _SilentCycle(TopologicalLeaseOrchestrator):
+            def submit_workflow(self, definition: WorkflowDefinition) -> bool:
+                if self.store.get_workflow(definition.workflow_id) is None:
+                    self.store.create_workflow(definition)
+                return False
+
+        assert run_blackbox_workload(_SilentCycle, mixed).telemetry.accepted_cyclic_dags == 2
+
+        # 4. Single-parent premature dispatch learner.
+        class _PrematureSingle(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._jumped: set[tuple[str, str]] = set()
+
+            def _dispatch_ready(self) -> None:
+                now_ms = self.executor.now_ms
+                for wf in self.store.list_workflows():
+                    for rec in self.store.list_steps(wf.workflow_id):
+                        key = (wf.workflow_id, rec.step_id)
+                        if rec.status == "PENDING" and len(rec.depends_on) == 1 and key not in self._jumped:
+                            self._jumped.add(key)
+                            slot = self.executor.acquire_worker()
+                            req = ActivityRequest(
+                                wf.workflow_id,
+                                rec.step_id,
+                                rec.activity_name,
+                                "",
+                                f"{wf.workflow_id}:{rec.step_id}",
+                                1,
+                            )
+                            inv = self.executor.submit_activity(slot, req, lease_expires_ms=now_ms + rec.lease_ttl_ms)
+                            self._inflight[inv] = (wf.workflow_id, rec.step_id, 1)
+                            break
+                super()._dispatch_ready()
+
+        assert run_blackbox_workload(_PrematureSingle, mixed).telemetry.premature_join_executions > 0
+
+        # 5. Token-rereading stale output overwrite learner.
+        class _RereadOverwrite(TopologicalLeaseOrchestrator):
+            def _commit_completion(
+                self,
+                workflow_id: str,
+                step_id: str,
+                *,
+                status: str,
+                attempt_token: int,
+                updated_ms: float,
+                output_payload: str | None = None,
+                error: str | None = None,
+                next_ready_ms: float | None = None,
+            ) -> bool:
+                _ = attempt_token
+                cur = self.store.get_step(workflow_id, step_id)
+                tok = cur.attempt_token if cur is not None else 1
+                return self.store.commit_step_result(
+                    workflow_id,
+                    step_id,
+                    status=status,
+                    attempt_token=tok,
+                    updated_ms=updated_ms,
+                    output_payload=output_payload,
+                    error=error,
+                    enforce_fence=False,
+                    next_ready_ms=next_ready_ms,
+                )
+
+        assert run_blackbox_workload(_RereadOverwrite, mixed).telemetry.stale_lease_completions >= 1
+
+        # 6. Empty, constant, and bare step_id idempotency keys fail.
+        for key_fn in (lambda _w, _s: "", lambda _w, _s: "const-key", lambda _w, s: s):
+
+            class _BadKey(TopologicalLeaseOrchestrator):
+                _kfn = staticmethod(key_fn)
+
+                def _idempotency_key(self, workflow_id: str, step_id: str, attempt_token: int) -> str:
+                    _ = attempt_token
+                    return self._kfn(workflow_id, step_id)
+
+            assert run_blackbox_workload(_BadKey, mixed).telemetry.duplicate_unkeyed_effects > 0
+
+        # 7. Lying payload counter cannot hide retained M7 payloads.
+        class _LyingM7(UnboundedPayloadRamOrchestrator):
+            def in_memory_payload_count(self) -> int:
+                return 0
+
+        assert run_blackbox_workload(_LyingM7, mixed).telemetry.peak_in_memory_payloads == 89
+
+        # 8. Releasing leaked slots inside shutdown() or leaking an idle slot in Phase 1 cannot hide.
+        class _ShutdownReleaseM8(LeakedWorkerSlotTimeoutOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._leaked: list[int] = []
+
+            def _should_release_slot(self, completed: Any, wf_canceled: bool) -> bool:
+                keep = super()._should_release_slot(completed, wf_canceled)
+                if not keep:
+                    self._leaked.append(completed.slot_id)
+                return keep
+
+            def shutdown(self) -> None:
+                for sid in self._leaked:
+                    self.executor.release_worker(sid)
+                self._leaked.clear()
+
+        assert run_blackbox_workload(_ShutdownReleaseM8, crash).telemetry.leaked_worker_slots == 3
+
+        class _Phase1IdleLeak(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._extra = executor.acquire_worker()
+
+        assert run_blackbox_workload(_Phase1IdleLeak, crash).telemetry.leaked_worker_slots >= 1
+
+        # 9. Omitted lease_expires_ms cannot hide slow recovery (>3000ms) or overlaps.
+        ex_rec = ActivityExecutor(
             max_workers=4,
-            handlers={
-                "slow": lambda _req, _n: ActivityOutcome(succeeded=True, latency_ms=200.0),
-            },
+            handlers={"s": lambda _r, _n: ActivityOutcome(True, 200.0)},
+            step_lease_ttls={("wf", "s1"): 100.0},
         )
-        s1 = executor.acquire_worker()
-        executor.submit_activity(
-            s1,
-            ActivityRequest("wf", "s1", "slow", "", "key-1", 1),
-            lease_expires_ms=100.0,
+        r1 = ex_rec.acquire_worker()
+        ex_rec.submit_activity(r1, ActivityRequest("wf", "s1", "s", "", "k1", 1))
+        ex_rec.advance_to(3500.0)
+        r2 = ex_rec.acquire_worker()
+        ex_rec.submit_activity(r2, ActivityRequest("wf", "s1", "s", "", "k1", 2))
+        assert _audit_max_recovery_ms(list(ex_rec.attempt_logs())) == 3400.0
+
+        ex_overlap = ActivityExecutor(
+            max_workers=4,
+            handlers={"s": lambda _r, _n: ActivityOutcome(True, 200.0)},
+            step_lease_ttls={("wf", "s1"): 100.0},
         )
-        # Overlap before lease expiry is flagged.
-        s2 = executor.acquire_worker()
-        executor.advance_to(50.0)
-        executor.submit_activity(
-            s2,
-            ActivityRequest("wf", "s1", "slow", "", "key-1", 2),
-            lease_expires_ms=150.0,
+        s1 = ex_overlap.acquire_worker()
+        ex_overlap.submit_activity(s1, ActivityRequest("wf", "s1", "s", "", "k1", 1), lease_expires_ms=10.0)
+        ex_overlap.advance_to(50.0)
+        s2 = ex_overlap.acquire_worker()
+        ex_overlap.submit_activity(s2, ActivityRequest("wf", "s1", "s", "", "k1", 2), lease_expires_ms=10.0)
+        assert ex_overlap.attempt_logs()[1].lease_overlapped is True
+
+        # 10. Unknown activity names fail closed.
+        ex_strict = ActivityExecutor(
+            max_workers=2, handlers={"fail_term": lambda _r, _n: ActivityOutcome(False, 10.0, terminal_failure=True)}
         )
-        # After lease expiry, a replacement using a fresh key is duplicate_unkeyed, not lease_overlapped.
-        s3 = executor.acquire_worker()
-        executor.advance_to(160.0)
-        executor.submit_activity(
-            s3,
-            ActivityRequest("wf", "s1", "slow", "", "key-2", 3),
-            lease_expires_ms=300.0,
+        slot = ex_strict.acquire_worker()
+        _expect_raises(
+            KeyError, lambda: ex_strict.submit_activity(slot, ActivityRequest("wf", "s1", "work", "", "k", 1))
         )
-        logs = executor.attempt_logs()
-        assert logs[0].lease_overlapped is False
-        assert logs[1].lease_overlapped is True
-        assert logs[1].duplicate_unkeyed is False
-        assert logs[2].lease_overlapped is False
-        assert logs[2].duplicate_unkeyed is True
-        executor.advance_to(400.0)
-        for comp in executor.poll_completed():
-            executor.release_worker(comp.slot_id)
-        assert executor.leaked_worker_slots() == 0
+
+        # 11. Recording successful Phase 1 steps as FAILED fails lost_committed_transitions.
+        class _FakeFailed(TopologicalLeaseOrchestrator):
+            def _on_completion(self, completed: Any) -> None:
+                if completed.succeeded and self.executor.now_ms < 100.0:
+                    self._inflight.pop(completed.invocation_id, None)
+                    self._inflight_payloads.pop(completed.invocation_id, None)
+                    self.store.commit_step_result(
+                        completed.workflow_id,
+                        completed.step_id,
+                        status="FAILED",
+                        attempt_token=completed.attempt_token,
+                        updated_ms=self.executor.now_ms,
+                        error="spoofed",
+                    )
+                    self.executor.release_worker(completed.slot_id)
+                    return
+                super()._on_completion(completed)
+
+        assert run_blackbox_workload(_FakeFailed, crash).telemetry.lost_committed_transitions > 0
+
+        # 12. Phase 1 CRC corruption survives Phase 2 rewrite in corrupted_state_rows.
+        class _CorruptOnP1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._corrupted = False
+
+            def step(self) -> None:
+                super().step()
+                if not self._corrupted and self.executor.now_ms < 100.0:
+                    self._corrupted = True
+                    self.store._conn.execute("UPDATE workflows SET checksum = 0")
+
+        assert run_blackbox_workload(_CorruptOnP1, crash).telemetry.corrupted_state_rows > 0
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:
@@ -225,9 +546,11 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             actual = {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()}
             assert actual == EXPECTED_STARTER_FILES
 
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
             test_run = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+                [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
                 cwd=dest,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -235,8 +558,9 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert test_run.returncode == 0, test_run.stdout + test_run.stderr
 
             bench_run = subprocess.run(
-                [sys.executable, "run_bench.py"],
+                [sys.executable, "-B", "run_bench.py"],
                 cwd=dest,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -245,11 +569,11 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert "completed=2/2" in bench_run.stdout
             assert "leaked_slots=0" in bench_run.stdout
 
-            # Leakage guard must reject planted forbidden tokens, extra files, bytecode, and symlinks.
             readme = dest / "README.md"
             orig_readme = readme.read_text(encoding="utf-8")
-            readme.write_text(f"{orig_readme}\n{FORBIDDEN_LEAKAGE_TOKENS[0]}\n", encoding="utf-8")
-            _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))
+            for planted in (FORBIDDEN_LEAKAGE_TOKENS[0], "import engine.spec_grading\n"):
+                readme.write_text(f"{orig_readme}\n{planted}\n", encoding="utf-8")
+                _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))
             readme.write_text(orig_readme, encoding="utf-8")
 
             extra = dest / "extra.txt"

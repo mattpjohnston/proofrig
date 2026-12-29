@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -21,6 +22,7 @@ class _InMemoryStep:
     next_ready_ms: float = 0.0
     last_error: str | None = None
     output_payload: str | None = None
+    updated_ms: float | None = None
 
 
 @dataclass(slots=True)
@@ -124,9 +126,7 @@ class DagOrchestrator:
             return
         if wf.canceled:
             wf.status = "CANCELED"
-        elif any(s.status == "FAILED" for s in wf.steps.values()):
-            wf.status = "FAILED"
-        else:
+        elif all(s.status == "SUCCEEDED" for s in wf.steps.values()):
             wf.status = "SUCCEEDED"
 
     def _on_completion(self, completed: CompletedActivity) -> None:
@@ -140,6 +140,7 @@ class DagOrchestrator:
         step.lease_expires_ms = None
         if completed.succeeded:
             step.status = "SUCCEEDED"
+            step.updated_ms = self.executor.now_ms
             step.output_payload = completed.output_payload
             self._payloads[(wf.defn.workflow_id, step.defn.step_id, "output")] = completed.output_payload
             for child_id in wf.children.get(step.defn.step_id, ()):
@@ -197,7 +198,7 @@ class DagOrchestrator:
             step.status = "RUNNING"
             step.lease_expires_ms = now_ms + step.defn.lease_ttl_ms
             slot_id = self.executor.acquire_worker()
-            idem_key = f"{wf_id}:{step_id}:try-{step.attempts}"
+            idem_key = f"{wf_id}:{step_id}" if step.attempts == 1 else uuid.uuid4().hex
             request = ActivityRequest(
                 workflow_id=wf_id,
                 step_id=step_id,
@@ -254,10 +255,13 @@ class DagOrchestrator:
                         step.defn.step_id,
                         status=step.status,
                         attempt_token=max(1, step.attempt_token),
-                        updated_ms=now_ms,
+                        updated_ms=step.updated_ms if step.updated_ms is not None else now_ms,
                         output_payload=step.output_payload,
                         error=step.last_error,
                         enforce_fence=False,
+                        promote_children=False,
+                        skip_descendants_on_failure=False,
+                        finalize_workflow=False,
                     )
             if wf.status != "RUNNING":
                 self.store.set_workflow_status(wf.defn.workflow_id, wf.status, updated_ms=now_ms)

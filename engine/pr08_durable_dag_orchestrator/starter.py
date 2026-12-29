@@ -22,7 +22,7 @@ python3 run_bench.py
 
 - `workflow_store.py` manages workflows, steps, payloads, events, and checksums in SQLite WAL.
 - `activity_client.py` provides the virtual-clock activity executor and worker slot tracker.
-- `orchestrator.py` holds `DagOrchestrator`, the target service under review.
+- `orchestrator.py` holds `DagOrchestrator` (or optional `LearnerDagOrchestrator`), the target service under review.
 - `spec.py` holds the acceptance check stub listing the public `ObservableTelemetry` fields.
 - `run_bench.py` runs a local workflow workload and prints completion, payload, and worker metrics.
 - `tests/test_orchestrator.py` holds the baseline unit tests.
@@ -85,17 +85,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import orchestrator as orchestrator_mod
 from activity_client import ActivityExecutor
-from orchestrator import DagOrchestrator
 from workflow_store import StepDefinition, WorkflowDefinition, WorkflowStore
 
+_ORCH_CLS = getattr(orchestrator_mod, "LearnerDagOrchestrator", None) or orchestrator_mod.DagOrchestrator
 
-def _drain(orchestrator: DagOrchestrator, executor: ActivityExecutor, *, max_steps: int = 300) -> None:
+
+def _drain(orchestrator: object, executor: ActivityExecutor, *, max_steps: int = 300) -> None:
     for _ in range(max_steps):
-        orchestrator.step()
-        if not orchestrator.has_pending_work():
+        orchestrator.step()  # type: ignore[attr-defined]
+        if not orchestrator.has_pending_work():  # type: ignore[attr-defined]
             return
-        wake = orchestrator.next_wakeup_ms()
+        wake = orchestrator.next_wakeup_ms()  # type: ignore[attr-defined]
         if wake is None:
             return
         if wake > executor.now_ms:
@@ -108,7 +110,7 @@ class DagOrchestratorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dag_test_") as tmp:
             executor = ActivityExecutor(max_workers=12)
             with WorkflowStore(Path(tmp) / "workflow.db") as store:
-                orchestrator = DagOrchestrator(store, executor)
+                orchestrator = _ORCH_CLS(store, executor)
                 accepted = orchestrator.submit_workflow(
                     WorkflowDefinition(
                         workflow_id="wf-linear-1",
@@ -127,8 +129,10 @@ class DagOrchestratorTests(unittest.TestCase):
                 self.assertIsNotNone(wf)
                 assert wf is not None
                 self.assertEqual(wf.status, "SUCCEEDED")
-                steps = [log.step_id for log in executor.attempt_logs()]
-                self.assertEqual(steps, ["extract", "transform", "load"])
+                logs = executor.attempt_logs()
+                self.assertEqual([log.step_id for log in logs], ["extract", "transform", "load"])
+                self.assertLessEqual(logs[0].finished_ms, logs[1].started_ms)
+                self.assertLessEqual(logs[1].finished_ms, logs[2].started_ms)
                 self.assertEqual(executor.leaked_worker_slots(), 0)
 
 
@@ -144,9 +148,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import orchestrator as orchestrator_mod
 from activity_client import ActivityExecutor
-from orchestrator import DagOrchestrator
 from workflow_store import StepDefinition, WorkflowDefinition, WorkflowStore
+
+_ORCH_CLS = getattr(orchestrator_mod, "LearnerDagOrchestrator", None) or orchestrator_mod.DagOrchestrator
 
 
 def main() -> None:
@@ -154,7 +160,7 @@ def main() -> None:
         executor = ActivityExecutor(max_workers=12)
         peak_payloads = 0
         with WorkflowStore(Path(tmp) / "workflow.db") as store:
-            orchestrator = DagOrchestrator(store, executor)
+            orchestrator = _ORCH_CLS(store, executor)
             for wf_id in ("bench-wf-1", "bench-wf-2"):
                 orchestrator.submit_workflow(
                     WorkflowDefinition(
@@ -231,6 +237,10 @@ FORBIDDEN_LEAKAGE_TOKENS: tuple[str, ...] = (
     "DEFECTIVE",
     "ALL_IMPLEMENTATIONS",
     "mutant",
+    "import engine.",
+    "from engine.",
+    "import engine\n",
+    "import engine ",
 )
 
 EXPECTED_STARTER_FILES: frozenset[str] = frozenset(

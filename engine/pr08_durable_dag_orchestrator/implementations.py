@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 from .activity_client import ActivityExecutor, ActivityRequest, CompletedActivity
 from .orchestrator import DagOrchestrator
-from .workflow_store import StepDefinition, StepRecord, WorkflowDefinition, WorkflowStore
+from .workflow_store import (
+    StepDefinition,
+    StepRecord,
+    WorkflowDefinition,
+    WorkflowStore,
+    _step_checksum,
+    _workflow_checksum,
+    verify_event_checksum,
+)
 
 _RETRY_BACKOFF_MS = 20.0
 _LRU_PAYLOAD_CAP = 32
 
 
 def _deterministic_idempotency_key(workflow_id: str, step_id: str) -> str:
-    return hashlib.sha256(f"{workflow_id}:{step_id}".encode()).hexdigest()
+    encoded = json.dumps([workflow_id, step_id], separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _validate_dag_kahn(definition: WorkflowDefinition) -> None:
@@ -96,28 +106,80 @@ def _validate_dag_three_color_dfs(definition: WorkflowDefinition) -> None:
                 stack.append((nxt, 0))
 
 
-def _descendants_of(steps: list[StepRecord], root_step_id: str) -> list[str]:
-    children: dict[str, list[str]] = {}
-    for rec in steps:
-        for dep in rec.depends_on:
-            children.setdefault(dep, []).append(rec.step_id)
-    found: list[str] = []
-    seen: set[str] = set()
-    queue: deque[str] = deque(children.get(root_step_id, ()))
-    while queue:
-        cur = queue.popleft()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        found.append(cur)
-        for nxt in children.get(cur, ()):
-            if nxt not in seen:
-                queue.append(nxt)
-    return found
+def _update_step_sql(
+    db_path: str,
+    workflow_id: str,
+    step_id: str,
+    *,
+    status: str,
+    pending_deps: int | None = None,
+    attempt_token: int | None = None,
+    attempts: int | None = None,
+    lease_expires_ms: float | None = None,
+    next_ready_ms: float | None = None,
+    last_error: str | None = None,
+    updated_ms: float,
+) -> None:
+    """Private mutant helper updating a steps row with a valid CRC32 checksum."""
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+            (workflow_id, step_id),
+        ).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return
+        new_pending = int(row["pending_deps"]) if pending_deps is None else pending_deps
+        new_token = int(row["attempt_token"]) if attempt_token is None else attempt_token
+        new_attempts = int(row["attempts"]) if attempts is None else attempts
+        new_ready = float(row["next_ready_ms"]) if next_ready_ms is None else float(next_ready_ms)
+        chk = _step_checksum(
+            workflow_id=workflow_id,
+            step_id=step_id,
+            activity_name=str(row["activity_name"]),
+            depends_on_json=str(row["depends_on_json"]),
+            status=status,
+            pending_deps=new_pending,
+            attempt_token=new_token,
+            attempts=new_attempts,
+            max_retries=int(row["max_retries"]),
+            lease_ttl_ms=float(row["lease_ttl_ms"]),
+            lease_expires_ms=lease_expires_ms,
+            next_ready_ms=new_ready,
+            last_error=last_error,
+            updated_ms=updated_ms,
+        )
+        conn.execute(
+            """
+            UPDATE steps
+            SET status = ?, pending_deps = ?, attempt_token = ?, attempts = ?,
+                lease_expires_ms = ?, next_ready_ms = ?, last_error = ?, updated_ms = ?, checksum = ?
+            WHERE workflow_id = ? AND step_id = ?
+            """,
+            (
+                status,
+                new_pending,
+                new_token,
+                new_attempts,
+                lease_expires_ms,
+                new_ready,
+                last_error,
+                updated_ms,
+                chk,
+                workflow_id,
+                step_id,
+            ),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
 
 
 class TopologicalLeaseOrchestrator:
-    """Valid architecture V1 using Kahn validation, pending_deps joins, and fenced SQLite leases."""
+    """Valid architecture V1 using Kahn validation, atomic pending_deps joins, and fenced leases."""
 
     def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
         self.store = store
@@ -135,15 +197,18 @@ class TopologicalLeaseOrchestrator:
     def _enforce_attempt_fence(self) -> bool:
         return True
 
-    def _release_on_first_parent(self) -> bool:
-        return False
+    def _promote_children_in_commit(self) -> bool:
+        return True
 
-    def _allow_canceled_claim(self) -> bool:
-        return False
+    def _skip_on_failure_in_commit(self) -> bool:
+        return True
 
     def _should_release_slot(self, completed: CompletedActivity, wf_canceled: bool) -> bool:
         _ = (completed, wf_canceled)
         return True
+
+    def _after_step_succeeded(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
+        _ = (workflow_id, parent_step_id, now_ms)
 
     def _commit_completion(
         self,
@@ -167,43 +232,10 @@ class TopologicalLeaseOrchestrator:
             error=error,
             enforce_fence=self._enforce_attempt_fence(),
             next_ready_ms=next_ready_ms,
+            promote_children=self._promote_children_in_commit(),
+            skip_descendants_on_failure=self._skip_on_failure_in_commit(),
+            finalize_workflow=self._skip_on_failure_in_commit() or status != "FAILED",
         )
-
-    def _promote_children(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
-        self.store.decrement_child_pending_deps(
-            workflow_id,
-            parent_step_id,
-            now_ms=now_ms,
-            release_on_first_parent=self._release_on_first_parent(),
-        )
-
-    def _propagate_terminal_failure(self, workflow_id: str, failed_step_id: str, now_ms: float) -> None:
-        steps = self.store.list_steps(workflow_id)
-        downstream = _descendants_of(steps, failed_step_id)
-        self.store.mark_steps_skipped(workflow_id, downstream, now_ms=now_ms, reason="upstream_failed")
-
-    def _finalize_workflow(self, workflow_id: str, now_ms: float) -> None:
-        wf = self.store.get_workflow(workflow_id)
-        if wf is None or wf.status != "RUNNING":
-            return
-        steps = self.store.list_steps(workflow_id)
-        if wf.canceled:
-            if any(s.status == "RUNNING" for s in steps):
-                return
-            if self._allow_canceled_claim() and any(s.status == "READY" for s in steps):
-                return
-            if not self._allow_canceled_claim():
-                unstarted = [s.step_id for s in steps if s.status in {"PENDING", "READY"}]
-                self.store.mark_steps_skipped(workflow_id, unstarted, now_ms=now_ms, reason="workflow_canceled")
-            else:
-                remaining = [s.step_id for s in steps if s.status == "PENDING"]
-                self.store.mark_steps_skipped(workflow_id, remaining, now_ms=now_ms, reason="workflow_canceled")
-            self.store.set_workflow_status(workflow_id, "CANCELED", updated_ms=now_ms)
-            return
-        if any(s.status in {"PENDING", "READY", "RUNNING"} for s in steps):
-            return
-        terminal = "FAILED" if any(s.status == "FAILED" for s in steps) else "SUCCEEDED"
-        self.store.set_workflow_status(workflow_id, terminal, updated_ms=now_ms)
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
         try:
@@ -216,10 +248,7 @@ class TopologicalLeaseOrchestrator:
         return True
 
     def cancel_workflow(self, workflow_id: str) -> bool:
-        ok = self.store.cancel_workflow(workflow_id, canceled_ms=self.executor.now_ms)
-        if ok:
-            self._finalize_workflow(workflow_id, self.executor.now_ms)
-        return ok
+        return self.store.cancel_workflow(workflow_id, canceled_ms=self.executor.now_ms)
 
     def _on_completion(self, completed: CompletedActivity) -> None:
         self._inflight.pop(completed.invocation_id, None)
@@ -240,13 +269,13 @@ class TopologicalLeaseOrchestrator:
                     output_payload=completed.output_payload,
                 )
                 if committed:
-                    self._promote_children(completed.workflow_id, completed.step_id, now_ms)
+                    self._after_step_succeeded(completed.workflow_id, completed.step_id, now_ms)
             else:
                 cur_step = self.store.get_step(completed.workflow_id, completed.step_id)
                 if cur_step is None:
                     return
                 if completed.terminal_failure or cur_step.attempts >= cur_step.max_retries:
-                    committed = self._commit_completion(
+                    self._commit_completion(
                         completed.workflow_id,
                         completed.step_id,
                         status="FAILED",
@@ -254,8 +283,6 @@ class TopologicalLeaseOrchestrator:
                         updated_ms=now_ms,
                         error=completed.error or "activity_failed",
                     )
-                    if committed:
-                        self._propagate_terminal_failure(completed.workflow_id, completed.step_id, now_ms)
                 else:
                     self._commit_completion(
                         completed.workflow_id,
@@ -266,7 +293,6 @@ class TopologicalLeaseOrchestrator:
                         error=completed.error or "retryable_error",
                         next_ready_ms=now_ms + _RETRY_BACKOFF_MS,
                     )
-            self._finalize_workflow(completed.workflow_id, now_ms)
         finally:
             if self._should_release_slot(completed, wf_canceled):
                 self.executor.release_worker(completed.slot_id)
@@ -274,25 +300,16 @@ class TopologicalLeaseOrchestrator:
     def _reclaim_expired(self) -> None:
         now_ms = self.executor.now_ms
         for step in self.store.list_expired_running_steps(now_ms, limit=64):
-            reclaimed = self.store.reclaim_expired_step(step.workflow_id, step.step_id, now_ms=now_ms)
-            if reclaimed is not None and reclaimed.status == "FAILED":
-                self._propagate_terminal_failure(reclaimed.workflow_id, reclaimed.step_id, now_ms)
-                self._finalize_workflow(reclaimed.workflow_id, now_ms)
+            self.store.reclaim_expired_step(step.workflow_id, step.step_id, now_ms=now_ms)
 
     def _dispatch_ready(self) -> None:
         now_ms = self.executor.now_ms
-        allow_canceled = self._allow_canceled_claim()
         while self.executor.active_workers < self.executor.max_workers:
-            ready = self.store.list_ready_steps(now_ms, limit=1, include_canceled=allow_canceled)
+            ready = self.store.list_ready_steps(now_ms, limit=1)
             if not ready:
                 break
             candidate = ready[0]
-            claimed = self.store.claim_step_lease(
-                candidate.workflow_id,
-                candidate.step_id,
-                now_ms=now_ms,
-                allow_canceled=allow_canceled,
-            )
+            claimed = self.store.claim_step_lease(candidate.workflow_id, candidate.step_id, now_ms=now_ms)
             if claimed is None:
                 continue
             payload = self.store.read_payload(claimed.workflow_id, claimed.step_id, "input") or ""
@@ -317,14 +334,13 @@ class TopologicalLeaseOrchestrator:
         now_ms = self.executor.now_ms
         for wf in self.store.list_workflows():
             if wf.status == "RUNNING":
-                self._finalize_workflow(wf.workflow_id, now_ms)
+                self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
 
     def next_wakeup_ms(self) -> float | None:
         times: list[float] = []
         comp = self.executor.next_completion_ms()
         if comp is not None:
             times.append(comp)
-        allow_canceled = self._allow_canceled_claim()
         for wf in self.store.list_workflows():
             if wf.status != "RUNNING":
                 continue
@@ -333,7 +349,7 @@ class TopologicalLeaseOrchestrator:
                     times.append(rec.lease_expires_ms)
                 elif (
                     rec.status == "READY"
-                    and (allow_canceled or not wf.canceled)
+                    and not wf.canceled
                     and self.executor.active_workers < self.executor.max_workers
                 ):
                     times.append(rec.next_ready_ms)
@@ -342,14 +358,11 @@ class TopologicalLeaseOrchestrator:
     def has_pending_work(self) -> bool:
         if self._inflight or self.executor.inflight_count > 0:
             return True
-        allow_canceled = self._allow_canceled_claim()
         for wf in self.store.list_workflows():
             if wf.status != "RUNNING":
                 continue
             for rec in self.store.list_steps(wf.workflow_id):
-                if rec.status == "RUNNING":
-                    return True
-                if rec.status == "READY" and (allow_canceled or not wf.canceled):
+                if rec.status == "RUNNING" or (rec.status == "READY" and not wf.canceled):
                     return True
         return False
 
@@ -366,7 +379,6 @@ class _ReplayStepState:
     activity_name: str
     depends_on: tuple[str, ...]
     status: str
-    pending_deps: int
     latest_claim_seq: int
     attempts: int
     max_retries: int
@@ -385,7 +397,7 @@ class _ReplayWorkflowState:
 
 
 class EventSourcedReplayOrchestrator:
-    """Valid architecture V2 using three-color DFS validation and CRC32 event-sourced replay."""
+    """Valid architecture V2 using three-color DFS and CRC32-verified event-sourced replay."""
 
     def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
         self.store = store
@@ -427,7 +439,6 @@ class EventSourcedReplayOrchestrator:
                 activity_name=str(raw_step["activity_name"]),
                 depends_on=deps,
                 status="READY" if not deps else "PENDING",
-                pending_deps=len(deps),
                 latest_claim_seq=0,
                 attempts=0,
                 max_retries=int(raw_step["max_retries"]),
@@ -447,19 +458,59 @@ class EventSourcedReplayOrchestrator:
         )
 
     @staticmethod
+    def _derive_workflow_progress(wf: _ReplayWorkflowState, event_ms: float) -> None:
+        # Derive skipped descendants on terminal failure strictly from committed event state.
+        failed_queue: deque[str] = deque(sid for sid, st in wf.steps.items() if st.status == "FAILED")
+        visited_failed: set[str] = set()
+        while failed_queue:
+            cur = failed_queue.popleft()
+            if cur in visited_failed:
+                continue
+            visited_failed.add(cur)
+            for cid in wf.children.get(cur, ()):
+                child = wf.steps[cid]
+                if child.status in {"PENDING", "READY"}:
+                    child.status = "SKIPPED"
+                    child.lease_expires_ms = None
+                if cid not in visited_failed:
+                    failed_queue.append(cid)
+        # Promote PENDING steps strictly when every parent has committed SUCCEEDED.
+        for st in wf.steps.values():
+            if st.status == "PENDING" and all(wf.steps[p].status == "SUCCEEDED" for p in st.depends_on):
+                st.status = "READY"
+                st.next_ready_ms = event_ms
+        if wf.canceled:
+            if not any(st.status == "RUNNING" for st in wf.steps.values()):
+                for st in wf.steps.values():
+                    if st.status in {"PENDING", "READY"}:
+                        st.status = "SKIPPED"
+                        st.lease_expires_ms = None
+                wf.status = "CANCELED"
+        elif not any(st.status in {"PENDING", "READY", "RUNNING"} for st in wf.steps.values()):
+            wf.status = "FAILED" if any(st.status == "FAILED" for st in wf.steps.values()) else "SUCCEEDED"
+
+    @staticmethod
     def _apply_step_event(
+        wf: _ReplayWorkflowState,
         st: _ReplayStepState,
+        *,
         event_type: str,
         attempt_token: int,
         created_ms: float,
         body: dict[str, object],
     ) -> None:
         if event_type == "StepClaimed":
+            if attempt_token <= st.latest_claim_seq:
+                return
             st.status = "RUNNING"
-            st.latest_claim_seq = max(st.latest_claim_seq, attempt_token)
+            st.latest_claim_seq = attempt_token
             st.attempts += 1
             st.lease_expires_ms = created_ms + st.lease_ttl_ms
-        elif event_type == "StepSucceeded":
+            return
+        # Fence every completion/retry event against the latest StepClaimed sequence.
+        if attempt_token != st.latest_claim_seq or st.status != "RUNNING":
+            return
+        if event_type == "StepSucceeded":
             st.status = "SUCCEEDED"
             st.lease_expires_ms = None
         elif event_type == "StepFailed":
@@ -470,20 +521,9 @@ class EventSourcedReplayOrchestrator:
             st.lease_expires_ms = None
             raw_next = body.get("next_ready_ms")
             st.next_ready_ms = float(raw_next) if isinstance(raw_next, (int, float)) else created_ms
-        elif event_type == "StepReady":
-            st.status = "READY"
-            st.pending_deps = 0
-            st.next_ready_ms = created_ms
-        elif event_type == "StepSkipped":
-            st.status = "SKIPPED"
-            st.lease_expires_ms = None
+        EventSourcedReplayOrchestrator._derive_workflow_progress(wf, created_ms)
 
     def _rebuild_from_log(self) -> None:
-        wf_statuses = {
-            "WorkflowSucceeded": "SUCCEEDED",
-            "WorkflowFailed": "FAILED",
-            "WorkflowCanceled": "CANCELED",
-        }
         self._state.clear()
         after_seq = 0
         while True:
@@ -491,6 +531,8 @@ class EventSourcedReplayOrchestrator:
             if not batch:
                 break
             for ev in batch:
+                if not verify_event_checksum(ev):
+                    raise ValueError(f"Corrupted workflow event checksum at seq={ev.seq}")
                 after_seq = ev.seq
                 body = json.loads(ev.payload_json)
                 if ev.event_type == "Submitted":
@@ -501,10 +543,18 @@ class EventSourcedReplayOrchestrator:
                     continue
                 if ev.event_type == "Canceled":
                     wf.canceled = True
-                elif ev.event_type in wf_statuses:
-                    wf.status = wf_statuses[ev.event_type]
+                    self._derive_workflow_progress(wf, ev.created_ms)
                 elif ev.step_id is not None and ev.step_id in wf.steps:
-                    self._apply_step_event(wf.steps[ev.step_id], ev.event_type, ev.attempt_token, ev.created_ms, body)
+                    self._apply_step_event(
+                        wf,
+                        wf.steps[ev.step_id],
+                        event_type=ev.event_type,
+                        attempt_token=ev.attempt_token,
+                        created_ms=ev.created_ms,
+                        body=body,
+                    )
+        for wf in self._state.values():
+            self._derive_workflow_progress(wf, self.executor.now_ms)
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
         try:
@@ -526,123 +576,8 @@ class EventSourcedReplayOrchestrator:
             wf = self._state.get(workflow_id)
             if wf is not None:
                 wf.canceled = True
-            self._finalize_workflow(workflow_id, self.executor.now_ms)
+                self._derive_workflow_progress(wf, self.executor.now_ms)
         return ok
-
-    def _skip_descendants(self, workflow_id: str, failed_step_id: str, now_ms: float) -> None:
-        steps = self.store.list_steps(workflow_id)
-        downstream = _descendants_of(steps, failed_step_id)
-        if self.store.mark_steps_skipped(
-            workflow_id,
-            downstream,
-            now_ms=now_ms,
-            reason="upstream_failed",
-            record_event=True,
-        ):
-            wf = self._state[workflow_id]
-            for sid in downstream:
-                if sid in wf.steps and wf.steps[sid].status in {"PENDING", "READY"}:
-                    wf.steps[sid].status = "SKIPPED"
-
-    def _finalize_workflow(self, workflow_id: str, now_ms: float) -> None:
-        wf = self._state.get(workflow_id)
-        if wf is None or wf.status != "RUNNING":
-            return
-        if wf.canceled:
-            if any(st.status == "RUNNING" for st in wf.steps.values()):
-                return
-            unstarted = [sid for sid, st in wf.steps.items() if st.status in {"PENDING", "READY"}]
-            if unstarted:
-                self.store.mark_steps_skipped(
-                    workflow_id,
-                    unstarted,
-                    now_ms=now_ms,
-                    reason="workflow_canceled",
-                    record_event=True,
-                )
-                for sid in unstarted:
-                    wf.steps[sid].status = "SKIPPED"
-            self.store.set_workflow_status(workflow_id, "CANCELED", updated_ms=now_ms, record_event=True)
-            wf.status = "CANCELED"
-            return
-        if any(st.status in {"PENDING", "READY", "RUNNING"} for st in wf.steps.values()):
-            return
-        terminal = "FAILED" if any(st.status == "FAILED" for st in wf.steps.values()) else "SUCCEEDED"
-        self.store.set_workflow_status(workflow_id, terminal, updated_ms=now_ms, record_event=True)
-        wf.status = terminal
-
-    def _handle_step_success(
-        self,
-        wf: _ReplayWorkflowState,
-        st: _ReplayStepState,
-        completed: CompletedActivity,
-        now_ms: float,
-    ) -> None:
-        committed = self.store.commit_step_result(
-            completed.workflow_id,
-            completed.step_id,
-            status="SUCCEEDED",
-            attempt_token=completed.attempt_token,
-            updated_ms=now_ms,
-            output_payload=completed.output_payload,
-            record_event=True,
-        )
-        if not committed:
-            return
-        st.status = "SUCCEEDED"
-        st.lease_expires_ms = None
-        if completed.output_payload:
-            self._cache_payload(completed.workflow_id, completed.step_id, "output", completed.output_payload)
-        promoted = self.store.decrement_child_pending_deps(
-            completed.workflow_id,
-            completed.step_id,
-            now_ms=now_ms,
-            record_event=True,
-        )
-        for child_id in wf.children.get(completed.step_id, ()):
-            child = wf.steps[child_id]
-            if child.status == "PENDING":
-                child.pending_deps = max(0, child.pending_deps - 1)
-        for child_id in promoted:
-            wf.steps[child_id].status = "READY"
-            wf.steps[child_id].next_ready_ms = now_ms
-
-    def _handle_step_failure(
-        self,
-        st: _ReplayStepState,
-        completed: CompletedActivity,
-        now_ms: float,
-    ) -> None:
-        if completed.terminal_failure or st.attempts >= st.max_retries:
-            committed = self.store.commit_step_result(
-                completed.workflow_id,
-                completed.step_id,
-                status="FAILED",
-                attempt_token=completed.attempt_token,
-                updated_ms=now_ms,
-                error=completed.error or "activity_failed",
-                record_event=True,
-            )
-            if committed:
-                st.status = "FAILED"
-                st.lease_expires_ms = None
-                self._skip_descendants(completed.workflow_id, completed.step_id, now_ms)
-            return
-        next_ms = now_ms + _RETRY_BACKOFF_MS
-        committed = self.store.commit_step_result(
-            completed.workflow_id,
-            completed.step_id,
-            status="READY",
-            attempt_token=completed.attempt_token,
-            updated_ms=now_ms,
-            error=completed.error or "retryable_error",
-            next_ready_ms=next_ms,
-            record_event=True,
-        )
-        if committed:
-            st.status = "READY"
-            st.lease_expires_ms = None
-            st.next_ready_ms = next_ms
 
     def _on_completion(self, completed: CompletedActivity) -> None:
         self._inflight.pop(completed.invocation_id, None)
@@ -651,14 +586,61 @@ class EventSourcedReplayOrchestrator:
             if wf is None or completed.step_id not in wf.steps:
                 return
             st = wf.steps[completed.step_id]
+            now_ms = self.executor.now_ms
             if completed.attempt_token != st.latest_claim_seq or st.status != "RUNNING":
                 return
-            now_ms = self.executor.now_ms
+            if st.lease_expires_ms is not None and now_ms > st.lease_expires_ms:
+                return
             if completed.succeeded:
-                self._handle_step_success(wf, st, completed, now_ms)
+                committed = self.store.commit_step_result(
+                    completed.workflow_id,
+                    completed.step_id,
+                    status="SUCCEEDED",
+                    attempt_token=completed.attempt_token,
+                    updated_ms=now_ms,
+                    output_payload=completed.output_payload,
+                    record_event=True,
+                )
+                if committed:
+                    st.status = "SUCCEEDED"
+                    st.lease_expires_ms = None
+                    if completed.output_payload:
+                        self._cache_payload(
+                            completed.workflow_id,
+                            completed.step_id,
+                            "output",
+                            completed.output_payload,
+                        )
+            elif completed.terminal_failure or st.attempts >= st.max_retries:
+                committed = self.store.commit_step_result(
+                    completed.workflow_id,
+                    completed.step_id,
+                    status="FAILED",
+                    attempt_token=completed.attempt_token,
+                    updated_ms=now_ms,
+                    error=completed.error or "activity_failed",
+                    record_event=True,
+                )
+                if committed:
+                    st.status = "FAILED"
+                    st.lease_expires_ms = None
             else:
-                self._handle_step_failure(st, completed, now_ms)
-            self._finalize_workflow(completed.workflow_id, now_ms)
+                next_ms = now_ms + _RETRY_BACKOFF_MS
+                committed = self.store.commit_step_result(
+                    completed.workflow_id,
+                    completed.step_id,
+                    status="READY",
+                    attempt_token=completed.attempt_token,
+                    updated_ms=now_ms,
+                    error=completed.error or "retryable_error",
+                    next_ready_ms=next_ms,
+                    record_event=True,
+                )
+                if committed:
+                    st.status = "READY"
+                    st.lease_expires_ms = None
+                    st.next_ready_ms = next_ms
+            self._derive_workflow_progress(wf, now_ms)
         finally:
             self.executor.release_worker(completed.slot_id)
 
@@ -670,36 +652,17 @@ class EventSourcedReplayOrchestrator:
             for st in wf.steps.values():
                 if st.status != "RUNNING" or st.lease_expires_ms is None or st.lease_expires_ms > now_ms:
                     continue
-                if st.attempts >= st.max_retries:
-                    committed = self.store.commit_step_result(
-                        wf.workflow_id,
-                        st.step_id,
-                        status="FAILED",
-                        attempt_token=st.latest_claim_seq,
-                        updated_ms=now_ms,
-                        error="lease_expired",
-                        record_event=True,
-                    )
-                    if committed:
-                        st.status = "FAILED"
-                        st.lease_expires_ms = None
-                        self._skip_descendants(wf.workflow_id, st.step_id, now_ms)
-                else:
-                    committed = self.store.commit_step_result(
-                        wf.workflow_id,
-                        st.step_id,
-                        status="READY",
-                        attempt_token=st.latest_claim_seq,
-                        updated_ms=now_ms,
-                        error="lease_expired",
-                        next_ready_ms=now_ms,
-                        record_event=True,
-                    )
-                    if committed:
-                        st.status = "READY"
-                        st.lease_expires_ms = None
-                        st.next_ready_ms = now_ms
-            self._finalize_workflow(wf.workflow_id, now_ms)
+                reclaimed = self.store.reclaim_expired_step(
+                    wf.workflow_id,
+                    st.step_id,
+                    now_ms=now_ms,
+                    record_event=True,
+                )
+                if reclaimed is not None:
+                    st.status = reclaimed.status
+                    st.lease_expires_ms = None
+                    st.next_ready_ms = reclaimed.next_ready_ms
+            self._derive_workflow_progress(wf, now_ms)
 
     def _dispatch_ready(self) -> None:
         now_ms = self.executor.now_ms
@@ -739,8 +702,11 @@ class EventSourcedReplayOrchestrator:
         self._reclaim_expired()
         self._dispatch_ready()
         now_ms = self.executor.now_ms
-        for wf_id in list(self._state):
-            self._finalize_workflow(wf_id, now_ms)
+        for wf in self._state.values():
+            if wf.status == "RUNNING":
+                self._derive_workflow_progress(wf, now_ms)
+                if wf.status != "RUNNING":
+                    self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
 
     def next_wakeup_ms(self) -> float | None:
         times: list[float] = []
@@ -785,7 +751,8 @@ class RandomRetryKeyOrchestrator(TopologicalLeaseOrchestrator):
     def _idempotency_key(self, workflow_id: str, step_id: str, attempt_token: int) -> str:
         if attempt_token <= 1:
             return _deterministic_idempotency_key(workflow_id, step_id)
-        return hashlib.sha256(f"{workflow_id}:{step_id}:attempt-{attempt_token}".encode()).hexdigest()
+        encoded = json.dumps([workflow_id, step_id, attempt_token], separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 class UnfencedStepLeaseOrchestrator(TopologicalLeaseOrchestrator):
@@ -802,52 +769,168 @@ class EarlyJoinNoCycleOrchestrator(TopologicalLeaseOrchestrator):
         if not definition.workflow_id or not definition.steps:
             raise ValueError("Workflow must define at least one step.")
 
-    def _release_on_first_parent(self) -> bool:
-        return True
+    def _promote_children_in_commit(self) -> bool:
+        return False
+
+    def _after_step_succeeded(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
+        for step in self.store.list_steps(workflow_id):
+            if step.status == "PENDING" and parent_step_id in step.depends_on:
+                _update_step_sql(
+                    str(self.store.db_path),
+                    workflow_id,
+                    step.step_id,
+                    status="READY",
+                    pending_deps=max(0, step.pending_deps - 1),
+                    next_ready_ms=now_ms,
+                    last_error=step.last_error,
+                    updated_ms=now_ms,
+                )
 
 
 class CancelDispatchesChildrenOrchestrator(TopologicalLeaseOrchestrator):
     """Mutant M4: ignores workflow cancellation when claiming queued downstream steps."""
 
-    def _allow_canceled_claim(self) -> bool:
-        return True
+    def _commit_completion(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        status: str,
+        attempt_token: int,
+        updated_ms: float,
+        output_payload: str | None = None,
+        error: str | None = None,
+        next_ready_ms: float | None = None,
+    ) -> bool:
+        wf = self.store.get_workflow(workflow_id)
+        defer_finalize = wf is not None and wf.canceled
+        return self.store.commit_step_result(
+            workflow_id,
+            step_id,
+            status=status,
+            attempt_token=attempt_token,
+            updated_ms=updated_ms,
+            output_payload=output_payload,
+            error=error,
+            enforce_fence=self._enforce_attempt_fence(),
+            next_ready_ms=next_ready_ms,
+            promote_children=True,
+            skip_descendants_on_failure=True,
+            finalize_workflow=not defer_finalize,
+        )
+
+    def _list_ready_including_canceled(self, now_ms: float) -> list[StepRecord]:
+        matches: list[StepRecord] = []
+        for wf in self.store.list_workflows():
+            if wf.status != "RUNNING":
+                continue
+            for rec in self.store.list_steps(wf.workflow_id):
+                if rec.status == "READY" and rec.next_ready_ms <= now_ms:
+                    matches.append(rec)
+        matches.sort(key=lambda r: (r.next_ready_ms, r.workflow_id, r.step_id))
+        return matches
+
+    def _dispatch_ready(self) -> None:
+        now_ms = self.executor.now_ms
+        while self.executor.active_workers < self.executor.max_workers:
+            ready = self._list_ready_including_canceled(now_ms)
+            if not ready:
+                break
+            candidate = ready[0]
+            new_token = candidate.attempt_token + 1
+            expires_ms = now_ms + candidate.lease_ttl_ms
+            _update_step_sql(
+                str(self.store.db_path),
+                candidate.workflow_id,
+                candidate.step_id,
+                status="RUNNING",
+                attempt_token=new_token,
+                attempts=candidate.attempts + 1,
+                lease_expires_ms=expires_ms,
+                last_error=candidate.last_error,
+                updated_ms=now_ms,
+            )
+            payload = self.store.read_payload(candidate.workflow_id, candidate.step_id, "input") or ""
+            slot_id = self.executor.acquire_worker()
+            request = ActivityRequest(
+                workflow_id=candidate.workflow_id,
+                step_id=candidate.step_id,
+                activity_name=candidate.activity_name,
+                input_payload=payload,
+                idempotency_key=self._idempotency_key(candidate.workflow_id, candidate.step_id, new_token),
+                attempt_token=new_token,
+            )
+            inv_id = self.executor.submit_activity(slot_id, request, lease_expires_ms=expires_ms)
+            self._inflight[inv_id] = (candidate.workflow_id, candidate.step_id, new_token)
+            self._inflight_payloads[inv_id] = payload
+
+    def step(self) -> None:
+        for completed in self.executor.poll_completed():
+            self._on_completion(completed)
+        self._reclaim_expired()
+        self._dispatch_ready()
+        now_ms = self.executor.now_ms
+        for wf in self.store.list_workflows():
+            if wf.status != "RUNNING":
+                continue
+            steps = self.store.list_steps(wf.workflow_id)
+            if wf.canceled and any(s.status in {"READY", "RUNNING"} for s in steps):
+                continue
+            self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+    def next_wakeup_ms(self) -> float | None:
+        times: list[float] = []
+        comp = self.executor.next_completion_ms()
+        if comp is not None:
+            times.append(comp)
+        for wf in self.store.list_workflows():
+            if wf.status != "RUNNING":
+                continue
+            for rec in self.store.list_steps(wf.workflow_id):
+                if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                    times.append(rec.lease_expires_ms)
+                elif rec.status == "READY" and self.executor.active_workers < self.executor.max_workers:
+                    times.append(rec.next_ready_ms)
+        return min(times) if times else None
+
+    def has_pending_work(self) -> bool:
+        if self._inflight or self.executor.inflight_count > 0:
+            return True
+        for wf in self.store.list_workflows():
+            if wf.status != "RUNNING":
+                continue
+            if any(rec.status in {"RUNNING", "READY"} for rec in self.store.list_steps(wf.workflow_id)):
+                return True
+        return False
 
 
 class FailedBranchDeadlockOrchestrator(TopologicalLeaseOrchestrator):
     """Mutant M5: leaves downstream join steps PENDING after an upstream terminal failure."""
 
-    def _propagate_terminal_failure(self, workflow_id: str, failed_step_id: str, now_ms: float) -> None:
-        _ = (workflow_id, failed_step_id, now_ms)
-
-
-@dataclass(slots=True)
-class _BufferedTransition:
-    workflow_id: str
-    step_id: str
-    status: str
-    attempt_token: int
-    updated_ms: float
-    error: str | None
-    next_ready_ms: float | None
+    def _skip_on_failure_in_commit(self) -> bool:
+        return False
 
 
 class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
-    """Mutant M6: buffers committed step transitions in RAM and flushes only on shutdown."""
+    """Mutant M6: buffers step transitions in RAM and flushes consistent state only on shutdown."""
 
     def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
         super().__init__(store, executor)
-        self._buffered: list[_BufferedTransition] = []
         self._shadow_status: dict[tuple[str, str], str] = {}
         self._shadow_pending: dict[tuple[str, str], int] = {}
         self._shadow_ready_ms: dict[tuple[str, str], float] = {}
         self._shadow_token: dict[tuple[str, str], int] = {}
         self._shadow_attempts: dict[tuple[str, str], int] = {}
         self._shadow_expires: dict[tuple[str, str], float | None] = {}
+        self._shadow_error: dict[tuple[str, str], str | None] = {}
+        self._shadow_updated: dict[tuple[str, str], float] = {}
         self._shadow_wf_status: dict[str, str] = {}
+        self._shadow_wf_canceled: dict[str, bool] = {}
         self._shadow_children: dict[tuple[str, str], list[str]] = {}
         self._shadow_defs: dict[tuple[str, str], StepDefinition] = {}
         for wf in self.store.list_workflows():
             self._shadow_wf_status[wf.workflow_id] = wf.status
+            self._shadow_wf_canceled[wf.workflow_id] = wf.canceled
             for rec in self.store.list_steps(wf.workflow_id):
                 self._register_shadow_step(wf.workflow_id, rec)
 
@@ -859,6 +942,8 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
         self._shadow_token[key] = rec.attempt_token
         self._shadow_attempts[key] = rec.attempts
         self._shadow_expires[key] = rec.lease_expires_ms
+        self._shadow_error[key] = rec.last_error
+        self._shadow_updated[key] = rec.updated_ms
         self._shadow_defs[key] = StepDefinition(
             step_id=rec.step_id,
             activity_name=rec.activity_name,
@@ -873,100 +958,78 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
         ok = super().submit_workflow(definition)
         if ok:
             self._shadow_wf_status[definition.workflow_id] = "RUNNING"
+            self._shadow_wf_canceled[definition.workflow_id] = False
             for rec in self.store.list_steps(definition.workflow_id):
                 self._register_shadow_step(definition.workflow_id, rec)
         return ok
 
-    def _commit_completion(
-        self,
-        workflow_id: str,
-        step_id: str,
-        *,
-        status: str,
-        attempt_token: int,
-        updated_ms: float,
-        output_payload: str | None = None,
-        error: str | None = None,
-        next_ready_ms: float | None = None,
-    ) -> bool:
-        key = (workflow_id, step_id)
-        active = self._shadow_token.get(key, 0)
-        cur = self._shadow_status.get(key)
-        if attempt_token != active or cur != "RUNNING":
-            return False
-        if output_payload is not None:
-            self.store.write_payload(workflow_id, step_id, "output", output_payload)
-        self._shadow_status[key] = status
-        self._shadow_expires[key] = None
-        if next_ready_ms is not None:
-            self._shadow_ready_ms[key] = next_ready_ms
-        self._buffered.append(
-            _BufferedTransition(
-                workflow_id=workflow_id,
-                step_id=step_id,
-                status=status,
-                attempt_token=attempt_token,
-                updated_ms=updated_ms,
-                error=error,
-                next_ready_ms=next_ready_ms,
-            )
-        )
-        return True
+    def cancel_workflow(self, workflow_id: str) -> bool:
+        ok = super().cancel_workflow(workflow_id)
+        if ok:
+            self._shadow_wf_canceled[workflow_id] = True
+            self._finalize_shadow_workflow(workflow_id, self.executor.now_ms)
+        return ok
 
-    def _promote_children(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
-        for child_id in self._shadow_children.get((workflow_id, parent_step_id), ()):
-            ckey = (workflow_id, child_id)
-            if self._shadow_status.get(ckey) != "PENDING":
-                continue
-            rem = max(0, self._shadow_pending[ckey] - 1)
-            self._shadow_pending[ckey] = rem
-            if rem == 0:
-                self._shadow_status[ckey] = "READY"
-                self._shadow_ready_ms[ckey] = now_ms
-
-    def _propagate_terminal_failure(self, workflow_id: str, failed_step_id: str, now_ms: float) -> None:
-        _ = now_ms
+    def _skip_shadow_descendants(self, workflow_id: str, failed_step_id: str, now_ms: float) -> None:
         queue: deque[str] = deque(self._shadow_children.get((workflow_id, failed_step_id), ()))
+        seen: set[str] = set()
         while queue:
             cid = queue.popleft()
+            if cid in seen:
+                continue
+            seen.add(cid)
             ckey = (workflow_id, cid)
             if self._shadow_status.get(ckey) in {"PENDING", "READY"}:
                 self._shadow_status[ckey] = "SKIPPED"
-                self._buffered.append(
-                    _BufferedTransition(
-                        workflow_id=workflow_id,
-                        step_id=cid,
-                        status="SKIPPED",
-                        attempt_token=self._shadow_token.get(ckey, 0),
-                        updated_ms=self.executor.now_ms,
-                        error="upstream_failed",
-                        next_ready_ms=None,
-                    )
-                )
+                self._shadow_error[ckey] = "upstream_failed"
+                self._shadow_updated[ckey] = now_ms
             for nxt in self._shadow_children.get((workflow_id, cid), ()):
                 queue.append(nxt)
 
-    def _finalize_workflow(self, workflow_id: str, now_ms: float) -> None:
+    def _finalize_shadow_workflow(self, workflow_id: str, now_ms: float) -> None:
         if self._shadow_wf_status.get(workflow_id) != "RUNNING":
             return
-        wf = self.store.get_workflow(workflow_id)
-        if wf is None:
-            return
         keys = [k for k in self._shadow_status if k[0] == workflow_id]
-        if wf.canceled:
+        if self._shadow_wf_canceled.get(workflow_id):
             if any(self._shadow_status[k] == "RUNNING" for k in keys):
                 return
             for k in keys:
                 if self._shadow_status[k] in {"PENDING", "READY"}:
                     self._shadow_status[k] = "SKIPPED"
+                    self._shadow_error[k] = "workflow_canceled"
+                    self._shadow_updated[k] = now_ms
             self._shadow_wf_status[workflow_id] = "CANCELED"
-            self.store.set_workflow_status(workflow_id, "CANCELED", updated_ms=now_ms)
             return
         if any(self._shadow_status[k] in {"PENDING", "READY", "RUNNING"} for k in keys):
             return
-        terminal = "FAILED" if any(self._shadow_status[k] == "FAILED" for k in keys) else "SUCCEEDED"
-        self._shadow_wf_status[workflow_id] = terminal
-        self.store.set_workflow_status(workflow_id, terminal, updated_ms=now_ms)
+        self._shadow_wf_status[workflow_id] = (
+            "FAILED" if any(self._shadow_status[k] == "FAILED" for k in keys) else "SUCCEEDED"
+        )
+
+    def _commit_shadow_completion(
+        self,
+        completed: CompletedActivity,
+        *,
+        status: str,
+        now_ms: float,
+        error: str | None = None,
+        next_ready_ms: float | None = None,
+    ) -> bool:
+        key = (completed.workflow_id, completed.step_id)
+        if completed.attempt_token != self._shadow_token.get(key, 0) or self._shadow_status.get(key) != "RUNNING":
+            return False
+        exp = self._shadow_expires.get(key)
+        if exp is not None and now_ms > exp:
+            return False
+        if completed.output_payload:
+            self.store.write_payload(completed.workflow_id, completed.step_id, "output", completed.output_payload)
+        self._shadow_status[key] = status
+        self._shadow_expires[key] = None
+        self._shadow_error[key] = error
+        self._shadow_updated[key] = now_ms
+        if next_ready_ms is not None:
+            self._shadow_ready_ms[key] = next_ready_ms
+        return True
 
     def _reclaim_expired(self) -> None:
         now_ms = self.executor.now_ms
@@ -975,11 +1038,12 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
             if st != "RUNNING" or exp is None or exp > now_ms:
                 continue
             self._shadow_expires[key] = None
-            defn = self._shadow_defs[key]
-            if self._shadow_attempts[key] >= defn.max_retries:
+            self._shadow_error[key] = "lease_expired"
+            self._shadow_updated[key] = now_ms
+            if self._shadow_attempts[key] >= self._shadow_defs[key].max_retries:
                 self._shadow_status[key] = "FAILED"
-                self._propagate_terminal_failure(key[0], key[1], now_ms)
-                self._finalize_workflow(key[0], now_ms)
+                self._skip_shadow_descendants(key[0], key[1], now_ms)
+                self._finalize_shadow_workflow(key[0], now_ms)
             else:
                 self._shadow_status[key] = "READY"
                 self._shadow_ready_ms[key] = now_ms
@@ -990,10 +1054,7 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
             if self.executor.active_workers >= self.executor.max_workers:
                 return
             wf_id, step_id = key
-            if self._shadow_wf_status.get(wf_id) != "RUNNING":
-                continue
-            wf = self.store.get_workflow(wf_id)
-            if wf is None or wf.canceled:
+            if self._shadow_wf_status.get(wf_id) != "RUNNING" or self._shadow_wf_canceled.get(wf_id):
                 continue
             if self._shadow_status[key] != "READY" or self._shadow_ready_ms[key] > now_ms:
                 continue
@@ -1003,6 +1064,7 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
             self._shadow_attempts[key] += 1
             self._shadow_status[key] = "RUNNING"
             self._shadow_expires[key] = now_ms + defn.lease_ttl_ms
+            self._shadow_updated[key] = now_ms
             payload = self.store.read_payload(wf_id, step_id, "input") or ""
             slot_id = self.executor.acquire_worker()
             request = ActivityRequest(
@@ -1024,38 +1086,34 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
             key = (completed.workflow_id, completed.step_id)
             now_ms = self.executor.now_ms
             if completed.succeeded:
-                if self._commit_completion(
-                    completed.workflow_id,
-                    completed.step_id,
-                    status="SUCCEEDED",
-                    attempt_token=completed.attempt_token,
-                    updated_ms=now_ms,
-                    output_payload=completed.output_payload,
+                if self._commit_shadow_completion(completed, status="SUCCEEDED", now_ms=now_ms):
+                    for child_id in self._shadow_children.get(key, ()):
+                        ckey = (completed.workflow_id, child_id)
+                        if self._shadow_status.get(ckey) != "PENDING":
+                            continue
+                        rem = max(0, self._shadow_pending[ckey] - 1)
+                        self._shadow_pending[ckey] = rem
+                        if rem == 0:
+                            self._shadow_status[ckey] = "READY"
+                            self._shadow_ready_ms[ckey] = now_ms
+                            self._shadow_updated[ckey] = now_ms
+            elif completed.terminal_failure or self._shadow_attempts[key] >= self._shadow_defs[key].max_retries:
+                if self._commit_shadow_completion(
+                    completed,
+                    status="FAILED",
+                    now_ms=now_ms,
+                    error=completed.error or "activity_failed",
                 ):
-                    self._promote_children(completed.workflow_id, completed.step_id, now_ms)
+                    self._skip_shadow_descendants(completed.workflow_id, completed.step_id, now_ms)
             else:
-                defn = self._shadow_defs[key]
-                if completed.terminal_failure or self._shadow_attempts[key] >= defn.max_retries:
-                    if self._commit_completion(
-                        completed.workflow_id,
-                        completed.step_id,
-                        status="FAILED",
-                        attempt_token=completed.attempt_token,
-                        updated_ms=now_ms,
-                        error=completed.error or "activity_failed",
-                    ):
-                        self._propagate_terminal_failure(completed.workflow_id, completed.step_id, now_ms)
-                else:
-                    self._commit_completion(
-                        completed.workflow_id,
-                        completed.step_id,
-                        status="READY",
-                        attempt_token=completed.attempt_token,
-                        updated_ms=now_ms,
-                        error=completed.error or "retryable_error",
-                        next_ready_ms=now_ms + _RETRY_BACKOFF_MS,
-                    )
-            self._finalize_workflow(completed.workflow_id, now_ms)
+                self._commit_shadow_completion(
+                    completed,
+                    status="READY",
+                    now_ms=now_ms,
+                    error=completed.error or "retryable_error",
+                    next_ready_ms=now_ms + _RETRY_BACKOFF_MS,
+                )
+            self._finalize_shadow_workflow(completed.workflow_id, now_ms)
         finally:
             self.executor.release_worker(completed.slot_id)
 
@@ -1066,7 +1124,7 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
         self._dispatch_ready()
         now_ms = self.executor.now_ms
         for wf_id in list(self._shadow_wf_status):
-            self._finalize_workflow(wf_id, now_ms)
+            self._finalize_shadow_workflow(wf_id, now_ms)
 
     def next_wakeup_ms(self) -> float | None:
         times: list[float] = []
@@ -1076,14 +1134,15 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
         for key, st in self._shadow_status.items():
             if self._shadow_wf_status.get(key[0]) != "RUNNING":
                 continue
-            if st == "RUNNING" and self._shadow_expires[key] is not None:
-                exp = self._shadow_expires[key]
-                if exp is not None:
-                    times.append(exp)
-            elif st == "READY" and self.executor.active_workers < self.executor.max_workers:
-                wf = self.store.get_workflow(key[0])
-                if wf is not None and not wf.canceled:
-                    times.append(self._shadow_ready_ms[key])
+            exp = self._shadow_expires[key]
+            if st == "RUNNING" and exp is not None:
+                times.append(exp)
+            elif (
+                st == "READY"
+                and not self._shadow_wf_canceled.get(key[0])
+                and self.executor.active_workers < self.executor.max_workers
+            ):
+                times.append(self._shadow_ready_ms[key])
         return min(times) if times else None
 
     def has_pending_work(self) -> bool:
@@ -1092,26 +1151,81 @@ class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):
         for key, st in self._shadow_status.items():
             if self._shadow_wf_status.get(key[0]) != "RUNNING":
                 continue
-            wf = self.store.get_workflow(key[0])
-            if wf is None:
-                continue
-            if st == "RUNNING" or (st == "READY" and not wf.canceled):
+            if st == "RUNNING" or (st == "READY" and not self._shadow_wf_canceled.get(key[0])):
                 return True
         return False
 
     def shutdown(self) -> None:
-        for tr in self._buffered:
-            self.store.commit_step_result(
-                tr.workflow_id,
-                tr.step_id,
-                status=tr.status,
-                attempt_token=tr.attempt_token,
-                updated_ms=tr.updated_ms,
-                error=tr.error,
-                enforce_fence=False,
-                next_ready_ms=tr.next_ready_ms,
-            )
-        self._buffered.clear()
+        now_ms = self.executor.now_ms
+        conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for (wf_id, step_id), status in self._shadow_status.items():
+                row = conn.execute(
+                    "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                    (wf_id, step_id),
+                ).fetchone()
+                if row is None:
+                    continue
+                chk = _step_checksum(
+                    workflow_id=wf_id,
+                    step_id=step_id,
+                    activity_name=str(row["activity_name"]),
+                    depends_on_json=str(row["depends_on_json"]),
+                    status=status,
+                    pending_deps=self._shadow_pending[(wf_id, step_id)],
+                    attempt_token=self._shadow_token[(wf_id, step_id)],
+                    attempts=self._shadow_attempts[(wf_id, step_id)],
+                    max_retries=int(row["max_retries"]),
+                    lease_ttl_ms=float(row["lease_ttl_ms"]),
+                    lease_expires_ms=self._shadow_expires[(wf_id, step_id)],
+                    next_ready_ms=self._shadow_ready_ms[(wf_id, step_id)],
+                    last_error=self._shadow_error[(wf_id, step_id)],
+                    updated_ms=self._shadow_updated[(wf_id, step_id)],
+                )
+                conn.execute(
+                    """
+                    UPDATE steps
+                    SET status = ?, pending_deps = ?, attempt_token = ?, attempts = ?,
+                        lease_expires_ms = ?, next_ready_ms = ?, last_error = ?, updated_ms = ?, checksum = ?
+                    WHERE workflow_id = ? AND step_id = ?
+                    """,
+                    (
+                        status,
+                        self._shadow_pending[(wf_id, step_id)],
+                        self._shadow_token[(wf_id, step_id)],
+                        self._shadow_attempts[(wf_id, step_id)],
+                        self._shadow_expires[(wf_id, step_id)],
+                        self._shadow_ready_ms[(wf_id, step_id)],
+                        self._shadow_error[(wf_id, step_id)],
+                        self._shadow_updated[(wf_id, step_id)],
+                        chk,
+                        wf_id,
+                        step_id,
+                    ),
+                )
+            for wf_id, wf_status in self._shadow_wf_status.items():
+                wrow = conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (wf_id,)).fetchone()
+                if wrow is None:
+                    continue
+                canceled = int(self._shadow_wf_canceled.get(wf_id, False))
+                canceled_ms = float(wrow["canceled_ms"]) if wrow["canceled_ms"] is not None else None
+                wchk = _workflow_checksum(
+                    workflow_id=wf_id,
+                    status=wf_status,
+                    submitted_ms=float(wrow["submitted_ms"]),
+                    updated_ms=now_ms,
+                    canceled=canceled,
+                    canceled_ms=canceled_ms,
+                )
+                conn.execute(
+                    "UPDATE workflows SET status = ?, updated_ms = ?, canceled = ?, checksum = ? WHERE workflow_id = ?",
+                    (wf_status, now_ms, canceled, wchk, wf_id),
+                )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
 
 
 class UnboundedPayloadRamOrchestrator(TopologicalLeaseOrchestrator):

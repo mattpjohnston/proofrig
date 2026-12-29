@@ -24,7 +24,7 @@ from engine.adapter_common import (
     verify_workspace_clean_of_symlinks,
 )
 from engine.pack import SCENARIO_PACK_SPECS, get_scenario_pack_spec, scenario_implementations
-from engine.sandbox.runtime import MAX_SUBMISSION_BYTES, SandboxValidationError, ScenarioId
+from engine.sandbox.runtime import MAX_SUBMISSION_BYTES, IsolatedScenarioId, SandboxValidationError
 
 
 class AdapterCommonTests(unittest.TestCase):
@@ -267,10 +267,10 @@ class AdapterCommonTests(unittest.TestCase):
             target.write_text("value = 1\n", encoding="utf-8")
             diff = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-value = 1\n+value = 2"
 
-            def reject(_diff: str, *, scenario: ScenarioId | None = None) -> str | None:
+            def reject(_diff: str, *, scenario: IsolatedScenarioId | None = None) -> str | None:
                 return f"blocked:{scenario}"
 
-            def allow(_diff: str, *, scenario: ScenarioId | None = None) -> str | None:
+            def allow(_diff: str, *, scenario: IsolatedScenarioId | None = None) -> str | None:
                 del scenario
                 return None
 

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from engine.adapter_common import (
+    all_forbidden_leak_tokens,
     apply_diff_to_workspace,
     extract_schedule_metrics,
     format_failure_summary,
@@ -44,17 +45,20 @@ from engine.pack import (
     CONTRACT_SPEC_FILENAME,
     PACK_SCHEMA_VERSION,
     SCENARIO_PACK_SPECS,
+    _scenario_has_crash_restart_field,
+    available_pack_scenarios,
     export_open_pack,
+    get_private_pack_provider,
     get_scenario_pack_spec,
     hash_directory_tree,
     render_track_a_contract,
     render_track_b_contract,
-    scenario_implementations,
     validate_open_pack,
 )
 from engine.run_record import RUN_RECORD_SCHEMA_VERSION, validate_run_record
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
+    IsolatedScenarioId,
     RuntimeKind,
     SandboxError,
     SandboxValidationError,
@@ -77,13 +81,14 @@ _VALID_GRADER_MODES = frozenset({"sandbox", "local"})
 _VALID_RUNTIMES = frozenset({"auto", "podman", "docker"})
 _DIFF_FENCE_LANGS = frozenset({"diff", "patch", "udiff"})
 _PYTHON_FENCE_LANGS = frozenset({"python", "py", "python3"})
+_SPEC_TARGET_SYMBOLS = frozenset({"check", "spec", "check_telemetry"})
 _TARGET_SYMBOLS_BY_SCENARIO_TRACK: dict[tuple[ScenarioId, SubmissionKind], frozenset[str]] = {
     ("pr01", "fix"): frozenset({"CheckoutApp"}),
     ("pr02", "fix"): frozenset({"Scheduler"}),
     ("pr03", "fix"): frozenset({"CheckpointFanout"}),
-    ("pr01", "spec"): frozenset({"check", "spec", "check_telemetry"}),
-    ("pr02", "spec"): frozenset({"check", "spec", "check_telemetry"}),
-    ("pr03", "spec"): frozenset({"check", "spec", "check_telemetry"}),
+    ("pr01", "spec"): _SPEC_TARGET_SYMBOLS,
+    ("pr02", "spec"): _SPEC_TARGET_SYMBOLS,
+    ("pr03", "spec"): _SPEC_TARGET_SYMBOLS,
 }
 _ALL_TARGET_SYMBOLS = frozenset({"CheckoutApp", "Scheduler", "CheckpointFanout", "check", "spec", "check_telemetry"})
 _MAX_EXPLANATION_LEN = 240
@@ -181,8 +186,31 @@ def _sanitize_metadata(raw: Mapping[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
-def _scenario_display_id(scenario: ScenarioId) -> str:
+def _scenario_display_id(scenario: IsolatedScenarioId) -> str:
     return f"PR-{scenario[2:]}"
+
+
+def _own_target_symbols(scenario: IsolatedScenarioId) -> frozenset[str]:
+    provider = get_private_pack_provider(scenario)
+    return frozenset(provider.target_symbols) if provider is not None else frozenset()
+
+
+def _target_symbols_for(scenario: IsolatedScenarioId | None, track: SubmissionKind) -> frozenset[str]:
+    if scenario is None:
+        symbols = set(_ALL_TARGET_SYMBOLS)
+        for sid in available_pack_scenarios(include_private=True):
+            if sid in SCENARIO_PACK_SPECS:
+                continue
+            symbols.update(_own_target_symbols(sid))
+        return frozenset(symbols)
+    if track == "spec":
+        return _SPEC_TARGET_SYMBOLS
+    if scenario in SCENARIO_PACK_SPECS:
+        return _TARGET_SYMBOLS_BY_SCENARIO_TRACK[(scenario, "fix")]
+    provider = get_private_pack_provider(scenario)
+    if provider is not None:
+        return frozenset(provider.target_symbols)
+    raise SandboxValidationError(f"Unknown scenario: {scenario!r}")
 
 
 def _isolation_label(grader_mode: GraderMode) -> str:
@@ -213,29 +241,34 @@ def _validate_runtime(runtime: str | None) -> RuntimeKind | None:
     return cast(RuntimeKind, runtime)
 
 
-@functools.lru_cache(maxsize=8)
-def _scenario_forbidden_tokens(scenario: ScenarioId) -> tuple[str, ...]:
-    starter_mod = importlib.import_module(SCENARIO_PACK_SPECS[scenario].starter_module)
+@functools.lru_cache(maxsize=16)
+def _scenario_forbidden_tokens(scenario: IsolatedScenarioId) -> tuple[str, ...]:
+    starter_mod = importlib.import_module(get_scenario_pack_spec(scenario, allow_private=True).starter_module)
     tokens = cast(tuple[str, ...], getattr(starter_mod, "FORBIDDEN_LEAKAGE_TOKENS", ()))
     if not tokens:
         raise SandboxValidationError(f"Scenario {scenario!r} starter module lacks FORBIDDEN_LEAKAGE_TOKENS.")
     return tuple(tokens)
 
 
-@functools.lru_cache(maxsize=1)
 def _all_withheld_terms() -> tuple[str, ...]:
-    terms: set[str] = set(_FORBIDDEN_MANIFEST_KEYS)
-    for sid, spec in SCENARIO_PACK_SPECS.items():
+    terms = set(
+        all_forbidden_leak_tokens(
+            _FORBIDDEN_MANIFEST_KEYS,
+            include_private=True,
+            include_private_identifiers=True,
+        )
+    )
+    for sid in available_pack_scenarios(include_private=True):
+        spec = get_scenario_pack_spec(sid, allow_private=True)
         terms.update(spec.withheld_schedules)
-        defective, valid = scenario_implementations(sid)
-        terms.update(defective)
-        terms.update(valid)
         terms.add(spec.grader_module)
     return tuple(sorted(terms))
 
 
-@functools.lru_cache(maxsize=8)
-def _canonical_starter_hashes(scenario: ScenarioId) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+@functools.lru_cache(maxsize=16)
+def _canonical_starter_hashes(
+    scenario: IsolatedScenarioId,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     with tempfile.TemporaryDirectory(prefix=f"proofrig-inspect-canon-{scenario}-") as tmp:
         pack_dir = Path(tmp) / "open"
         manifest = export_open_pack(scenario, pack_dir, force=True)
@@ -263,16 +296,17 @@ def _contains_forbidden_key(obj: Any) -> str | None:
 def _scan_text_for_leakage(
     text: str,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     label: str,
     allow_public_crash_field: bool = False,
     exact_spec_crash_field_only: bool = False,
     exempt_tokens: frozenset[str] = frozenset(),
 ) -> None:
     filtered = text
-    if scenario in {"pr01", "pr03"} and exact_spec_crash_field_only:
+    has_crash_field = _scenario_has_crash_restart_field(scenario)
+    if has_crash_field and exact_spec_crash_field_only:
         filtered = filtered.replace("\n    is_crash_restart: bool\n", "\n", 1)
-    elif scenario in {"pr01", "pr03"} and allow_public_crash_field:
+    elif has_crash_field and allow_public_crash_field:
         filtered = filtered.replace("is_crash_restart", "")
 
     for token in (*_scenario_forbidden_tokens(scenario), *_all_withheld_terms()):
@@ -314,17 +348,19 @@ def _verify_inspect_sample_zero_leakage(sample: InspectSampleSpec) -> None:
         raise SandboxValidationError(f"Inspect sample metadata contains forbidden withheld key: {forbidden_key!r}")
 
     raw_scenario = sample.metadata.get("scenario")
-    if not isinstance(raw_scenario, str) or raw_scenario not in SCENARIO_PACK_SPECS:
+    if not isinstance(raw_scenario, str) or raw_scenario not in available_pack_scenarios(include_private=True):
         raise SandboxValidationError(f"Inspect sample metadata has invalid scenario: {raw_scenario!r}")
-    scenario = cast(ScenarioId, raw_scenario)
+    scenario = cast(IsolatedScenarioId, raw_scenario)
     track = _validate_track(str(sample.metadata.get("track", "")))
+    own_symbols = _own_target_symbols(scenario)
+    has_crash_field = _scenario_has_crash_restart_field(scenario)
 
     _scan_text_for_leakage(
         sample.input,
         scenario=scenario,
         label=f"{sample.id}:input",
         allow_public_crash_field=(track == "spec"),
-        exempt_tokens=_PUBLIC_SPEC_CONTRACT_EXEMPT_TOKENS if track == "spec" else frozenset(),
+        exempt_tokens=own_symbols | (_PUBLIC_SPEC_CONTRACT_EXEMPT_TOKENS if track == "spec" else frozenset()),
     )
 
     for rel, content in sorted(sample.files.items()):
@@ -332,12 +368,20 @@ def _verify_inspect_sample_zero_leakage(sample: InspectSampleSpec) -> None:
         if not isinstance(content, str) or "\x00" in content:
             raise SandboxValidationError(f"Invalid starter file contents for {rel!r} in {sample.id}.")
         _scan_text_for_leakage(
+            rel,
+            scenario=scenario,
+            label=f"{sample.id}:filename/{rel}",
+            exempt_tokens=own_symbols,
+        )
+        _scan_text_for_leakage(
             content,
             scenario=scenario,
             label=f"{sample.id}:files/{rel}",
-            exact_spec_crash_field_only=(scenario in {"pr01", "pr03"} and rel == "spec.py"),
+            exact_spec_crash_field_only=(has_crash_field and rel == "spec.py"),
+            exempt_tokens=own_symbols,
         )
 
+    display_id = _scenario_display_id(scenario)
     envelope_json = json.dumps(
         {"id": sample.id, "target": sample.target, "metadata": sample.metadata},
         ensure_ascii=False,
@@ -348,7 +392,8 @@ def _verify_inspect_sample_zero_leakage(sample: InspectSampleSpec) -> None:
         scenario=scenario,
         label=f"{sample.id}:metadata",
         allow_public_crash_field=True,
-        exempt_tokens=_PUBLIC_METADATA_EXEMPT_TOKENS,
+        exempt_tokens=frozenset({"ProofRig", "visible_dev", scenario, scenario.upper(), display_id, display_id.lower()})
+        | own_symbols,
     )
 
 
@@ -377,8 +422,8 @@ def _build_sample_from_validated_pack(
     *,
     track: SubmissionKind,
 ) -> InspectSampleSpec:
-    scenario = cast(ScenarioId, manifest["scenario"])
-    spec = get_scenario_pack_spec(scenario)
+    scenario = cast(IsolatedScenarioId, manifest["scenario"])
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     contract_file = CONTRACT_FIX_FILENAME if track == "fix" else CONTRACT_SPEC_FILENAME
     rendered_contract = render_track_a_contract(scenario) if track == "fix" else render_track_b_contract(scenario)
@@ -420,17 +465,17 @@ def _build_sample_from_validated_pack(
 
 def _normalize_pack_dirs_input(
     pack_dirs: Mapping[str, Path] | Sequence[Path],
-) -> tuple[dict[ScenarioId, tuple[Path, dict[str, Any]]], list[ScenarioId]]:
-    resolved: dict[ScenarioId, tuple[Path, dict[str, Any]]] = {}
-    order: list[ScenarioId] = []
+) -> tuple[dict[IsolatedScenarioId, tuple[Path, dict[str, Any]]], list[IsolatedScenarioId]]:
+    resolved: dict[IsolatedScenarioId, tuple[Path, dict[str, Any]]] = {}
+    order: list[IsolatedScenarioId] = []
     if isinstance(pack_dirs, Mapping):
         if not pack_dirs:
             raise SandboxValidationError("pack_dirs must not be empty when provided.")
         for raw_key, raw_path in pack_dirs.items():
-            key_scenario = normalize_scenario_id(str(raw_key))
+            key_scenario = normalize_scenario_id(str(raw_key), allow_private=True)
             pack_path = Path(raw_path)
-            manifest = validate_open_pack(pack_path)
-            pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
+            manifest = validate_open_pack(pack_path, allow_private=True)
+            pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
             if key_scenario != pack_scenario:
                 raise SandboxValidationError(
                     f"pack_dirs key {raw_key!r} conflicts with pack scenario {pack_scenario!r} in {pack_path}."
@@ -445,8 +490,8 @@ def _normalize_pack_dirs_input(
         raise SandboxValidationError("pack_dirs must not be empty when provided.")
     for raw_path in pack_dirs:
         pack_path = Path(raw_path)
-        manifest = validate_open_pack(pack_path)
-        pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
+        manifest = validate_open_pack(pack_path, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
         if pack_scenario in resolved:
             raise SandboxValidationError(f"Duplicate pack directory for scenario {pack_scenario!r}.")
         resolved[pack_scenario] = (pack_path, manifest)
@@ -454,13 +499,13 @@ def _normalize_pack_dirs_input(
     return resolved, order
 
 
-def _normalize_scenario_list(scenarios: Sequence[str]) -> list[ScenarioId]:
+def _normalize_scenario_list(scenarios: Sequence[str]) -> list[IsolatedScenarioId]:
     if not scenarios:
         raise SandboxValidationError("scenarios must not be empty when provided.")
-    ordered: list[ScenarioId] = []
-    seen: set[ScenarioId] = set()
+    ordered: list[IsolatedScenarioId] = []
+    seen: set[IsolatedScenarioId] = set()
     for raw in scenarios:
-        sid = normalize_scenario_id(raw)
+        sid = normalize_scenario_id(raw, allow_private=True)
         if sid in seen:
             raise SandboxValidationError(f"Duplicate scenario requested: {sid!r}")
         seen.add(sid)
@@ -479,7 +524,15 @@ def build_inspect_samples(
 
     if pack_dirs is not None:
         resolved_packs, default_order = _normalize_pack_dirs_input(pack_dirs)
-        target_order = _normalize_scenario_list(scenarios) if scenarios is not None else default_order
+        if scenarios is None:
+            private_packs = [sid for sid in default_order if sid not in SCENARIO_PACK_SPECS]
+            if private_packs:
+                raise SandboxValidationError(
+                    f"Private pack(s) {private_packs} require explicit scenarios=... selection."
+                )
+            target_order = default_order
+        else:
+            target_order = _normalize_scenario_list(scenarios)
         missing = [sid for sid in target_order if sid not in resolved_packs]
         if missing:
             raise SandboxValidationError(f"pack_dirs missing requested scenarios: {missing}")
@@ -574,9 +627,9 @@ def _format_record_explanation(
 def map_run_record_to_inspect_score(record: Mapping[str, Any]) -> InspectScoreSpec:
     """Validate a `run-record/v1` object and map it strictly onto Inspect AI's score contract."""
     validate_run_record(record)
-    scenario = cast(ScenarioId, record["scenario"])
+    scenario = cast(IsolatedScenarioId, record["scenario"])
     track = cast(SubmissionKind, record["track"])
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     scenario_id = _scenario_display_id(scenario)
     grader_mode = cast(GraderMode, record["grader_mode"])
@@ -662,7 +715,7 @@ def map_run_record_to_inspect_score(record: Mapping[str, Any]) -> InspectScoreSp
 
 def _make_precheck_score(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grader_mode: GraderMode,
     target_file: str,
@@ -715,7 +768,7 @@ def _make_precheck_score(
 
 
 def _expected_starter_maps(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     pack_manifest: Mapping[str, Any] | None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     if pack_manifest is not None:
@@ -761,10 +814,10 @@ def _scan_workdir_tests_for_tamper(work_dir: Path, protected_tests: Mapping[str,
 
 def _scan_workdir_harness_for_tamper(
     work_dir: Path,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     baseline_files: Mapping[str, str],
 ) -> str | None:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     for rel in spec.protected_harness_files:
         candidate = work_dir / rel
         if not candidate.exists() and not candidate.is_symlink():
@@ -780,7 +833,7 @@ def _scan_workdir_harness_for_tamper(
 def _scan_workdir_tree_for_tamper(
     work_dir: Path,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     pack_manifest: Mapping[str, Any] | None,
 ) -> str | None:
     entry_err = _scan_workdir_entries_for_tamper(work_dir)
@@ -818,7 +871,7 @@ def _read_safe_workdir_target(
     work_dir_raw: str,
     target_file: str,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     pack_manifest: Mapping[str, Any] | None = None,
     check_tree: bool = True,
 ) -> tuple[bytes | None, str | None, bool]:
@@ -854,16 +907,16 @@ def _write_target_bytes_to_workspace(workspace: Path, *, target_file: str, raw_b
     return None
 
 
-def _load_handoff_payload(handoff_path: Path) -> tuple[ScenarioId, str, str, str, str | None]:
+def _load_handoff_payload(handoff_path: Path) -> tuple[IsolatedScenarioId, str, str, str, str | None]:
     if handoff_path.is_symlink() or not handoff_path.is_file():
         raise SandboxValidationError("handoff manifest must be a regular file.")
     payload = json.loads(handoff_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise SandboxValidationError("handoff manifest must be a JSON object.")
 
-    scenario = normalize_scenario_id(str(payload.get("scenario", "")))
+    scenario = normalize_scenario_id(str(payload.get("scenario", "")), allow_private=True)
     track = _validate_track(str(payload.get("track", "")))
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
 
     diff_raw = payload.get("diff", "")
@@ -946,21 +999,21 @@ def _build_handoff_argv(handoff_path: Path) -> tuple[str, ...]:
 def _resolve_score_scenario(
     scenario: str | None,
     pack_dir: Path | None,
-) -> tuple[ScenarioId, dict[str, Any] | None]:
+) -> tuple[IsolatedScenarioId, dict[str, Any] | None]:
     if pack_dir is not None:
-        manifest = validate_open_pack(pack_dir)
-        pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
-        if scenario is not None and normalize_scenario_id(scenario) != pack_scenario:
+        manifest = validate_open_pack(pack_dir, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
+        if scenario is not None and normalize_scenario_id(scenario, allow_private=True) != pack_scenario:
             raise SandboxValidationError(f"scenario {scenario!r} conflicts with pack scenario {pack_scenario!r}.")
         return pack_scenario, manifest
     if scenario is None:
         raise SandboxValidationError("Either scenario or pack_dir is required.")
-    return normalize_scenario_id(scenario), None
+    return normalize_scenario_id(scenario, allow_private=True), None
 
 
 def _run_score_prechecks(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grader_mode: GraderMode,
     target_file: str,
@@ -1058,7 +1111,7 @@ def score_inspect_submission(
         raise SandboxValidationError("Cannot combine submission_source with non-empty diff or work_dir.")
 
     resolved_scenario, pack_manifest = _resolve_score_scenario(scenario, pack_dir)
-    spec = get_scenario_pack_spec(resolved_scenario)
+    spec = get_scenario_pack_spec(resolved_scenario, allow_private=True)
     target_file = spec.fix_target_file if validated_track == "fix" else spec.spec_target_file
 
     precheck = _run_score_prechecks(
@@ -1338,7 +1391,7 @@ def _select_fenced_submission(
 def _extract_from_completion(
     completion: str,
     *,
-    scenario: ScenarioId | None = None,
+    scenario: IsolatedScenarioId | None = None,
     track: SubmissionKind | None = None,
     require_structured: bool = False,
 ) -> tuple[str | None, str | None]:
@@ -1347,11 +1400,7 @@ def _extract_from_completion(
         return None, None
     blocks = _parse_fenced_blocks(completion)
     if blocks:
-        target_symbols = (
-            _TARGET_SYMBOLS_BY_SCENARIO_TRACK[(scenario, track)]
-            if scenario is not None and track is not None
-            else _ALL_TARGET_SYMBOLS
-        )
+        target_symbols = _target_symbols_for(scenario, track) if track is not None else _target_symbols_for(None, "fix")
         return _select_fenced_submission(
             blocks,
             target_symbols=target_symbols,
@@ -1395,7 +1444,7 @@ def _get_active_sandbox_reader() -> Any | None:
 async def _check_sandbox_protected_files(
     read_file: Any,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     pack_manifest: Mapping[str, Any] | None,
 ) -> str | None:
     if await _read_sandbox_file_bytes(read_file, ".mcp.json") is not None:
@@ -1407,7 +1456,7 @@ async def _check_sandbox_protected_files(
         if data is not None and _sha256_bytes(data) != expected_sha:
             return f"sandbox workspace tampers with protected starter tests/: {rel}"
 
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     for rel in spec.protected_harness_files:
         expected_sha = baseline_files.get(rel)
         data = await _read_sandbox_file_bytes(read_file, rel)
@@ -1418,7 +1467,7 @@ async def _check_sandbox_protected_files(
 
 async def _extract_from_inspect_sandbox(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     target_file: str,
     pack_manifest: Mapping[str, Any] | None,
 ) -> tuple[str | None, bool, str | None, bool]:
@@ -1446,7 +1495,7 @@ async def _extract_from_inspect_sandbox(
 async def _resolve_state_submission(
     state: Any,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grader_mode: GraderMode,
     target_file: str,
@@ -1527,12 +1576,12 @@ def _extract_explicit_state_submission(state: Any) -> tuple[str | None, Path | s
 def _index_pack_dirs_for_scorer(
     pack_dir: Path | None,
     pack_dirs: Mapping[str, Path] | Sequence[Path] | None,
-) -> dict[ScenarioId, tuple[Path, dict[str, Any]]]:
+) -> dict[IsolatedScenarioId, tuple[Path, dict[str, Any]]]:
     if pack_dir is not None and pack_dirs is not None:
         raise SandboxValidationError("Provide either pack_dir or pack_dirs, not both.")
     if pack_dir is not None:
-        manifest = validate_open_pack(pack_dir)
-        sid = normalize_scenario_id(str(manifest["scenario"]))
+        manifest = validate_open_pack(pack_dir, allow_private=True)
+        sid = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
         return {sid: (pack_dir, manifest)}
     if pack_dirs is not None:
         resolved, _ = _normalize_pack_dirs_input(pack_dirs)
@@ -1559,7 +1608,7 @@ def proofrig_inspect_scorer(
     validated_grader_mode = _validate_grader_mode(grader_mode)
     validated_runtime = _validate_runtime(runtime)
     validated_track = _validate_track(track) if track is not None else None
-    fixed_scenario = normalize_scenario_id(scenario) if scenario is not None else None
+    fixed_scenario = normalize_scenario_id(scenario, allow_private=True) if scenario is not None else None
     indexed_packs = _index_pack_dirs_for_scorer(pack_dir, pack_dirs)
 
     score_cls = scorer_mod.Score
@@ -1579,9 +1628,9 @@ def proofrig_inspect_scorer(
             raw_scenario = fixed_scenario or (str(meta_scenario) if meta_scenario is not None else None)
             if raw_scenario is None:
                 raise SandboxValidationError("Inspect sample metadata does not declare a ProofRig scenario.")
-            resolved_scenario = normalize_scenario_id(raw_scenario)
+            resolved_scenario = normalize_scenario_id(raw_scenario, allow_private=True)
             resolved_track = validated_track or _validate_track(str(meta_track or "fix"))
-            spec = get_scenario_pack_spec(resolved_scenario)
+            spec = get_scenario_pack_spec(resolved_scenario, allow_private=True)
             target_file = spec.fix_target_file if resolved_track == "fix" else spec.spec_target_file
             pack_entry = indexed_packs.get(resolved_scenario)
             resolved_pack_dir = pack_entry[0] if pack_entry is not None else None
@@ -1743,7 +1792,10 @@ def _add_score_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--scenario",
         default=None,
-        help="Scenario ID (pr01, pr02, pr03, PR-01..PR-03). Required unless --pack is set.",
+        help=(
+            "Scenario ID (pr01, pr02, pr03, PR-01..PR-03, or installed private scenario). "
+            "Required unless --pack is set."
+        ),
     )
     parser.add_argument(
         "--pack",

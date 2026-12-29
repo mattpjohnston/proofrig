@@ -762,6 +762,7 @@ class _AuditingActivityExecutor(ActivityExecutor):
         self.delivered_succeeded: set[tuple[str, str]] = set(prior_delivered_succeeded)
         self.premature_order_dispatches: set[int] = set()
         self.uncommitted_parent_dispatches: list[tuple[int, str, str, str | None]] = []
+        self.delivered_before_expiry_tokens: set[tuple[str, str, int]] = set()
         self._before_advance: Callable[[], None] | None = None
 
     def set_before_advance_hook(self, hook: Callable[[], None] | None) -> None:
@@ -800,6 +801,8 @@ class _AuditingActivityExecutor(ActivityExecutor):
             log = self._log_by_invocation[item.invocation_id]
             self.delivered_logs.append(log)
             self.delivered_ms_by_log_id[id(log)] = self._clock_ms
+            if log.lease_expires_ms is not None and self._clock_ms <= log.lease_expires_ms:
+                self.delivered_before_expiry_tokens.add((item.workflow_id, item.step_id, item.attempt_token))
             if item.succeeded:
                 self.delivered_succeeded.add((item.workflow_id, item.step_id))
         return ready
@@ -941,7 +944,16 @@ def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
     queue.extend(_iter_object_attrs(obj))
 
 
-def _scan_module_cache_roots(mod_name: str, seen_modules: set[str]) -> list[object]:
+_BUILTIN_DESCRIPTOR_TYPES = (
+    types.WrapperDescriptorType,
+    types.MethodDescriptorType,
+    types.GetSetDescriptorType,
+    types.MemberDescriptorType,
+    types.ClassMethodDescriptorType,
+)
+
+
+def _scan_module_cache_roots(mod_name: str, seen_types: set[type], seen_modules: set[str]) -> list[object]:
     if mod_name in seen_modules:
         return []
     seen_modules.add(mod_name)
@@ -950,21 +962,22 @@ def _scan_module_cache_roots(mod_name: str, seen_modules: set[str]) -> list[obje
         return []
     roots: list[object] = []
     for val in list(vars(mod).values()):
-        if isinstance(val, (dict, list, set, deque)):
+        if isinstance(val, (dict, list, set, deque, tuple)):
             roots.append(val)
-        elif isinstance(val, (type, types.ModuleType)):
+        elif isinstance(val, types.ModuleType):
             continue
-        elif callable(val) and getattr(val, "__module__", None) == mod_name:
-            if (
-                isinstance(val, functools.partial)
-                or hasattr(val, "cache_info")
-                or getattr(val, "__closure__", None)
+        elif isinstance(val, type):
+            if val.__module__ == mod_name and _is_user_module(val.__module__):
+                roots.extend(_collect_type_cache_roots(val, seen_types, seen_modules))
+        elif isinstance(val, types.FunctionType):
+            if val.__module__ == mod_name and (
+                getattr(val, "__closure__", None)
                 or getattr(val, "__defaults__", None)
                 or getattr(val, "__kwdefaults__", None)
                 or bool(getattr(val, "__dict__", None))
             ):
                 roots.append(val)
-        elif _is_user_module(type(val).__module__):
+        elif isinstance(val, functools.partial) or hasattr(val, "cache_info") or _is_user_module(type(val).__module__):
             roots.append(val)
     return roots
 
@@ -988,23 +1001,24 @@ def _collect_type_cache_roots(cls: type, seen_types: set[type], seen_modules: se
         if cur in seen_types or not _is_user_module(cur.__module__):
             continue
         seen_types.add(cur)
+        meta = type(cur)
+        if meta is not type and meta not in seen_types and _is_user_module(meta.__module__):
+            roots.extend(_collect_type_cache_roots(meta, seen_types, seen_modules))
         for name, val in cur.__dict__.items():
             if name in _SKIP_DUNDERS:
                 continue
             for target in _unwrap_class_attr_targets(val):
                 if isinstance(target, type):
                     roots.extend(_collect_type_cache_roots(target, seen_types, seen_modules))
-                elif (
-                    isinstance(target, functools.partial)
-                    or (callable(target) and hasattr(target, "cache_info"))
-                    or (not callable(target) and not hasattr(target, "__get__"))
-                ):
-                    roots.append(target)
                 elif isinstance(target, types.FunctionType):
                     ref_queue: deque[object] = deque()
                     _enqueue_callable_refs(target, ref_queue)
                     roots.extend(ref_queue)
-        roots.extend(_scan_module_cache_roots(cur.__module__, seen_modules))
+                elif isinstance(target, _BUILTIN_DESCRIPTOR_TYPES):
+                    continue
+                else:
+                    roots.append(target)
+        roots.extend(_scan_module_cache_roots(cur.__module__, seen_types, seen_modules))
     return roots
 
 
@@ -1356,6 +1370,7 @@ def _update_lease_observation(
     row: tuple[object, ...],
     *,
     now_ms: float,
+    delivered_before_expiry_tokens: set[tuple[str, str, int]],
     last_running_lease: dict[tuple[str, str], tuple[int, float]],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
@@ -1363,7 +1378,6 @@ def _update_lease_observation(
     attempt_token = int(str(row[3]))
     lease_expires_raw = row[4]
     next_ready_ms = float(str(row[5]))
-    last_error = str(row[6]) if row[6] is not None else None
     updated_ms = float(str(row[7]))
     if status == "RUNNING" and lease_expires_raw is not None:
         prev = last_running_lease.get(skey)
@@ -1372,17 +1386,16 @@ def _update_lease_observation(
             if (
                 attempt_token > prev_tok
                 and now_ms > prev_exp
-                and last_error is not None
-                and last_error != "lease_expired"
+                and (skey[0], skey[1], prev_tok) in delivered_before_expiry_tokens
             ):
                 late_retry_stale_steps.add(skey)
         last_running_lease[skey] = (attempt_token, float(str(lease_expires_raw)))
     elif status == "READY" and skey in last_running_lease:
-        _prev_tok, prev_exp = last_running_lease.pop(skey)
+        prev_tok, prev_exp = last_running_lease.pop(skey)
         if now_ms > prev_exp and (
             updated_ms < now_ms
             or next_ready_ms < prev_exp
-            or (last_error is not None and last_error != "lease_expired")
+            or (skey[0], skey[1], prev_tok) in delivered_before_expiry_tokens
         ):
             late_retry_stale_steps.add(skey)
     elif status in {"SUCCEEDED", "FAILED", "SKIPPED"}:
@@ -1399,6 +1412,7 @@ def _observe_committed_steps(
     persisted_during_run: set[tuple[str, str]],
     committed_before_finish: set[tuple[str, str]],
     observed_commit_ms: dict[tuple[str, str], float],
+    delivered_before_expiry_tokens: set[tuple[str, str, int]],
     last_running_lease: dict[tuple[str, str], tuple[int, float]],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
@@ -1419,6 +1433,7 @@ def _observe_committed_steps(
             skey,
             row,
             now_ms=now_ms,
+            delivered_before_expiry_tokens=delivered_before_expiry_tokens,
             last_running_lease=last_running_lease,
             late_retry_stale_steps=late_retry_stale_steps,
         )
@@ -1632,6 +1647,7 @@ def _drive_phase(
                     persisted_during_run=persisted_during_run,
                     committed_before_finish=committed_before_finish,
                     observed_commit_ms=observed_commit_ms,
+                    delivered_before_expiry_tokens=executor.delivered_before_expiry_tokens,
                     last_running_lease=last_running_lease,
                     late_retry_stale_steps=late_retry_stale_steps,
                 )

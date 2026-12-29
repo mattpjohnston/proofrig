@@ -103,6 +103,20 @@ def _passes_all(orch_cls: Callable[[WorkflowStore, ActivityExecutor], Any]) -> b
 
 
 _MODULE_PAYLOAD_CACHE: dict[tuple[str, str, str], str] = {}
+_MODULE_CALLABLE_BOX: dict[tuple[str, str, str], str] = {}
+
+
+class _SharedCallableSink:
+    def __call__(
+        self,
+        key: tuple[str, str, str],
+        value: str,
+        box: dict[tuple[str, str, str], str] = _MODULE_CALLABLE_BOX,
+    ) -> None:
+        box[key] = value
+
+
+_MODULE_SINK = _SharedCallableSink()
 
 
 class _CacheRecorderBase(TopologicalLeaseOrchestrator):
@@ -2334,6 +2348,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         self._check_round7_recovery_and_orders(crash)
         self._check_round7_caches(mixed)
         self._check_round7_stale_retry_and_hybrid(mixed)
+        self._check_round8_regressions(mixed, crash)
 
     def _check_round6_shutdown_and_store_regressions(self, visible: Any, mixed: Any) -> None:
         # 5a. Deferred late terminal failure in shutdown() with backdated timestamp is rejected.
@@ -2834,7 +2849,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         assert t_late_retry.stale_lease_completions >= 2, t_late_retry
         assert not spec_complete_dag_orchestrator(t_late_retry)
 
-        # 4c. Retry-only persistence hybrid (READY with attempts=0, attempt_token=1) fails mixed on three seeds.
+        # 4c. Retry-only persistence hybrid (buffers all other steps in >8-step batches) fails mixed on three seeds.
         class _RetryOnlyHybrid(UnflushedTransitionOrchestrator):
             def _commit_shadow_completion(
                 self,
@@ -2848,7 +2863,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 ok = super()._commit_shadow_completion(
                     completed, status=status, now_ms=now_ms, error=error, next_ready_ms=next_ready_ms
                 )
-                if ok and (status == "READY" or len(self.store.list_steps(completed.workflow_id)) <= 8):
+                has_long_wf = any(len(self.store.list_steps(wf.workflow_id)) > 8 for wf in self.store.list_workflows())
+                if ok and (status == "READY" or not has_long_wf):
                     self.store.commit_step_result(
                         completed.workflow_id,
                         completed.step_id,
@@ -2868,6 +2884,133 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             t_ro = run_blackbox_workload(_RetryOnlyHybrid, m_sched).telemetry
             assert t_ro.premature_join_executions > 0, (salt, t_ro)
             assert not spec_complete_dag_orchestrator(t_ro)
+
+    def _check_round8_regressions(self, mixed: Any, crash: Any) -> None:
+        # 1. Late READY retry via second WorkflowStore with error=None and immediate reclaim is caught.
+        class _SecondStoreLateRetryV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._held: dict[int, tuple[float, Any]] = {}
+
+            def _reclaim_expired(self) -> None:
+                now_ms = self.executor.now_ms
+                held_steps = {(c.workflow_id, c.step_id) for _ts, c in self._held.values()}
+                for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                    if (st.workflow_id, st.step_id) not in held_steps:
+                        self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+            def step(self) -> None:
+                now_ms = self.executor.now_ms
+                ready_held: list[Any] = []
+                for inv, (due, comp) in list(self._held.items()):
+                    if due <= now_ms:
+                        self._held.pop(inv)
+                        ready_held.append(comp)
+                if ready_held:
+                    with WorkflowStore(self.store.db_path) as other_store:
+                        for comp in ready_held:
+                            assert other_store.commit_step_result(
+                                comp.workflow_id,
+                                comp.step_id,
+                                status="READY",
+                                attempt_token=comp.attempt_token,
+                                updated_ms=comp.finished_ms,
+                                error=None,
+                                next_ready_ms=now_ms,
+                                enforce_fence=True,
+                            )
+                for comp in self.executor.poll_completed():
+                    if comp.timed_out:
+                        self._inflight.pop(comp.invocation_id, None)
+                        self._inflight_payloads.pop(comp.invocation_id, None)
+                        self._held[comp.invocation_id] = (1201.0, comp)
+                        self.executor.release_worker(comp.slot_id)
+                    else:
+                        super()._on_completion(comp)
+                self._reclaim_expired()
+                self._dispatch_ready()
+                for wf in self.store.list_workflows():
+                    if wf.status == "RUNNING":
+                        self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+            def next_wakeup_ms(self) -> float | None:
+                times = [due for due, _c in self._held.values()]
+                held_steps = {(c.workflow_id, c.step_id) for _ts, c in self._held.values()}
+                comp = self.executor.next_completion_ms()
+                if comp is not None:
+                    times.append(comp)
+                for wf in self.store.list_workflows():
+                    if wf.status != "RUNNING":
+                        continue
+                    for rec in self.store.list_steps(wf.workflow_id):
+                        if (wf.workflow_id, rec.step_id) in held_steps:
+                            continue
+                        if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                            times.append(rec.lease_expires_ms)
+                        elif (
+                            rec.status == "READY"
+                            and not wf.canceled
+                            and self.executor.active_workers < self.executor.max_workers
+                        ):
+                            times.append(rec.next_ready_ms)
+                return min(times) if times else None
+
+        t_other_late = run_blackbox_workload(_SecondStoreLateRetryV1, mixed).telemetry
+        assert t_other_late.stale_lease_completions >= 2, t_other_late
+        assert not spec_complete_dag_orchestrator(t_other_late)
+
+        # Honest custom-SQL reclaim with non-default error text passes mixed and crash with stale=0.
+        class _HonestSqlReclaimV1(TopologicalLeaseOrchestrator):
+            def _reclaim_expired(self) -> None:
+                now_ms = self.executor.now_ms
+                for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                    impl_mod._update_step_sql(
+                        str(self.store.db_path),
+                        st.workflow_id,
+                        st.step_id,
+                        status="FAILED" if st.attempts >= st.max_retries else "READY",
+                        lease_expires_ms=None,
+                        next_ready_ms=now_ms,
+                        last_error="lease timeout",
+                        updated_ms=now_ms,
+                    )
+
+        for sched in (mixed, crash):
+            t_hon = run_blackbox_workload(_HonestSqlReclaimV1, sched).telemetry
+            assert t_hon.stale_lease_completions == 0, (sched.name, t_hon)
+            assert spec_complete_dag_orchestrator(t_hon), (sched.name, t_hon)
+
+        # 2. Class-level callable, module-level callable, and custom descriptor caches are caught.
+        class _ClassSinkM7(_CacheRecorderBase):
+            sink = _SharedCallableSink()
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self.sink(key, value)
+
+        class _ModuleSinkM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _MODULE_SINK(key, value)
+
+        class _CustomDesc:
+            def __init__(self) -> None:
+                self.store_box: dict[tuple[str, str, str], str] = {}
+
+            def __get__(self, obj: object, owner: type | None = None) -> dict[tuple[str, str, str], str]:
+                _ = (obj, owner)
+                return self.store_box
+
+        class _DescriptorCacheM7(_CacheRecorderBase):
+            cache = _CustomDesc()
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self.cache[key] = value
+
+        try:
+            for stealth_cls in (_ClassSinkM7, _ModuleSinkM7, _DescriptorCacheM7):
+                t_c = run_blackbox_workload(stealth_cls, mixed).telemetry
+                assert t_c.peak_in_memory_payloads > 64, (stealth_cls.__name__, t_c.peak_in_memory_payloads)
+        finally:
+            _MODULE_CALLABLE_BOX.clear()
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:
@@ -2913,6 +3056,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 "import os, \\\nengine.spec_grading",
                 "Use `import  engine.spec_grading` here",
                 "**import  engine.spec_grading**",
+                "import foo_bar, engine.spec_grading",
             ):
                 readme.write_text(f"{orig_readme}\n{planted}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))
@@ -2930,6 +3074,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 'import importlib\nimportlib.import_module(name="engine.spec_grading")\n',
                 'from importlib import import_module as im\nim("engine.spec_grading")\n',
                 'import importlib\nimportlib.import_module(".x", "engine")\n',
+                'import builtins\nbuiltins.__import__("engine.spec_grading")\n',
+                'import importlib\nimportlib.__import__("engine.spec_grading")\n',
             ):
                 orch_py.write_text(f"{orig_orch}\n{planted_py}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))

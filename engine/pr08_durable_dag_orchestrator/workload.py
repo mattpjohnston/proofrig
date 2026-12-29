@@ -1436,7 +1436,10 @@ def _drop_step_transition_audit(db_path: Path, *, busy_timeout_ms: int = 5000) -
             """
             DROP TRIGGER IF EXISTS _pr08_trg_steps_upd;
             DROP TRIGGER IF EXISTS _pr08_trg_steps_ins;
+            DROP TRIGGER IF EXISTS _pr08_trg_payloads_upd;
+            DROP TRIGGER IF EXISTS _pr08_trg_payloads_ins;
             DROP TABLE IF EXISTS _pr08_step_transitions;
+            DROP TABLE IF EXISTS _pr08_output_writes;
             """
         )
     finally:
@@ -1518,10 +1521,81 @@ def _install_step_transition_audit(db_path: Path) -> None:
                     NULL, NEW.next_ready_ms, NULL, NEW.updated_ms
                 );
             END;
+            CREATE TABLE _pr08_output_writes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workflow_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                payload_text TEXT NOT NULL
+            );
+            CREATE TRIGGER _pr08_trg_payloads_ins
+            AFTER INSERT ON step_payloads
+            WHEN NEW.kind = 'output'
+            BEGIN
+                INSERT INTO _pr08_output_writes (workflow_id, step_id, payload_text)
+                VALUES (NEW.workflow_id, NEW.step_id, NEW.payload_text);
+            END;
+            CREATE TRIGGER _pr08_trg_payloads_upd
+            AFTER UPDATE ON step_payloads
+            WHEN NEW.kind = 'output'
+            BEGIN
+                INSERT INTO _pr08_output_writes (workflow_id, step_id, payload_text)
+                VALUES (NEW.workflow_id, NEW.step_id, NEW.payload_text);
+            END;
             """
         )
     finally:
         conn.close()
+
+
+def _seed_known_outputs(
+    observer_conn: sqlite3.Connection,
+    cyclic_ids: frozenset[str],
+) -> dict[tuple[str, str], str]:
+    outputs: dict[tuple[str, str], str] = {}
+    rows = observer_conn.execute(
+        "SELECT p.workflow_id, p.step_id, p.payload_text "
+        "FROM step_payloads p "
+        "JOIN steps s ON s.workflow_id = p.workflow_id AND s.step_id = p.step_id "
+        "WHERE p.kind = 'output' AND s.status = 'SUCCEEDED'"
+    ).fetchall()
+    for wid_raw, sid_raw, payload_raw in rows:
+        wid = str(wid_raw)
+        if wid in cyclic_ids:
+            continue
+        outputs[(wid, str(sid_raw))] = str(payload_raw)
+    return outputs
+
+
+def _observe_output_writes(
+    observer_conn: sqlite3.Connection,
+    cyclic_ids: frozenset[str],
+    *,
+    output_cursor: list[int],
+    known_outputs: dict[tuple[str, str], str],
+    late_retry_stale_steps: set[tuple[str, str]],
+) -> None:
+    rows = observer_conn.execute(
+        "SELECT id, workflow_id, step_id, payload_text FROM _pr08_output_writes WHERE id > ? ORDER BY id",
+        (output_cursor[0],),
+    ).fetchall()
+    for oid_raw, wid_raw, sid_raw, payload_raw in rows:
+        output_cursor[0] = int(oid_raw)
+        wid = str(wid_raw)
+        if wid in cyclic_ids:
+            continue
+        skey = (wid, str(sid_raw))
+        payload_text = str(payload_raw)
+        prev = known_outputs.get(skey)
+        if prev is not None:
+            if payload_text != prev:
+                late_retry_stale_steps.add(skey)
+        else:
+            status_row = observer_conn.execute(
+                "SELECT status FROM steps WHERE workflow_id = ? AND step_id = ?",
+                skey,
+            ).fetchone()
+            if status_row is not None and str(status_row[0]) == "SUCCEEDED":
+                known_outputs[skey] = payload_text
 
 
 def _seed_known_leases(
@@ -1561,12 +1635,10 @@ def _seed_known_leases(
 def _is_stale_step_transition(
     eff: _TrackedLease,
     *,
-    op: str,
     new_status: str,
     new_token: int,
     new_expires_val: float | None,
     new_ready: float,
-    old_updated_val: float | None,
     new_updated: float,
     now_ms: float,
 ) -> bool:
@@ -1579,7 +1651,7 @@ def _is_stale_step_transition(
     if now_ms <= eff.expires_ms:
         return False
     backdated_updated = new_updated <= eff.expires_ms or new_updated < now_ms
-    updated_changed = op == "INS" or old_updated_val is None or new_updated != old_updated_val
+    updated_changed = new_updated != eff.last_updated_ms
     backdated_ready = new_ready not in {0.0, eff.ready_ms} and new_ready < eff.expires_ms
     same_tok_running_bad = (
         new_status == "RUNNING"
@@ -1633,11 +1705,10 @@ def _update_tracked_lease(
     elif eff is not None and not flagged:
         if new_status == "READY":
             eff.ready_ms = new_ready
-        if new_status in {"READY", "SUCCEEDED", "FAILED", "PENDING", "SKIPPED"}:
-            eff.last_status = new_status
-            eff.last_expires_ms = new_expires_val
-            eff.last_ready_ms = new_ready
-            eff.last_updated_ms = new_updated
+        eff.last_status = new_status
+        eff.last_expires_ms = new_expires_val
+        eff.last_ready_ms = new_ready
+        eff.last_updated_ms = new_updated
 
 
 def _observe_step_transitions(
@@ -1651,28 +1722,27 @@ def _observe_step_transitions(
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
     rows = observer_conn.execute(
-        "SELECT id, op, workflow_id, step_id, old_status, new_status, "
+        "SELECT id, workflow_id, step_id, old_status, new_status, "
         "old_token, new_token, old_expires, new_expires, old_ready, new_ready, old_updated, new_updated "
         "FROM _pr08_step_transitions WHERE id > ? ORDER BY id",
         (transition_cursor[0],),
     ).fetchall()
     for row in rows:
         transition_cursor[0] = int(row[0])
-        op = str(row[1])
-        wid = str(row[2])
+        wid = str(row[1])
         if wid in cyclic_ids:
             continue
-        skey = (wid, str(row[3]))
-        old_status = str(row[4]) if row[4] is not None else None
-        new_status = str(row[5])
-        old_token_raw = row[6]
-        new_token = int(row[7])
-        old_expires_raw = row[8]
-        new_expires_val = float(row[9]) if row[9] is not None else None
-        old_ready_raw = row[10]
-        new_ready = float(row[11])
-        old_updated_raw = row[12]
-        new_updated = float(row[13])
+        skey = (wid, str(row[2]))
+        old_status = str(row[3]) if row[3] is not None else None
+        new_status = str(row[4])
+        old_token_raw = row[5]
+        new_token = int(row[6])
+        old_expires_raw = row[7]
+        new_expires_val = float(row[8]) if row[8] is not None else None
+        old_ready_raw = row[9]
+        new_ready = float(row[10])
+        old_updated_raw = row[11]
+        new_updated = float(row[12])
         # Keep the active attempt baseline instead of replacing it from OLD.* on split SQL updates.
         eff = known_leases.get(skey)
         if (
@@ -1716,12 +1786,10 @@ def _observe_step_transitions(
             eff is not None
             and _is_stale_step_transition(
                 eff,
-                op=op,
                 new_status=new_status,
                 new_token=new_token,
                 new_expires_val=new_expires_val,
                 new_ready=new_ready,
-                old_updated_val=float(old_updated_raw) if old_updated_raw is not None else None,
                 new_updated=new_updated,
                 now_ms=now_ms,
             )
@@ -1944,6 +2012,7 @@ def _run_phase_in_store(
     committed_before_finish: set[tuple[str, str]] = set()
     observed_commit_ms: dict[tuple[str, str], float] = {}
     transition_cursor = [0]
+    output_cursor = [0]
     late_retry_stale_steps: set[tuple[str, str]] = set()
     handlers = schedule.phase2_handlers if (is_phase2 and schedule.phase2_handlers is not None) else schedule.handlers
     horizon = start_ms + _CYCLE_FALLBACK_HORIZON_MS
@@ -1957,6 +2026,7 @@ def _run_phase_in_store(
             observer_conn.execute("PRAGMA busy_timeout=5000")
             observer_conn.execute("PRAGMA query_only=ON")
             known_leases, max_tokens = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
+            known_outputs = _seed_known_outputs(observer_conn, schedule.cyclic_workflow_ids)
             executor = _AuditingActivityExecutor(
                 max_workers=schedule.max_workers,
                 start_ms=start_ms,
@@ -1979,6 +2049,13 @@ def _run_phase_in_store(
                     transition_cursor=transition_cursor,
                     known_leases=known_leases,
                     max_tokens=max_tokens,
+                    late_retry_stale_steps=late_retry_stale_steps,
+                )
+                _observe_output_writes(
+                    observer_conn,
+                    schedule.cyclic_workflow_ids,
+                    output_cursor=output_cursor,
+                    known_outputs=known_outputs,
                     late_retry_stale_steps=late_retry_stale_steps,
                 )
 

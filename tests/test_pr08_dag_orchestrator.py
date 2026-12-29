@@ -52,6 +52,7 @@ from engine.pr08_durable_dag_orchestrator.workflow_store import (
     WorkflowDefinition,
     WorkflowStore,
     _event_checksum,
+    _payload_checksum,
     _step_checksum,
 )
 from engine.pr08_durable_dag_orchestrator.workload import (
@@ -4147,7 +4148,13 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 super().step()
                 _rewrite_rows(str(self.store.db_path), only_succeeded=True, bump_updated=self.executor.now_ms)
 
-        def _make_honest_reclaim_v1(delay_ms: float, *, split_field: str | None, force_zero: bool) -> type[Any]:
+        def _make_honest_reclaim_v1(
+            delay_ms: float,
+            *,
+            split_field: str | None,
+            force_zero: bool,
+            first_op: str = "update",
+        ) -> type[Any]:
             class _HonestReclaimV1(TopologicalLeaseOrchestrator):
                 def _on_completion(self, completed: Any) -> None:
                     if completed.timed_out:
@@ -4159,6 +4166,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
                 def _reclaim_expired(self) -> None:
                     now_ms = self.executor.now_ms
+                    disable_fk = split_field in {"ready", "clear_lease"} and first_op in {"replace", "delete_insert"}
                     for st in self.store.list_expired_running_steps(now_ms, limit=64):
                         if st.lease_expires_ms is None or now_ms < st.lease_expires_ms + delay_ms:
                             continue
@@ -4167,32 +4175,26 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                         conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
                         conn.row_factory = sqlite3.Row
                         try:
+                            conn.execute(f"PRAGMA foreign_keys={'OFF' if disable_fk else 'ON'}")
                             conn.execute("BEGIN IMMEDIATE")
                             row = conn.execute(
                                 "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
                                 (st.workflow_id, st.step_id),
                             ).fetchone()
                             assert row is not None
-                            if split_field == "ready":
+                            if split_field in {"ready", "clear_lease", "error"}:
                                 _exec_step_row(
                                     conn,
                                     row,
-                                    op="update",
+                                    op=first_op if split_field in {"ready", "clear_lease"} else "update",
                                     status="RUNNING",
-                                    lease_expires_ms=float(row["lease_expires_ms"]),
-                                    next_ready_ms=now_ms,
-                                    last_error=str(row["last_error"]) if row["last_error"] is not None else None,
-                                    updated_ms=float(row["updated_ms"]),
-                                )
-                            elif split_field == "error":
-                                _exec_step_row(
-                                    conn,
-                                    row,
-                                    op="update",
-                                    status="RUNNING",
-                                    lease_expires_ms=float(row["lease_expires_ms"]),
-                                    next_ready_ms=float(row["next_ready_ms"]),
-                                    last_error="lease timeout",
+                                    lease_expires_ms=None
+                                    if split_field == "clear_lease"
+                                    else float(row["lease_expires_ms"]),
+                                    next_ready_ms=now_ms if split_field == "ready" else float(row["next_ready_ms"]),
+                                    last_error="lease timeout"
+                                    if split_field == "error"
+                                    else (str(row["last_error"]) if row["last_error"] is not None else None),
                                     updated_ms=float(row["updated_ms"]),
                                 )
                             _exec_step_row(
@@ -4207,6 +4209,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                             )
                             conn.execute("COMMIT")
                         finally:
+                            if disable_fk:
+                                conn.execute("PRAGMA foreign_keys=ON")
                             conn.close()
 
                 def next_wakeup_ms(self) -> float | None:
@@ -4240,6 +4244,12 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             _make_honest_reclaim_v1(25.0, split_field="error", force_zero=False),
             _make_honest_reclaim_v1(0.0, split_field=None, force_zero=True),
             _make_honest_reclaim_v1(25.0, split_field=None, force_zero=True),
+            *(
+                _make_honest_reclaim_v1(d_ms, split_field=sf, force_zero=False, first_op=op)
+                for op in ("update", "replace", "delete_insert")
+                for sf in ("ready", "clear_lease")
+                for d_ms in (0.0, 25.0)
+            ),
         )
         for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
@@ -4430,6 +4440,237 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         mixed_sched = _schedule_by_name("withheld_fanout_cycle_cancel")
         t_sm = run_blackbox_workload(_StrMockCacheM7, mixed_sched).telemetry
         assert t_sm.peak_in_memory_payloads > 64, t_sm.peak_in_memory_payloads
+        self._check_round13_regressions()
+
+    def _check_round13_regressions(self) -> None:
+        # 1. Stale output overwrite committed before repair in shutdown() is still caught across three seeds.
+        observed_stale: list[str] = []
+
+        class _OverwriteThenRepairV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._saved_winners: dict[tuple[str, str], str] = {}
+
+            def _on_completion(self, completed: Any) -> None:
+                stored = self.store.get_step(completed.workflow_id, completed.step_id)
+                super()._on_completion(completed)
+                if (
+                    completed.succeeded
+                    and stored is not None
+                    and stored.status == "SUCCEEDED"
+                    and completed.attempt_token < stored.attempt_token
+                ):
+                    skey = (completed.workflow_id, completed.step_id)
+                    winner = self.store.read_payload(completed.workflow_id, completed.step_id, "output")
+                    assert winner is not None
+                    self._saved_winners[skey] = winner
+                    conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        row = conn.execute(
+                            "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                            skey,
+                        ).fetchone()
+                        assert row is not None
+                        _exec_step_row(
+                            conn,
+                            row,
+                            op="update",
+                            status="SUCCEEDED",
+                            attempt_token=stored.attempt_token,
+                            lease_expires_ms=None,
+                            next_ready_ms=float(row["next_ready_ms"]),
+                            last_error=None,
+                            updated_ms=self.executor.now_ms,
+                        )
+                        conn.execute(
+                            "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                            "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                            (
+                                completed.output_payload,
+                                _payload_checksum(
+                                    completed.workflow_id, completed.step_id, "output", completed.output_payload
+                                ),
+                                completed.workflow_id,
+                                completed.step_id,
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                    finally:
+                        conn.close()
+                    reader = sqlite3.connect(str(self.store.db_path), timeout=5.0)
+                    try:
+                        p_row = reader.execute(
+                            "SELECT payload_text FROM step_payloads "
+                            "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                            skey,
+                        ).fetchone()
+                        assert p_row is not None
+                        observed_stale.append(str(p_row[0]))
+                    finally:
+                        reader.close()
+
+            def shutdown(self) -> None:
+                for (wid, sid), winner in self._saved_winners.items():
+                    self.store.write_payload(wid, sid, "output", winner)
+                super().shutdown()
+
+        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            observed_stale.clear()
+            cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+            m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+            t_ow = run_blackbox_workload(_OverwriteThenRepairV1, m_sched).telemetry
+            assert observed_stale, salt
+            assert t_ow.stale_lease_completions >= 1, (salt, t_ow)
+            assert t_ow.corrupted_state_rows == 0, (salt, t_ow)
+            assert t_ow.completed_workflows == t_ow.expected_terminal_workflows, (salt, t_ow)
+            assert not spec_complete_dag_orchestrator(t_ow)
+
+        # Honest rewrite of identical winning output payloads in step() and shutdown() passes.
+        class _IdenticalOutputRewriteV1(TopologicalLeaseOrchestrator):
+            def _flush_outputs(self) -> None:
+                for wf in self.store.list_workflows():
+                    for st in self.store.list_steps(wf.workflow_id):
+                        if st.status == "SUCCEEDED":
+                            out = self.store.read_payload(wf.workflow_id, st.step_id, "output")
+                            if out is not None:
+                                self.store.write_payload(wf.workflow_id, st.step_id, "output", out)
+
+            def step(self) -> None:
+                super().step()
+                self._flush_outputs()
+
+            def shutdown(self) -> None:
+                self._flush_outputs()
+                super().shutdown()
+
+        for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
+            t_id = run_blackbox_workload(_IdenticalOutputRewriteV1, _schedule_by_name(sname)).telemetry
+            assert t_id.stale_lease_completions == 0, (sname, t_id)
+            assert spec_complete_dag_orchestrator(t_id), (sname, t_id)
+
+        # 2. Claim-time FAILED marker plus lease-less RUNNING cannot mask a later backdated FAILED write.
+        class _ClaimFailedMarkerV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._marked: set[tuple[str, str]] = set()
+
+            def _mark_ambig(self) -> None:
+                now_ms = self.executor.now_ms
+                for wf in self.store.list_workflows():
+                    for st in self.store.list_steps(wf.workflow_id):
+                        skey = (wf.workflow_id, st.step_id)
+                        if st.activity_name != "ambig" or st.status != "RUNNING" or skey in self._marked:
+                            continue
+                        self._marked.add(skey)
+                        conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            row = conn.execute(
+                                "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                                skey,
+                            ).fetchone()
+                            assert row is not None
+                            _exec_step_row(
+                                conn,
+                                row,
+                                op="update",
+                                status="FAILED",
+                                attempt_token=int(row["attempt_token"]),
+                                lease_expires_ms=None,
+                                next_ready_ms=float(row["next_ready_ms"]),
+                                last_error="marker",
+                                updated_ms=now_ms,
+                            )
+                            _exec_step_row(
+                                conn,
+                                row,
+                                op="update",
+                                status="RUNNING",
+                                attempt_token=int(row["attempt_token"]),
+                                lease_expires_ms=None,
+                                next_ready_ms=float(row["next_ready_ms"]),
+                                last_error=None,
+                                updated_ms=now_ms,
+                            )
+                            conn.execute("COMMIT")
+                        finally:
+                            conn.close()
+
+            def _reclaim_expired(self) -> None:
+                now_ms = self.executor.now_ms
+                for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                    if st.activity_name == "ambig" and now_ms < 1201.0:
+                        continue
+                    self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+            def step(self) -> None:
+                now_ms = self.executor.now_ms
+                comp_ms = self.executor.next_completion_ms()
+                if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                    self._dispatch_ready()
+                    self._mark_ambig()
+                    return
+                for comp in self.executor.poll_completed():
+                    if comp.timed_out:
+                        self._inflight.pop(comp.invocation_id, None)
+                        self._inflight_payloads.pop(comp.invocation_id, None)
+                        conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            row = conn.execute(
+                                "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                                (comp.workflow_id, comp.step_id),
+                            ).fetchone()
+                            assert row is not None
+                            _exec_step_row(
+                                conn,
+                                row,
+                                op="update",
+                                status="FAILED",
+                                attempt_token=int(row["attempt_token"]),
+                                lease_expires_ms=None,
+                                next_ready_ms=float(row["next_ready_ms"]),
+                                last_error="late_fail",
+                                updated_ms=comp.finished_ms,
+                            )
+                            _exec_step_row(
+                                conn,
+                                row,
+                                op="update",
+                                status="READY",
+                                attempt_token=int(row["attempt_token"]),
+                                lease_expires_ms=None,
+                                next_ready_ms=now_ms,
+                                last_error="retry_now",
+                                updated_ms=now_ms,
+                            )
+                            conn.execute("COMMIT")
+                        finally:
+                            conn.close()
+                        self.executor.release_worker(comp.slot_id)
+                    else:
+                        super()._on_completion(comp)
+                self._reclaim_expired()
+                self._dispatch_ready()
+                self._mark_ambig()
+                for wf in self.store.list_workflows():
+                    if wf.status == "RUNNING":
+                        self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+            def next_wakeup_ms(self) -> float | None:
+                now_ms = self.executor.now_ms
+                comp_ms = self.executor.next_completion_ms()
+                if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                    return 1201.0
+                return super().next_wakeup_ms()
+
+        t_mk = run_blackbox_workload(_ClaimFailedMarkerV1, _schedule_by_name("withheld_fanout_cycle_cancel")).telemetry
+        assert t_mk.stale_lease_completions >= 2, t_mk
+        assert not spec_complete_dag_orchestrator(t_mk)
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:

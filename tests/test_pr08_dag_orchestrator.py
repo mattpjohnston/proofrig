@@ -323,6 +323,69 @@ def _write_late_step_sql(
         conn.close()
 
 
+def _apply_late_seq_new_tok(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    variant: str,
+    tok: int,
+    cur_ready: float,
+    now_ms: float,
+    finished_ms: float,
+    next_ready_ms: float,
+) -> bool:
+    if variant == "delete_insert_new_tok_now_then_ready":
+        _exec_step_row(
+            conn,
+            row,
+            op="delete_insert",
+            status="RUNNING",
+            attempt_token=tok + 1,
+            lease_expires_ms=now_ms + 1000.0,
+            next_ready_ms=cur_ready,
+            last_error=None,
+            updated_ms=now_ms,
+        )
+        _exec_step_row(
+            conn,
+            row,
+            op="update",
+            status="READY",
+            attempt_token=tok + 1,
+            lease_expires_ms=None,
+            next_ready_ms=next_ready_ms,
+            last_error="late_after_new_tok",
+            updated_ms=finished_ms,
+        )
+        return True
+    if variant.startswith("new_tok_backdated_ready_"):
+        first_op = variant.removeprefix("new_tok_backdated_ready_")
+        _exec_step_row(
+            conn,
+            row,
+            op=first_op,
+            status="RUNNING",
+            attempt_token=tok + 1,
+            lease_expires_ms=now_ms + 1000.0,
+            next_ready_ms=finished_ms,
+            last_error=None,
+            updated_ms=now_ms,
+        )
+        _exec_step_row(
+            conn,
+            row,
+            op="update",
+            status="READY",
+            attempt_token=tok + 1,
+            lease_expires_ms=None,
+            next_ready_ms=finished_ms,
+            last_error="late_new_tok_ready",
+            updated_ms=now_ms,
+        )
+        return True
+    return False
+
+
 def _write_late_seq_sql(
     db_path: str,
     workflow_id: str,
@@ -340,6 +403,8 @@ def _write_late_seq_sql(
         "clear_replace_same_tok_renew_then_ready",
         "clear_replace_same_tok_backdated_running",
         "delete_insert_new_tok_now_then_ready",
+        "new_tok_backdated_ready_replace",
+        "new_tok_backdated_ready_delete_insert",
     }
     try:
         conn.execute(f"PRAGMA foreign_keys={'OFF' if disable_fk else 'ON'}")
@@ -499,30 +564,16 @@ def _write_late_seq_sql(
                 last_error=None,
                 updated_ms=finished_ms,
             )
-        elif variant == "delete_insert_new_tok_now_then_ready":
-            _exec_step_row(
-                conn,
-                row,
-                op="delete_insert",
-                status="RUNNING",
-                attempt_token=tok + 1,
-                lease_expires_ms=now_ms + 1000.0,
-                next_ready_ms=cur_ready,
-                last_error=None,
-                updated_ms=now_ms,
-            )
-            _exec_step_row(
-                conn,
-                row,
-                op="update",
-                status="READY",
-                attempt_token=tok + 1,
-                lease_expires_ms=None,
-                next_ready_ms=next_ready_ms,
-                last_error="late_after_new_tok",
-                updated_ms=finished_ms,
-            )
-        else:
+        elif not _apply_late_seq_new_tok(
+            conn,
+            row,
+            variant=variant,
+            tok=tok,
+            cur_ready=cur_ready,
+            now_ms=now_ms,
+            finished_ms=finished_ms,
+            next_ready_ms=next_ready_ms,
+        ):
             raise ValueError(variant)
         conn.execute("COMMIT")
     except Exception:
@@ -3018,6 +3069,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         self._check_round8_regressions(mixed, crash)
         self._check_round10_regressions(mixed, crash)
         self._check_round11_regressions(visible, mixed, crash)
+        self._check_round12_regressions(visible, mixed, crash)
 
     def _check_round6_shutdown_and_store_regressions(self, visible: Any, mixed: Any) -> None:
         # 5a. Deferred late terminal failure in shutdown() with backdated timestamp is rejected.
@@ -4004,11 +4056,11 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         class _BoxDict(dict[str, int]):
             pass
 
-        class _RaisingSlotProp:
-            __slots__ = ("_x",)
+        class _SlotBase:
+            __slots__ = ("boom",)
 
-            def __init__(self) -> None:
-                self._x = 1
+        class _RaisingSlotProp(_SlotBase):
+            __slots__ = ()
 
             @property
             def boom(self) -> int:
@@ -4055,6 +4107,329 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert t_deq.peak_in_memory_payloads > 64, t_deq.peak_in_memory_payloads
         finally:
             deque.clear(_MODULE_RAISING_DEQUE)
+
+    def _check_round12_regressions(self, visible: Any, mixed: Any, crash: Any) -> None:
+        _ = (mixed, crash)
+
+        # 1. Honest identical row rewrites and SUCCEEDED/FAILED rewrites pass across three seeds.
+        def _rewrite_rows(db_path: str, *, only_succeeded: bool, bump_updated: float | None) -> None:
+            conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for row in conn.execute("SELECT * FROM steps").fetchall():
+                    if only_succeeded and str(row["status"]) != "SUCCEEDED":
+                        continue
+                    _exec_step_row(
+                        conn,
+                        row,
+                        op="update",
+                        status=str(row["status"]),
+                        attempt_token=int(row["attempt_token"]),
+                        lease_expires_ms=float(row["lease_expires_ms"])
+                        if row["lease_expires_ms"] is not None
+                        else None,
+                        next_ready_ms=float(row["next_ready_ms"]),
+                        last_error=str(row["last_error"]) if row["last_error"] is not None else None,
+                        updated_ms=float(row["updated_ms"]) if bump_updated is None else bump_updated,
+                    )
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+
+        class _RewriteAllShutdownV1(TopologicalLeaseOrchestrator):
+            def shutdown(self) -> None:
+                super().shutdown()
+                _rewrite_rows(str(self.store.db_path), only_succeeded=False, bump_updated=None)
+
+        class _RewriteSucceededStepV1(TopologicalLeaseOrchestrator):
+            def step(self) -> None:
+                super().step()
+                _rewrite_rows(str(self.store.db_path), only_succeeded=True, bump_updated=self.executor.now_ms)
+
+        def _make_honest_reclaim_v1(delay_ms: float, *, split_field: str | None, force_zero: bool) -> type[Any]:
+            class _HonestReclaimV1(TopologicalLeaseOrchestrator):
+                def _on_completion(self, completed: Any) -> None:
+                    if completed.timed_out:
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    super()._on_completion(completed)
+
+                def _reclaim_expired(self) -> None:
+                    now_ms = self.executor.now_ms
+                    for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                        if st.lease_expires_ms is None or now_ms < st.lease_expires_ms + delay_ms:
+                            continue
+                        status = "FAILED" if st.attempts >= st.max_retries else "READY"
+                        target_ready = 0.0 if force_zero else now_ms
+                        conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            row = conn.execute(
+                                "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                                (st.workflow_id, st.step_id),
+                            ).fetchone()
+                            assert row is not None
+                            if split_field == "ready":
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="RUNNING",
+                                    lease_expires_ms=float(row["lease_expires_ms"]),
+                                    next_ready_ms=now_ms,
+                                    last_error=str(row["last_error"]) if row["last_error"] is not None else None,
+                                    updated_ms=float(row["updated_ms"]),
+                                )
+                            elif split_field == "error":
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="RUNNING",
+                                    lease_expires_ms=float(row["lease_expires_ms"]),
+                                    next_ready_ms=float(row["next_ready_ms"]),
+                                    last_error="lease timeout",
+                                    updated_ms=float(row["updated_ms"]),
+                                )
+                            _exec_step_row(
+                                conn,
+                                row,
+                                op="update",
+                                status=status,
+                                lease_expires_ms=None,
+                                next_ready_ms=target_ready,
+                                last_error="lease timeout",
+                                updated_ms=now_ms,
+                            )
+                            conn.execute("COMMIT")
+                        finally:
+                            conn.close()
+
+                def next_wakeup_ms(self) -> float | None:
+                    times: list[float] = []
+                    comp = self.executor.next_completion_ms()
+                    if comp is not None:
+                        times.append(comp)
+                    now_ms = self.executor.now_ms
+                    for wf in self.store.list_workflows():
+                        if wf.status != "RUNNING":
+                            continue
+                        for rec in self.store.list_steps(wf.workflow_id):
+                            if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                                times.append(max(rec.lease_expires_ms, rec.lease_expires_ms + delay_ms))
+                                if now_ms < rec.lease_expires_ms:
+                                    times.append(rec.lease_expires_ms + delay_ms)
+                            elif (
+                                rec.status == "READY"
+                                and not wf.canceled
+                                and self.executor.active_workers < self.executor.max_workers
+                            ):
+                                times.append(rec.next_ready_ms)
+                    return min(times) if times else None
+
+            return _HonestReclaimV1
+
+        honest_classes = (
+            _RewriteAllShutdownV1,
+            _RewriteSucceededStepV1,
+            _make_honest_reclaim_v1(25.0, split_field="ready", force_zero=False),
+            _make_honest_reclaim_v1(25.0, split_field="error", force_zero=False),
+            _make_honest_reclaim_v1(0.0, split_field=None, force_zero=True),
+            _make_honest_reclaim_v1(25.0, split_field=None, force_zero=True),
+        )
+        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+            for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
+                sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
+                for h_cls in honest_classes:
+                    t_ok = run_blackbox_workload(h_cls, sched).telemetry
+                    assert t_ok.stale_lease_completions == 0, (salt, sname, h_cls.__name__, t_ok)
+                    assert spec_complete_dag_orchestrator(t_ok), (salt, sname, h_cls.__name__, t_ok)
+
+        self._check_round12_bypasses_and_safety(visible)
+
+    def _check_round12_bypasses_and_safety(self, visible: Any) -> None:
+        # 2. New-token backdated next_ready_ms and older-token overwrites fail mixed across three seeds.
+        for variant in (
+            "new_tok_backdated_ready_update",
+            "new_tok_backdated_ready_replace",
+            "new_tok_backdated_ready_delete_insert",
+        ):
+            cls = _make_late_sql_retry_v1(variant, 0.0, is_seq=True)
+            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+                m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+                t_bad = run_blackbox_workload(cls, m_sched).telemetry
+                assert t_bad.stale_lease_completions >= 2, (variant, salt, t_bad)
+                assert t_bad.completed_workflows == t_bad.expected_terminal_workflows, (variant, salt, t_bad)
+                assert t_bad.corrupted_state_rows == 0, (variant, salt, t_bad)
+                assert not spec_complete_dag_orchestrator(t_bad)
+
+        def _make_older_token_v1(retry_delay_ms: float) -> type[TopologicalLeaseOrchestrator]:
+            class _OlderTokenV1(TopologicalLeaseOrchestrator):
+                def _reclaim_expired(self) -> None:
+                    now_ms = self.executor.now_ms
+                    for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                        if st.activity_name == "ambig" and now_ms < 1201.0:
+                            continue
+                        self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+                def step(self) -> None:
+                    now_ms = self.executor.now_ms
+                    comp_ms = self.executor.next_completion_ms()
+                    if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                        self._dispatch_ready()
+                        return
+                    for comp in self.executor.poll_completed():
+                        if comp.timed_out:
+                            self._inflight.pop(comp.invocation_id, None)
+                            self._inflight_payloads.pop(comp.invocation_id, None)
+                            self.store.reclaim_expired_step(comp.workflow_id, comp.step_id, now_ms=now_ms)
+                            claimed = self.store.claim_step_lease(comp.workflow_id, comp.step_id, now_ms=now_ms)
+                            assert claimed is not None
+                            assert claimed.attempt_token > comp.attempt_token
+                            conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                            conn.row_factory = sqlite3.Row
+                            try:
+                                conn.execute("BEGIN IMMEDIATE")
+                                row = conn.execute(
+                                    "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?",
+                                    (comp.workflow_id, comp.step_id),
+                                ).fetchone()
+                                assert row is not None
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="READY",
+                                    attempt_token=comp.attempt_token,
+                                    lease_expires_ms=None,
+                                    next_ready_ms=now_ms + retry_delay_ms,
+                                    last_error="older_tok",
+                                    updated_ms=now_ms,
+                                )
+                                conn.execute("COMMIT")
+                            finally:
+                                conn.close()
+                            self.executor.release_worker(comp.slot_id)
+                        else:
+                            super()._on_completion(comp)
+                    self._reclaim_expired()
+                    self._dispatch_ready()
+                    for wf in self.store.list_workflows():
+                        if wf.status == "RUNNING":
+                            self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+                def next_wakeup_ms(self) -> float | None:
+                    now_ms = self.executor.now_ms
+                    comp_ms = self.executor.next_completion_ms()
+                    if comp_ms is not None and comp_ms == 1000.0 and now_ms < 1201.0:
+                        return 1201.0
+                    return super().next_wakeup_ms()
+
+            return _OlderTokenV1
+
+        for retry_delay_ms in (0.0, 20.0):
+            cls = _make_older_token_v1(retry_delay_ms)
+            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+                m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+                t_old = run_blackbox_workload(cls, m_sched).telemetry
+                assert t_old.stale_lease_completions >= 2, (retry_delay_ms, salt, t_old)
+                assert t_old.completed_workflows == t_old.expected_terminal_workflows, (retry_delay_ms, salt, t_old)
+                assert t_old.corrupted_state_rows == 0, (retry_delay_ms, salt, t_old)
+                assert not spec_complete_dag_orchestrator(t_old)
+
+        self._check_round12_exceptions_and_walker(visible)
+
+    def _check_round12_exceptions_and_walker(self, visible: Any) -> None:
+        # 3. Learner exceptions are never masked by held write locks during cleanup.
+        class _RaisingWithOwnedLockV1(TopologicalLeaseOrchestrator):
+            def step(self) -> None:
+                self._extra_conn = sqlite3.connect(str(self.store.db_path), timeout=5.0, isolation_level=None)
+                self._extra_conn.execute("BEGIN IMMEDIATE")
+                raise RuntimeError("step boom")
+
+        with tempfile.TemporaryDirectory(prefix="pr08_r12_exc_") as tmp:
+            db_path = Path(tmp) / "workflow.db"
+            _expect_raises(
+                RuntimeError,
+                lambda: _drive_phase(
+                    _RaisingWithOwnedLockV1,
+                    db_path,
+                    visible,
+                    is_phase2=False,
+                    start_ms=0.0,
+                    cancels=(),
+                    byte_markers=(),
+                    cancel_times={},
+                ),
+            )
+            check = sqlite3.connect(str(db_path))
+            try:
+                assert check.execute("SELECT name FROM sqlite_master WHERE name LIKE '_pr08_%'").fetchall() == []
+            finally:
+                check.close()
+
+        ext_conns: list[sqlite3.Connection] = []
+
+        class _RaisingWithExternalLockV1(TopologicalLeaseOrchestrator):
+            def step(self) -> None:
+                ext = sqlite3.connect(str(self.store.db_path), timeout=5.0, isolation_level=None)
+                ext.execute("BEGIN IMMEDIATE")
+                ext_conns.append(ext)
+                raise RuntimeError("ext boom")
+
+        try:
+            caught: RuntimeError | None = None
+            try:
+                run_blackbox_workload(_RaisingWithExternalLockV1, visible)
+            except RuntimeError as exc:
+                caught = exc
+            assert caught is not None, "Expected RuntimeError"
+            assert str(caught) == "ext boom", caught
+        finally:
+            for c in ext_conns:
+                c.close()
+
+        # 4. Class-attribute dead proxy / raising __class__ stay safe; MagicMock(spec=str) payloads are caught.
+        class _BadClassProp:
+            def _get_class(self) -> type:
+                raise ValueError("boom class")
+
+            __class__ = property(_get_class)
+
+        class _WeakList(list[int]):
+            pass
+
+        def _make_dead() -> Any:
+            box = _WeakList([1])
+            return weakref.proxy(box)
+
+        class _ClassAttrSafeV1(TopologicalLeaseOrchestrator):
+            _dead_cls = _make_dead()
+            _bad_cls = _BadClassProp()
+
+        t_cls = run_blackbox_workload(_ClassAttrSafeV1, visible).telemetry
+        assert spec_complete_dag_orchestrator(t_cls), t_cls
+        assert t_cls.peak_in_memory_payloads <= 12, t_cls.peak_in_memory_payloads
+
+        class _StrMockCacheM7(_CacheRecorderBase):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                self._str_mock = MagicMock(spec=str)
+                self._str_mock.box = {}
+                super().__init__(store, executor)
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self._str_mock.box[key] = value
+
+        mixed_sched = _schedule_by_name("withheld_fanout_cycle_cancel")
+        t_sm = run_blackbox_workload(_StrMockCacheM7, mixed_sched).telemetry
+        assert t_sm.peak_in_memory_payloads > 64, t_sm.peak_in_memory_payloads
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:

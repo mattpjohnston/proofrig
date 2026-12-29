@@ -840,17 +840,18 @@ def _match_object_markers(
     byte_markers: tuple[tuple[str, bytes], ...],
     found: set[str],
 ) -> bool:
-    if isinstance(obj, str):
+    obj_type = type(obj)
+    if issubclass(obj_type, str) and isinstance(obj, str):
         for marker, _raw in byte_markers:
             if marker not in found and marker in obj:
                 found.add(marker)
-        return True
-    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return obj_type is str
+    if issubclass(obj_type, (bytes, bytearray, memoryview)) and isinstance(obj, (bytes, bytearray, memoryview)):
         raw_bytes = bytes(obj)
         for marker, b_marker in byte_markers:
             if marker not in found and b_marker in raw_bytes:
                 found.add(marker)
-        return True
+        return obj_type in {bytes, bytearray, memoryview}
     return False
 
 
@@ -1036,11 +1037,12 @@ def _scan_module_cache_roots(mod_name: str, seen_types: set[type], seen_modules:
 
 
 def _unwrap_class_attr_targets(val: object) -> list[object]:
-    if isinstance(val, (staticmethod, classmethod)):
+    val_type = type(val)
+    if issubclass(val_type, (staticmethod, classmethod)) and isinstance(val, (staticmethod, classmethod)):
         return [val.__func__]
-    if isinstance(val, property):
+    if issubclass(val_type, property) and isinstance(val, property):
         return [fn for fn in (val.fget, val.fset, val.fdel) if fn is not None]
-    if isinstance(val, functools.partialmethod):
+    if issubclass(val_type, functools.partialmethod) and isinstance(val, functools.partialmethod):
         targets: list[object] = [val.func, *val.args]
         if val.keywords:
             targets.extend(val.keywords.values())
@@ -1061,13 +1063,16 @@ def _collect_type_cache_roots(cls: type, seen_types: set[type], seen_modules: se
             if name in _SKIP_DUNDERS:
                 continue
             for target in _unwrap_class_attr_targets(val):
-                if isinstance(target, type):
+                target_type = type(target)
+                if issubclass(target_type, type) and isinstance(target, type):
                     roots.extend(_collect_type_cache_roots(target, seen_types, seen_modules))
-                elif isinstance(target, types.FunctionType):
+                elif issubclass(target_type, types.FunctionType) and isinstance(target, types.FunctionType):
                     ref_queue: deque[object] = deque()
                     _enqueue_callable_refs(target, ref_queue)
                     roots.extend(ref_queue)
-                elif isinstance(target, _BUILTIN_DESCRIPTOR_TYPES):
+                elif issubclass(target_type, _BUILTIN_DESCRIPTOR_TYPES) and isinstance(
+                    target, _BUILTIN_DESCRIPTOR_TYPES
+                ):
                     continue
                 else:
                     roots.append(target)
@@ -1423,10 +1428,10 @@ def _submit_initial_workflows(orch: Any, schedule: WorkloadSchedule) -> tuple[se
     return accepted_cyclic_ids, submitted_non_cyclic
 
 
-def _drop_step_transition_audit(db_path: Path) -> None:
+def _drop_step_transition_audit(db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
     conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
     try:
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         conn.executescript(
             """
             DROP TRIGGER IF EXISTS _pr08_trg_steps_upd;
@@ -1438,12 +1443,29 @@ def _drop_step_transition_audit(db_path: Path) -> None:
         conn.close()
 
 
+def _close_learner_connections(orch: object, store_conn: sqlite3.Connection) -> None:
+    if orch is None:
+        return
+    for attr in _iter_object_attrs(orch):
+        if (
+            issubclass(type(attr), sqlite3.Connection)
+            and isinstance(attr, sqlite3.Connection)
+            and attr is not store_conn
+        ):
+            with contextlib.suppress(Exception):
+                attr.close()
+
+
 @dataclass(slots=True)
 class _TrackedLease:
     token: int
     expires_ms: float
     ready_ms: float
     claim_ms: float
+    last_status: str
+    last_expires_ms: float | None
+    last_ready_ms: float
+    last_updated_ms: float
 
 
 def _install_step_transition_audit(db_path: Path) -> None:
@@ -1505,23 +1527,117 @@ def _install_step_transition_audit(db_path: Path) -> None:
 def _seed_known_leases(
     observer_conn: sqlite3.Connection,
     cyclic_ids: frozenset[str],
-) -> dict[tuple[str, str], _TrackedLease]:
+) -> tuple[dict[tuple[str, str], _TrackedLease], dict[tuple[str, str], int]]:
     leases: dict[tuple[str, str], _TrackedLease] = {}
+    max_tokens: dict[tuple[str, str], int] = {}
     rows = observer_conn.execute(
-        "SELECT workflow_id, step_id, attempt_token, lease_expires_ms, next_ready_ms, updated_ms "
-        "FROM steps WHERE status = 'RUNNING' AND lease_expires_ms IS NOT NULL"
+        "SELECT workflow_id, step_id, status, attempt_token, lease_expires_ms, next_ready_ms, updated_ms FROM steps"
     ).fetchall()
-    for wid_raw, sid_raw, tok_raw, exp_raw, ready_raw, upd_raw in rows:
+    for wid_raw, sid_raw, status_raw, tok_raw, exp_raw, ready_raw, upd_raw in rows:
         wid = str(wid_raw)
         if wid in cyclic_ids:
             continue
-        leases[(wid, str(sid_raw))] = _TrackedLease(
-            token=int(tok_raw),
-            expires_ms=float(exp_raw),
-            ready_ms=float(ready_raw),
-            claim_ms=float(upd_raw),
+        skey = (wid, str(sid_raw))
+        tok = int(tok_raw)
+        if tok > 0:
+            max_tokens[skey] = tok
+        if str(status_raw) == "RUNNING" and exp_raw is not None:
+            exp = float(exp_raw)
+            ready = float(ready_raw)
+            upd = float(upd_raw)
+            leases[skey] = _TrackedLease(
+                token=tok,
+                expires_ms=exp,
+                ready_ms=ready,
+                claim_ms=upd,
+                last_status="RUNNING",
+                last_expires_ms=exp,
+                last_ready_ms=ready,
+                last_updated_ms=upd,
+            )
+    return leases, max_tokens
+
+
+def _is_stale_step_transition(
+    eff: _TrackedLease,
+    *,
+    op: str,
+    new_status: str,
+    new_token: int,
+    new_expires_val: float | None,
+    new_ready: float,
+    old_updated_val: float | None,
+    new_updated: float,
+    now_ms: float,
+) -> bool:
+    pre_claim_ready = new_ready not in {0.0, eff.ready_ms} and new_ready < eff.claim_ms
+    pre_claim_backdated = (
+        new_status in {"READY", "FAILED", "SUCCEEDED", "RUNNING"} and new_updated < eff.claim_ms
+    ) or ((new_status == "READY" or (new_status == "RUNNING" and new_token != eff.token)) and pre_claim_ready)
+    if pre_claim_backdated:
+        return True
+    if now_ms <= eff.expires_ms:
+        return False
+    backdated_updated = new_updated <= eff.expires_ms or new_updated < now_ms
+    updated_changed = op == "INS" or old_updated_val is None or new_updated != old_updated_val
+    backdated_ready = new_ready not in {0.0, eff.ready_ms} and new_ready < eff.expires_ms
+    same_tok_running_bad = (
+        new_status == "RUNNING"
+        and new_token == eff.token
+        and (
+            (new_expires_val is not None and new_expires_val > eff.expires_ms)
+            or (backdated_updated and updated_changed)
         )
-    return leases
+    )
+    new_tok_running_bad = new_status == "RUNNING" and new_token != eff.token and (backdated_updated or backdated_ready)
+    return (
+        new_status == "SUCCEEDED"
+        or (new_status == "READY" and (backdated_updated or backdated_ready))
+        or (new_status == "FAILED" and backdated_updated)
+        or new_tok_running_bad
+        or same_tok_running_bad
+    )
+
+
+def _update_tracked_lease(
+    known_leases: dict[tuple[str, str], _TrackedLease],
+    skey: tuple[str, str],
+    eff: _TrackedLease | None,
+    *,
+    new_status: str,
+    new_token: int,
+    new_expires_val: float | None,
+    new_ready: float,
+    new_updated: float,
+    now_ms: float,
+    flagged: bool,
+) -> None:
+    if new_status == "RUNNING" and new_expires_val is not None:
+        if eff is None or new_token > eff.token:
+            known_leases[skey] = _TrackedLease(
+                token=new_token,
+                expires_ms=new_expires_val,
+                ready_ms=eff.ready_ms if (flagged and eff is not None) else new_ready,
+                claim_ms=now_ms,
+                last_status=new_status,
+                last_expires_ms=new_expires_val,
+                last_ready_ms=new_ready,
+                last_updated_ms=new_updated,
+            )
+        elif new_token == eff.token and now_ms <= eff.expires_ms and not flagged:
+            eff.expires_ms = new_expires_val
+            eff.last_status = new_status
+            eff.last_expires_ms = new_expires_val
+            eff.last_ready_ms = new_ready
+            eff.last_updated_ms = new_updated
+    elif eff is not None and not flagged:
+        if new_status == "READY":
+            eff.ready_ms = new_ready
+        if new_status in {"READY", "SUCCEEDED", "FAILED", "PENDING", "SKIPPED"}:
+            eff.last_status = new_status
+            eff.last_expires_ms = new_expires_val
+            eff.last_ready_ms = new_ready
+            eff.last_updated_ms = new_updated
 
 
 def _observe_step_transitions(
@@ -1531,6 +1647,7 @@ def _observe_step_transitions(
     now_ms: float,
     transition_cursor: list[int],
     known_leases: dict[tuple[str, str], _TrackedLease],
+    max_tokens: dict[tuple[str, str], int],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
     rows = observer_conn.execute(
@@ -1551,7 +1668,7 @@ def _observe_step_transitions(
         old_token_raw = row[6]
         new_token = int(row[7])
         old_expires_raw = row[8]
-        new_expires_raw = row[9]
+        new_expires_val = float(row[9]) if row[9] is not None else None
         old_ready_raw = row[10]
         new_ready = float(row[11])
         old_updated_raw = row[12]
@@ -1565,52 +1682,65 @@ def _observe_step_transitions(
             and old_token_raw is not None
             and old_ready_raw is not None
         ):
+            old_upd = float(old_updated_raw) if old_updated_raw is not None else now_ms
             eff = _TrackedLease(
                 token=int(old_token_raw),
                 expires_ms=float(old_expires_raw),
                 ready_ms=float(old_ready_raw),
-                claim_ms=float(old_updated_raw) if old_updated_raw is not None else now_ms,
+                claim_ms=old_upd,
+                last_status="RUNNING",
+                last_expires_ms=float(old_expires_raw),
+                last_ready_ms=float(old_ready_raw),
+                last_updated_ms=old_upd,
             )
             known_leases[skey] = eff
-        flagged = False
-        if eff is not None:
-            pre_claim_backdated = (
-                new_status in {"READY", "FAILED", "SUCCEEDED", "RUNNING"} and new_updated < eff.claim_ms
-            ) or (new_status == "READY" and new_ready != eff.ready_ms and new_ready < eff.claim_ms)
-            post_expiry_stale = False
-            if now_ms > eff.expires_ms:
-                backdated_updated = new_updated <= eff.expires_ms or new_updated < now_ms
-                backdated_ready = (new_ready != eff.ready_ms) and (new_ready < eff.expires_ms)
-                same_tok_running_bad = (
-                    new_status == "RUNNING"
-                    and new_token == eff.token
-                    and (
-                        (new_expires_raw is not None and (float(new_expires_raw) > eff.expires_ms or backdated_updated))
-                        or (
-                            new_expires_raw is None
-                            and backdated_updated
-                            and (op == "INS" or old_updated_raw is None or new_updated != float(old_updated_raw))
-                        )
-                    )
-                )
-                post_expiry_stale = (
-                    new_status == "SUCCEEDED"
-                    or (new_status == "READY" and (backdated_updated or backdated_ready))
-                    or (new_status == "FAILED" and backdated_updated)
-                    or (new_status == "RUNNING" and new_token != eff.token and backdated_updated)
-                    or same_tok_running_bad
-                )
-            flagged = pre_claim_backdated or post_expiry_stale
-            if flagged:
-                late_retry_stale_steps.add(skey)
-        if new_status == "RUNNING":
-            if new_expires_raw is not None:
-                if eff is None or new_token != eff.token:
-                    known_leases[skey] = _TrackedLease(new_token, float(new_expires_raw), new_ready, now_ms)
-                elif now_ms <= eff.expires_ms and not flagged:
-                    eff.expires_ms = float(new_expires_raw)
-        elif new_status == "READY" and eff is not None and not flagged:
-            eff.ready_ms = new_ready
+        older_token = new_token < max_tokens.get(skey, 0) or (eff is not None and new_token < eff.token)
+        if not older_token and eff is not None:
+            identical_row = (
+                new_status == eff.last_status
+                and new_token == eff.token
+                and new_expires_val == eff.last_expires_ms
+                and new_ready == eff.last_ready_ms
+                and new_updated == eff.last_updated_ms
+            )
+            terminal_rewrite = (
+                eff.last_status in {"SUCCEEDED", "FAILED"}
+                and new_status == eff.last_status
+                and new_token == eff.token
+                and new_updated >= eff.last_updated_ms
+            )
+            if identical_row or terminal_rewrite:
+                eff.last_updated_ms = max(eff.last_updated_ms, new_updated)
+                continue
+        flagged = older_token or (
+            eff is not None
+            and _is_stale_step_transition(
+                eff,
+                op=op,
+                new_status=new_status,
+                new_token=new_token,
+                new_expires_val=new_expires_val,
+                new_ready=new_ready,
+                old_updated_val=float(old_updated_raw) if old_updated_raw is not None else None,
+                new_updated=new_updated,
+                now_ms=now_ms,
+            )
+        )
+        if flagged:
+            late_retry_stale_steps.add(skey)
+        max_tokens[skey] = max(max_tokens.get(skey, 0), new_token)
+        _update_tracked_lease(
+            known_leases,
+            skey,
+            eff,
+            new_status=new_status,
+            new_token=new_token,
+            new_expires_val=new_expires_val,
+            new_ready=new_ready,
+            new_updated=new_updated,
+            now_ms=now_ms,
+            flagged=flagged,
+        )
 
 
 def _observe_committed_steps(
@@ -1826,7 +1956,7 @@ def _run_phase_in_store(
         try:
             observer_conn.execute("PRAGMA busy_timeout=5000")
             observer_conn.execute("PRAGMA query_only=ON")
-            known_leases = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
+            known_leases, max_tokens = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
             executor = _AuditingActivityExecutor(
                 max_workers=schedule.max_workers,
                 start_ms=start_ms,
@@ -1848,6 +1978,7 @@ def _run_phase_in_store(
                     now_ms=executor.now_ms,
                     transition_cursor=transition_cursor,
                     known_leases=known_leases,
+                    max_tokens=max_tokens,
                     late_retry_stale_steps=late_retry_stale_steps,
                 )
 
@@ -1927,6 +2058,7 @@ def _run_phase_in_store(
             if executor is not None:
                 executor.set_before_advance_hook(None)
             store.set_clock(None)
+            _close_learner_connections(orch, store._conn)
             orch = None
             observer_conn.close()
 
@@ -1946,6 +2078,7 @@ def _drive_phase(
     prior_owners: dict[str, tuple[str, str]] | None = None,
     prior_delivered_succeeded: frozenset[tuple[str, str]] = frozenset(),
 ) -> _PhaseOutcome:
+    phase_exc: BaseException | None = None
     try:
         outcome = _run_phase_in_store(
             orchestrator_cls,
@@ -1961,11 +2094,19 @@ def _drive_phase(
             prior_owners=prior_owners,
             prior_delivered_succeeded=prior_delivered_succeeded,
         )
+    except BaseException as exc:
+        phase_exc = exc
+        raise
     finally:
         # Release any learner-owned SQLite connections before dropping the audit schema.
         gc.collect()
         if db_path.exists():
-            _drop_step_transition_audit(db_path)
+            if phase_exc is not None:
+                # Best-effort schema cleanup on learner exception without masking the original error.
+                with contextlib.suppress(sqlite3.Error):
+                    _drop_step_transition_audit(db_path, busy_timeout_ms=250)
+            else:
+                _drop_step_transition_audit(db_path)
     if outcome.crashed:
         with WorkflowStore(db_path) as check_store:
             outcome.corrupted_at_boundary = check_store.count_corrupted_rows()

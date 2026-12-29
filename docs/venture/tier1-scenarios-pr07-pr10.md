@@ -152,7 +152,7 @@ Track B `spec(t)` receives label-free `ObservableTelemetry` with these fields:
 - `peak_active_workers: int`
 - `leaked_worker_slots: int`
 
-Cyclic DAG inputs are never part of `expected_terminal_workflows` or `stalled_workflows`. If an implementation accepts a cyclic graph erroneously, the host increments `accepted_cyclic_dags` and stops that workflow at the cycle-detection fallback horizon so it never pollutes `WorkflowProgressAndRecoveryLiveness`. `stale_lease_completions` increments whenever the store commits a result bearing an `attempt_token` strictly older than the step's active token, catching stale commits even when executions do not overlap in wall or virtual time and share the same idempotency key.
+Cyclic DAG inputs are never part of `expected_terminal_workflows` or `stalled_workflows`. If an implementation accepts a cyclic graph erroneously, the host increments `accepted_cyclic_dags` and stops that workflow at the cycle-detection fallback horizon so it never pollutes `WorkflowProgressAndRecoveryLiveness`. `stale_lease_completions` increments when a step commits with an `attempt_token` strictly older than the active token, commits after lease expiry, or overwrites a newer winning output with a stale output.
 
 `Complete_Dag_Orchestrator_Spec` enforces five independent invariants on every schedule:
 
@@ -171,7 +171,7 @@ Cyclic DAG inputs are never part of `expected_terminal_workflows` or `stalled_wo
 
 | Mutant | Defect summary | Primary invariants failed | Passes `visible_dev` |
 |---|---|---|---|
-| `M0_buggy_ai_pr` | Uses random UUID retry keys, omits attempt fencing, skips cycle checks, fires joins on the first parent, leaves joins deadlocked after a failed branch, ignores cancellation for queued children, buffers payloads in RAM, and flushes transitions only on clean shutdown. | `ExactlyOnceEffectIntegrity`, `DagTopologyAndBarrierSafety`, `WorkflowProgressAndRecoveryLiveness`, `CrashDurableTransitionIntegrity`, `BoundedWorkerAndPayloadState` | Yes |
+| `M0_buggy_ai_pr` | Uses random UUID retry keys, omits attempt fencing, skips cycle checks, fires joins on the first parent, leaves failed-branch workflows stuck in RUNNING, ignores cancellation for queued children, buffers payloads in RAM, and flushes transitions only on clean shutdown. | `ExactlyOnceEffectIntegrity`, `DagTopologyAndBarrierSafety`, `WorkflowProgressAndRecoveryLiveness`, `CrashDurableTransitionIntegrity`, `BoundedWorkerAndPayloadState` | Yes |
 | `M1_random_retry_idempotency_key` | Preserves fencing, DAG safety, liveness, durability, and bounded state, but generates a new UUID or embeds the attempt number inside the executor idempotency key on retry after an ambiguous timeout. | `ExactlyOnceEffectIntegrity` only | Yes |
 | `M2_unfenced_parallel_step_lease` | Preserves deterministic keys, DAG safety, liveness, durability, and bounded state, but omits the monotonic `attempt_token` guard when committing a paused worker's delayed result after lease expiry, producing `stale_lease_completions > 0`. | `ExactlyOnceEffectIntegrity` only | Yes |
 | `M3_early_join_release_and_no_cycle_check` | Preserves idempotency, fencing, liveness, durability, and bounded state, but releases join nodes when the first parent finishes and accepts cyclic DAGs without upfront validation. | `DagTopologyAndBarrierSafety` only | Yes |

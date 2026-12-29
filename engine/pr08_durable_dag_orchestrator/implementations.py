@@ -178,6 +178,87 @@ def _update_step_sql(
         conn.close()
 
 
+def _ensure_workflow_sql(db_path: str, wf: _ReplayWorkflowState, *, updated_ms: float) -> None:
+    canceled_flag = int(wf.canceled)
+    chk = _workflow_checksum(
+        workflow_id=wf.workflow_id,
+        status=wf.status,
+        submitted_ms=wf.submitted_ms,
+        updated_ms=updated_ms,
+        canceled=canceled_flag,
+        canceled_ms=wf.canceled_ms,
+    )
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workflows
+                (workflow_id, status, submitted_ms, updated_ms, canceled, canceled_ms, checksum)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (wf.workflow_id, wf.status, wf.submitted_ms, updated_ms, canceled_flag, wf.canceled_ms, chk),
+        )
+    finally:
+        conn.close()
+
+
+def _upsert_step_sql(
+    db_path: str,
+    workflow_id: str,
+    st: _ReplayStepState,
+    *,
+    pending_deps: int,
+    updated_ms: float,
+) -> None:
+    deps_json = json.dumps(list(st.depends_on), separators=(",", ":"))
+    chk = _step_checksum(
+        workflow_id=workflow_id,
+        step_id=st.step_id,
+        activity_name=st.activity_name,
+        depends_on_json=deps_json,
+        status=st.status,
+        pending_deps=pending_deps,
+        attempt_token=st.latest_claim_seq,
+        attempts=st.attempts,
+        max_retries=st.max_retries,
+        lease_ttl_ms=st.lease_ttl_ms,
+        lease_expires_ms=st.lease_expires_ms,
+        next_ready_ms=st.next_ready_ms,
+        last_error=None,
+        updated_ms=updated_ms,
+    )
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO steps (
+                workflow_id, step_id, activity_name, depends_on_json, status, pending_deps,
+                attempt_token, attempts, max_retries, lease_ttl_ms, lease_expires_ms,
+                next_ready_ms, last_error, updated_ms, checksum
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                workflow_id,
+                st.step_id,
+                st.activity_name,
+                deps_json,
+                st.status,
+                pending_deps,
+                st.latest_claim_seq,
+                st.attempts,
+                st.max_retries,
+                st.lease_ttl_ms,
+                st.lease_expires_ms,
+                st.next_ready_ms,
+                None,
+                updated_ms,
+                chk,
+            ),
+        )
+    finally:
+        conn.close()
+
+
 def _fence_check_step(
     store: WorkflowStore,
     workflow_id: str,
@@ -353,7 +434,11 @@ class TopologicalLeaseOrchestrator:
                 idempotency_key=self._idempotency_key(claimed.workflow_id, claimed.step_id, claimed.attempt_token),
                 attempt_token=claimed.attempt_token,
             )
-            inv_id = self.executor.submit_activity(slot_id, request, lease_expires_ms=claimed.lease_expires_ms)
+            try:
+                inv_id = self.executor.submit_activity(slot_id, request, lease_expires_ms=claimed.lease_expires_ms)
+            except Exception:
+                self.executor.release_worker(slot_id)
+                raise
             self._inflight[inv_id] = (claimed.workflow_id, claimed.step_id, claimed.attempt_token)
             self._inflight_payloads[inv_id] = payload
 
@@ -425,6 +510,8 @@ class _ReplayWorkflowState:
     canceled: bool
     steps: dict[str, _ReplayStepState]
     children: dict[str, list[str]]
+    submitted_ms: float = 0.0
+    canceled_ms: float | None = None
 
 
 class EventSourcedReplayOrchestrator:
@@ -486,6 +573,7 @@ class EventSourcedReplayOrchestrator:
             canceled=False,
             steps=steps_map,
             children=children,
+            submitted_ms=created_ms,
         )
 
     @staticmethod
@@ -530,6 +618,7 @@ class EventSourcedReplayOrchestrator:
         attempt_token: int,
         created_ms: float,
         body: dict[str, object],
+        authoritative_outputs: dict[tuple[str, str], str],
     ) -> None:
         if event_type == "StepClaimed":
             if attempt_token != event_seq:
@@ -541,13 +630,24 @@ class EventSourcedReplayOrchestrator:
             st.attempts += 1
             st.lease_expires_ms = created_ms + st.lease_ttl_ms
             return
-        # Fence every completion/retry event against the latest StepClaimed sequence.
+        # Fence every completion/retry event against the latest StepClaimed sequence and lease validity.
         if attempt_token != st.latest_claim_seq or st.status != "RUNNING":
             return
         if event_type == "StepSucceeded":
+            if st.lease_expires_ms is not None and created_ms > st.lease_expires_ms:
+                return
             st.status = "SUCCEEDED"
             st.lease_expires_ms = None
+            raw_out = body.get("output_payload")
+            if isinstance(raw_out, str):
+                authoritative_outputs[(wf.workflow_id, st.step_id)] = raw_out
         elif event_type == "StepFailed":
+            if (
+                st.lease_expires_ms is not None
+                and created_ms > st.lease_expires_ms
+                and body.get("error") != "lease_expired"
+            ):
+                return
             st.status = "FAILED"
             st.lease_expires_ms = None
         elif event_type == "StepRetryScheduled":
@@ -559,12 +659,15 @@ class EventSourcedReplayOrchestrator:
 
     def _rebuild_from_log(self) -> None:
         self._state.clear()
-        after_seq = 0
+        authoritative_outputs: dict[tuple[str, str], str] = {}
+        after_seq: int | None = None
         while True:
             batch = self.store.list_events(after_seq=after_seq, limit=256)
             if not batch:
                 break
             for ev in batch:
+                if ev.seq <= 0:
+                    raise ValueError(f"Invalid workflow event sequence {ev.seq}")
                 if not verify_event_checksum(ev):
                     raise ValueError(f"Corrupted workflow event checksum at seq={ev.seq}")
                 after_seq = ev.seq
@@ -577,6 +680,7 @@ class EventSourcedReplayOrchestrator:
                     continue
                 if ev.event_type == "Canceled":
                     wf.canceled = True
+                    wf.canceled_ms = ev.created_ms
                     self._derive_workflow_progress(wf, ev.created_ms)
                 elif ev.step_id is not None and ev.step_id in wf.steps:
                     self._apply_step_event(
@@ -587,51 +691,62 @@ class EventSourcedReplayOrchestrator:
                         attempt_token=ev.attempt_token,
                         created_ms=ev.created_ms,
                         body=body,
+                        authoritative_outputs=authoritative_outputs,
                     )
         for wf in self._state.values():
             self._derive_workflow_progress(wf, self.executor.now_ms)
-        self._reconcile_materialized_projection()
+        self._reconcile_materialized_projection(authoritative_outputs)
 
-    def _reconcile_materialized_projection(self) -> None:
+    def _reconcile_materialized_projection(self, authoritative_outputs: dict[tuple[str, str], str]) -> None:
+        db_path = str(self.store.db_path)
+        now_ms = self.executor.now_ms
         for wf in self._state.values():
             db_wf = self.store.get_workflow(wf.workflow_id)
-            if db_wf is not None and db_wf.status != wf.status:
-                self.store.set_workflow_status(wf.workflow_id, wf.status, updated_ms=self.executor.now_ms)
+            if db_wf is None:
+                _ensure_workflow_sql(db_path, wf, updated_ms=now_ms)
+            elif db_wf.status != wf.status:
+                self.store.set_workflow_status(wf.workflow_id, wf.status, updated_ms=now_ms)
             for st in wf.steps.values():
                 expected_pending = sum(1 for dep in st.depends_on if wf.steps[dep].status != "SUCCEEDED")
                 db_step = self.store.get_step(wf.workflow_id, st.step_id)
                 if db_step is None:
-                    continue
-                db_view = (
-                    db_step.status,
-                    db_step.pending_deps,
-                    db_step.attempt_token,
-                    db_step.attempts,
-                    db_step.lease_expires_ms,
-                    db_step.next_ready_ms,
-                )
-                replay_view = (
-                    st.status,
-                    expected_pending,
-                    st.latest_claim_seq,
-                    st.attempts,
-                    st.lease_expires_ms,
-                    st.next_ready_ms,
-                )
-                if db_view != replay_view:
-                    _update_step_sql(
-                        str(self.store.db_path),
-                        wf.workflow_id,
-                        st.step_id,
-                        status=st.status,
-                        pending_deps=expected_pending,
-                        attempt_token=st.latest_claim_seq,
-                        attempts=st.attempts,
-                        lease_expires_ms=st.lease_expires_ms,
-                        next_ready_ms=st.next_ready_ms,
-                        last_error=db_step.last_error,
-                        updated_ms=db_step.updated_ms,
+                    _upsert_step_sql(db_path, wf.workflow_id, st, pending_deps=expected_pending, updated_ms=now_ms)
+                else:
+                    db_view = (
+                        db_step.status,
+                        db_step.pending_deps,
+                        db_step.attempt_token,
+                        db_step.attempts,
+                        db_step.lease_expires_ms,
+                        db_step.next_ready_ms,
                     )
+                    replay_view = (
+                        st.status,
+                        expected_pending,
+                        st.latest_claim_seq,
+                        st.attempts,
+                        st.lease_expires_ms,
+                        st.next_ready_ms,
+                    )
+                    if db_view != replay_view:
+                        _update_step_sql(
+                            db_path,
+                            wf.workflow_id,
+                            st.step_id,
+                            status=st.status,
+                            pending_deps=expected_pending,
+                            attempt_token=st.latest_claim_seq,
+                            attempts=st.attempts,
+                            lease_expires_ms=st.lease_expires_ms,
+                            next_ready_ms=st.next_ready_ms,
+                            last_error=db_step.last_error,
+                            updated_ms=db_step.updated_ms,
+                        )
+                expected_out = authoritative_outputs.get((wf.workflow_id, st.step_id))
+                if st.status == "SUCCEEDED" and expected_out is not None:
+                    stored_out = self.store.read_payload(wf.workflow_id, st.step_id, "output")
+                    if stored_out != expected_out:
+                        self.store.write_payload(wf.workflow_id, st.step_id, "output", expected_out)
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
         try:
@@ -770,7 +885,11 @@ class EventSourcedReplayOrchestrator:
                     idempotency_key=_deterministic_idempotency_key(wf_id, sid),
                     attempt_token=claimed.attempt_token,
                 )
-                inv_id = self.executor.submit_activity(slot_id, request, lease_expires_ms=claimed.lease_expires_ms)
+                try:
+                    inv_id = self.executor.submit_activity(slot_id, request, lease_expires_ms=claimed.lease_expires_ms)
+                except Exception:
+                    self.executor.release_worker(slot_id)
+                    raise
                 self._inflight[inv_id] = (wf_id, sid, claimed.attempt_token)
 
     def step(self) -> None:
@@ -835,8 +954,29 @@ class RandomRetryKeyOrchestrator(TopologicalLeaseOrchestrator):
 class UnfencedStepLeaseOrchestrator(TopologicalLeaseOrchestrator):
     """Mutant M2: omits monotonic attempt_token fencing on step completion commits."""
 
-    def _enforce_attempt_fence(self) -> bool:
-        return False
+    def _commit_completion(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        status: str,
+        attempt_token: int,
+        updated_ms: float,
+        output_payload: str | None = None,
+        error: str | None = None,
+        next_ready_ms: float | None = None,
+    ) -> bool:
+        return self.store.commit_step_result(
+            workflow_id,
+            step_id,
+            status=status,
+            attempt_token=attempt_token,
+            updated_ms=updated_ms,
+            output_payload=output_payload,
+            error=error,
+            enforce_fence=status != "SUCCEEDED",
+            next_ready_ms=next_ready_ms,
+        )
 
 
 class EarlyJoinNoCycleOrchestrator(TopologicalLeaseOrchestrator):

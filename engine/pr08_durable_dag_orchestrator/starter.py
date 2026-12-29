@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _README = """# Durable DAG workflow orchestrator
@@ -257,6 +258,9 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
 )
 
 
+_FORBIDDEN_IMPORT_RE = re.compile(rb"(?:^|[\r\n;])\s*(?:from\s+engine(?:\s|\.)|import\s+engine(?:\s|\.|,|$))")
+
+
 def verify_zero_leakage(dest: Path) -> None:
     """Reject any symlink, bytecode, metadata, forbidden token, or unexpected file under dest."""
     present: set[str] = set()
@@ -275,6 +279,8 @@ def verify_zero_leakage(dest: Path) -> None:
             for token in FORBIDDEN_LEAKAGE_TOKENS:
                 if token.encode("utf-8") in raw:
                     raise AssertionError(f"Starter leakage guard found {token!r} in {rel}")
+            if _FORBIDDEN_IMPORT_RE.search(raw):
+                raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
     if present != EXPECTED_STARTER_FILES:
         missing = sorted(EXPECTED_STARTER_FILES - present)
         extra = sorted(present - EXPECTED_STARTER_FILES)

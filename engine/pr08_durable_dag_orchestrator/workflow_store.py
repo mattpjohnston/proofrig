@@ -866,7 +866,13 @@ class WorkflowStore:
             ):
                 self._conn.execute("ROLLBACK")
                 return False
-            if attempt_token < active_token:
+            if attempt_token < active_token or (
+                not enforce_fence
+                and (
+                    (cur_expires is not None and now_val > cur_expires)
+                    or cur_status in {"SUCCEEDED", "FAILED", "SKIPPED"}
+                )
+            ):
                 self._conn.execute(
                     """
                     INSERT INTO commit_audit
@@ -903,12 +909,15 @@ class WorkflowStore:
                     "FAILED": "StepFailed",
                     "READY": "StepRetryScheduled",
                 }.get(status, f"Step{status.title()}")
+                event_body: dict[str, object] = {"error": error, "next_ready_ms": next_ready_ms}
+                if ev_type == "StepSucceeded":
+                    event_body["output_payload"] = output_payload
                 self._insert_event_tx(
                     workflow_id,
                     step_id,
                     ev_type,
                     attempt_token=attempt_token,
-                    payload_json=json.dumps({"error": error, "next_ready_ms": next_ready_ms}, separators=(",", ":")),
+                    payload_json=json.dumps(event_body, separators=(",", ":")),
                     created_ms=now_val,
                 )
             if status == "SUCCEEDED":
@@ -1001,11 +1010,17 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
             raise
 
-    def list_events(self, after_seq: int = 0, *, limit: int = 512) -> list[WorkflowEventRecord]:
-        rows = self._conn.execute(
-            "SELECT * FROM workflow_events WHERE seq > ? ORDER BY seq LIMIT ?",
-            (after_seq, limit),
-        ).fetchall()
+    def list_events(self, after_seq: int | None = None, *, limit: int = 512) -> list[WorkflowEventRecord]:
+        if after_seq is None:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_events ORDER BY seq LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_events WHERE seq > ? ORDER BY seq LIMIT ?",
+                (after_seq, limit),
+            ).fetchall()
         return [_decode_event(row) for row in rows]
 
     def commit_audit_records(self) -> list[CommitAuditRecord]:

@@ -61,6 +61,7 @@ class ActivityAttemptLog:
     workflow_id: str
     step_id: str
     activity_name: str
+    input_payload: str
     idempotency_key: str
     attempt_token: int
     started_ms: float
@@ -70,7 +71,6 @@ class ActivityAttemptLog:
     output_payload: str
     timed_out: bool
     terminal_failure: bool
-    accepted_by_executor: bool
     duplicate_unkeyed: bool
     lease_overlapped: bool
 
@@ -180,17 +180,19 @@ class ActivityExecutor:
             return self._handlers[request.activity_name]
         raise KeyError(f"Unknown activity handler: {request.activity_name!r}")
 
-    def _record_acceptance(self, step_identity: tuple[str, str], key_text: str) -> bool:
+    def _validate_and_record_key(self, step_identity: tuple[str, str], key_text: str, *, accepted: bool) -> bool:
         stripped = bool(key_text.strip())
-        owner_conflict = key_text in self._key_owners and self._key_owners[key_text] != step_identity
+        owner_conflict = stripped and key_text in self._key_owners and self._key_owners[key_text] != step_identity
         missing_retry_key = step_identity in self._accepted_steps and key_text not in self._accepted_keys.get(
             step_identity, set()
         )
         duplicate_unkeyed = (not stripped) or owner_conflict or missing_retry_key
         if stripped:
             self._key_owners.setdefault(key_text, step_identity)
-            self._accepted_keys.setdefault(step_identity, set()).add(key_text)
-        self._accepted_steps.add(step_identity)
+        if accepted:
+            if stripped:
+                self._accepted_keys.setdefault(step_identity, set()).add(key_text)
+            self._accepted_steps.add(step_identity)
         return duplicate_unkeyed
 
     def submit_activity(
@@ -207,12 +209,14 @@ class ActivityExecutor:
         if not math.isfinite(request.timeout_ms) or request.timeout_ms <= 0.0:
             raise ValueError(f"timeout_ms must be positive and finite, got {request.timeout_ms!r}")
 
+        step_identity = (request.workflow_id, request.step_id)
+        call_num = self._step_calls.get(step_identity, 0) + 1
+        handler = self._resolve_handler(request)
+        outcome = handler(request, call_num)
+
         invocation_id = self._next_invocation
         self._next_invocation += 1
         self._busy_slots.add(slot_id)
-
-        step_identity = (request.workflow_id, request.step_id)
-        call_num = self._step_calls.get(step_identity, 0) + 1
         self._step_calls[step_identity] = call_num
 
         now_val = self._clock_ms
@@ -230,12 +234,11 @@ class ActivityExecutor:
                 if existing_expiry is None or now_val < existing_expiry:
                     lease_overlapped = True
 
-        outcome = self._resolve_handler(request)(request, call_num)
         duration_ms = request.timeout_ms if outcome.timed_out else max(0.0, float(outcome.latency_ms))
         finished_ms = now_val + duration_ms
 
         accepted = bool(outcome.succeeded or outcome.accepted_on_timeout)
-        duplicate_unkeyed = self._record_acceptance(step_identity, request.idempotency_key) if accepted else False
+        duplicate_unkeyed = self._validate_and_record_key(step_identity, request.idempotency_key, accepted=accepted)
 
         kept_windows.append((finished_ms, auth_expiry))
         self._active_leases[step_identity] = kept_windows
@@ -265,6 +268,7 @@ class ActivityExecutor:
                 workflow_id=request.workflow_id,
                 step_id=request.step_id,
                 activity_name=request.activity_name,
+                input_payload=request.input_payload,
                 idempotency_key=request.idempotency_key,
                 attempt_token=request.attempt_token,
                 started_ms=now_val,
@@ -274,7 +278,6 @@ class ActivityExecutor:
                 output_payload=outcome.output_payload,
                 timed_out=bool(outcome.timed_out),
                 terminal_failure=bool(outcome.terminal_failure),
-                accepted_by_executor=accepted,
                 duplicate_unkeyed=duplicate_unkeyed,
                 lease_overlapped=lease_overlapped,
             )

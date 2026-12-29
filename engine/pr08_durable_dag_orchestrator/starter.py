@@ -239,6 +239,7 @@ FORBIDDEN_LEAKAGE_TOKENS: tuple[str, ...] = (
     "mutant",
     "import engine.",
     "from engine.",
+    "from engine ",
     "import engine\n",
     "import engine ",
 )

@@ -259,9 +259,5 @@ class DagOrchestrator:
                         output_payload=step.output_payload,
                         error=step.last_error,
                         enforce_fence=False,
-                        promote_children=False,
-                        skip_descendants_on_failure=False,
-                        finalize_workflow=False,
                     )
-            if wf.status != "RUNNING":
-                self.store.set_workflow_status(wf.defn.workflow_id, wf.status, updated_ms=now_ms)
+            self.store.set_workflow_status(wf.defn.workflow_id, wf.status, updated_ms=now_ms)

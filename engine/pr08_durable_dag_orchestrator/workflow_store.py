@@ -149,6 +149,7 @@ def _payload_checksum(workflow_id: str, step_id: str, kind: str, payload_text: s
 
 def _event_checksum(
     *,
+    seq: int,
     workflow_id: str,
     step_id: str | None,
     event_type: str,
@@ -156,12 +157,13 @@ def _event_checksum(
     payload_json: str,
     created_ms: float,
 ) -> int:
-    return _crc32_fields("event", workflow_id, step_id, event_type, attempt_token, payload_json, created_ms)
+    return _crc32_fields("event", seq, workflow_id, step_id, event_type, attempt_token, payload_json, created_ms)
 
 
 def verify_event_checksum(event: WorkflowEventRecord) -> bool:
     """Return True iff event matches its stored CRC32 checksum."""
     expected = _event_checksum(
+        seq=event.seq,
         workflow_id=event.workflow_id,
         step_id=event.step_id,
         event_type=event.event_type,
@@ -328,6 +330,7 @@ class WorkflowStore:
     ) -> int:
         event_seq = self._next_event_seq_tx() if seq is None else seq
         checksum = _event_checksum(
+            seq=event_seq,
             workflow_id=workflow_id,
             step_id=step_id,
             event_type=event_type,
@@ -406,8 +409,7 @@ class WorkflowStore:
             ),
         )
 
-    def _promote_children_tx(self, workflow_id: str, parent_step_id: str, now_ms: float) -> list[str]:
-        promoted: list[str] = []
+    def _promote_children_tx(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
         rows = self._conn.execute(
             "SELECT * FROM steps WHERE workflow_id = ? AND status = 'PENDING'",
             (workflow_id,),
@@ -427,11 +429,8 @@ class WorkflowStore:
                 last_error=str(row["last_error"]) if row["last_error"] is not None else None,
                 updated_ms=now_ms,
             )
-            if becomes_ready:
-                promoted.append(str(row["step_id"]))
-        return promoted
 
-    def _skip_descendants_tx(self, workflow_id: str, root_step_id: str, now_ms: float) -> int:
+    def _skip_descendants_tx(self, workflow_id: str, root_step_id: str, now_ms: float) -> None:
         rows = self._conn.execute(
             "SELECT * FROM steps WHERE workflow_id = ?",
             (workflow_id,),
@@ -445,7 +444,6 @@ class WorkflowStore:
                 children.setdefault(str(dep), []).append(sid)
         queue: deque[str] = deque(children.get(root_step_id, ()))
         visited: set[str] = set()
-        skipped = 0
         while queue:
             cid = queue.popleft()
             if cid in visited:
@@ -460,11 +458,9 @@ class WorkflowStore:
                     last_error="upstream_failed",
                     updated_ms=now_ms,
                 )
-                skipped += 1
             for nxt in children.get(cid, ()):
                 if nxt not in visited:
                     queue.append(nxt)
-        return skipped
 
     def _finalize_workflow_tx(self, workflow_id: str, now_ms: float) -> None:
         wf_row = self._conn.execute(
@@ -715,7 +711,6 @@ class WorkflowStore:
         step_id: str,
         *,
         now_ms: float,
-        lease_ttl_ms: float | None = None,
         record_event: bool = False,
     ) -> StepRecord | None:
         """Atomically acquire a monotonically fenced step lease using immutable events when requested."""
@@ -757,7 +752,7 @@ class WorkflowStore:
                 )
             else:
                 new_token = cur_token + 1
-            ttl = float(step_row["lease_ttl_ms"]) if lease_ttl_ms is None else float(lease_ttl_ms)
+            ttl = float(step_row["lease_ttl_ms"])
             self._update_step_row_tx(
                 step_row,
                 status="RUNNING",
@@ -849,9 +844,6 @@ class WorkflowStore:
         enforce_fence: bool = True,
         next_ready_ms: float | None = None,
         record_event: bool = False,
-        promote_children: bool = True,
-        skip_descendants_on_failure: bool = True,
-        finalize_workflow: bool = True,
     ) -> bool:
         """Atomically commit a step transition, dependency updates, failure skips, and finalization."""
         now_val = float(updated_ms)
@@ -919,12 +911,11 @@ class WorkflowStore:
                     payload_json=json.dumps({"error": error, "next_ready_ms": next_ready_ms}, separators=(",", ":")),
                     created_ms=now_val,
                 )
-            if status == "SUCCEEDED" and promote_children:
+            if status == "SUCCEEDED":
                 self._promote_children_tx(workflow_id, step_id, now_val)
-            elif status == "FAILED" and skip_descendants_on_failure:
+            elif status == "FAILED":
                 self._skip_descendants_tx(workflow_id, step_id, now_val)
-            if finalize_workflow:
-                self._finalize_workflow_tx(workflow_id, now_val)
+            self._finalize_workflow_tx(workflow_id, now_val)
             self._conn.execute("COMMIT")
             return True
         except Exception:

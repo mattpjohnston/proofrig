@@ -178,6 +178,46 @@ def _update_step_sql(
         conn.close()
 
 
+def _fence_check_step(
+    store: WorkflowStore,
+    workflow_id: str,
+    step_id: str,
+    attempt_token: int,
+    updated_ms: float,
+) -> StepRecord | None:
+    cur = store.get_step(workflow_id, step_id)
+    if cur is None or cur.attempt_token != attempt_token or cur.status != "RUNNING":
+        return None
+    if cur.lease_expires_ms is not None and updated_ms > cur.lease_expires_ms:
+        return None
+    return cur
+
+
+def _advance_children_sql(
+    store: WorkflowStore,
+    workflow_id: str,
+    parent_step_id: str,
+    now_ms: float,
+    *,
+    early: bool,
+) -> None:
+    for child in store.list_steps(workflow_id):
+        if child.status != "PENDING" or parent_step_id not in child.depends_on:
+            continue
+        rem = max(0, child.pending_deps - 1)
+        ready = early or rem == 0
+        _update_step_sql(
+            str(store.db_path),
+            workflow_id,
+            child.step_id,
+            status="READY" if ready else "PENDING",
+            pending_deps=rem,
+            next_ready_ms=now_ms if ready else child.next_ready_ms,
+            last_error=child.last_error,
+            updated_ms=now_ms,
+        )
+
+
 class TopologicalLeaseOrchestrator:
     """Valid architecture V1 using Kahn validation, atomic pending_deps joins, and fenced leases."""
 
@@ -195,12 +235,6 @@ class TopologicalLeaseOrchestrator:
         return _deterministic_idempotency_key(workflow_id, step_id)
 
     def _enforce_attempt_fence(self) -> bool:
-        return True
-
-    def _promote_children_in_commit(self) -> bool:
-        return True
-
-    def _skip_on_failure_in_commit(self) -> bool:
         return True
 
     def _should_release_slot(self, completed: CompletedActivity, wf_canceled: bool) -> bool:
@@ -232,9 +266,6 @@ class TopologicalLeaseOrchestrator:
             error=error,
             enforce_fence=self._enforce_attempt_fence(),
             next_ready_ms=next_ready_ms,
-            promote_children=self._promote_children_in_commit(),
-            skip_descendants_on_failure=self._skip_on_failure_in_commit(),
-            finalize_workflow=self._skip_on_failure_in_commit() or status != "FAILED",
         )
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
@@ -494,12 +525,15 @@ class EventSourcedReplayOrchestrator:
         wf: _ReplayWorkflowState,
         st: _ReplayStepState,
         *,
+        event_seq: int,
         event_type: str,
         attempt_token: int,
         created_ms: float,
         body: dict[str, object],
     ) -> None:
         if event_type == "StepClaimed":
+            if attempt_token != event_seq:
+                raise ValueError(f"StepClaimed attempt_token {attempt_token} does not match seq {event_seq}")
             if attempt_token <= st.latest_claim_seq:
                 return
             st.status = "RUNNING"
@@ -548,6 +582,7 @@ class EventSourcedReplayOrchestrator:
                     self._apply_step_event(
                         wf,
                         wf.steps[ev.step_id],
+                        event_seq=ev.seq,
                         event_type=ev.event_type,
                         attempt_token=ev.attempt_token,
                         created_ms=ev.created_ms,
@@ -555,6 +590,48 @@ class EventSourcedReplayOrchestrator:
                     )
         for wf in self._state.values():
             self._derive_workflow_progress(wf, self.executor.now_ms)
+        self._reconcile_materialized_projection()
+
+    def _reconcile_materialized_projection(self) -> None:
+        for wf in self._state.values():
+            db_wf = self.store.get_workflow(wf.workflow_id)
+            if db_wf is not None and db_wf.status != wf.status:
+                self.store.set_workflow_status(wf.workflow_id, wf.status, updated_ms=self.executor.now_ms)
+            for st in wf.steps.values():
+                expected_pending = sum(1 for dep in st.depends_on if wf.steps[dep].status != "SUCCEEDED")
+                db_step = self.store.get_step(wf.workflow_id, st.step_id)
+                if db_step is None:
+                    continue
+                db_view = (
+                    db_step.status,
+                    db_step.pending_deps,
+                    db_step.attempt_token,
+                    db_step.attempts,
+                    db_step.lease_expires_ms,
+                    db_step.next_ready_ms,
+                )
+                replay_view = (
+                    st.status,
+                    expected_pending,
+                    st.latest_claim_seq,
+                    st.attempts,
+                    st.lease_expires_ms,
+                    st.next_ready_ms,
+                )
+                if db_view != replay_view:
+                    _update_step_sql(
+                        str(self.store.db_path),
+                        wf.workflow_id,
+                        st.step_id,
+                        status=st.status,
+                        pending_deps=expected_pending,
+                        attempt_token=st.latest_claim_seq,
+                        attempts=st.attempts,
+                        lease_expires_ms=st.lease_expires_ms,
+                        next_ready_ms=st.next_ready_ms,
+                        last_error=db_step.last_error,
+                        updated_ms=db_step.updated_ms,
+                    )
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
         try:
@@ -769,22 +846,47 @@ class EarlyJoinNoCycleOrchestrator(TopologicalLeaseOrchestrator):
         if not definition.workflow_id or not definition.steps:
             raise ValueError("Workflow must define at least one step.")
 
-    def _promote_children_in_commit(self) -> bool:
-        return False
+    def _commit_completion(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        status: str,
+        attempt_token: int,
+        updated_ms: float,
+        output_payload: str | None = None,
+        error: str | None = None,
+        next_ready_ms: float | None = None,
+    ) -> bool:
+        if status != "SUCCEEDED":
+            return super()._commit_completion(
+                workflow_id,
+                step_id,
+                status=status,
+                attempt_token=attempt_token,
+                updated_ms=updated_ms,
+                output_payload=output_payload,
+                error=error,
+                next_ready_ms=next_ready_ms,
+            )
+        if _fence_check_step(self.store, workflow_id, step_id, attempt_token, updated_ms) is None:
+            return False
+        _update_step_sql(
+            str(self.store.db_path),
+            workflow_id,
+            step_id,
+            status="SUCCEEDED",
+            lease_expires_ms=None,
+            last_error=error,
+            updated_ms=updated_ms,
+        )
+        if output_payload is not None:
+            self.store.write_payload(workflow_id, step_id, "output", output_payload)
+        return True
 
     def _after_step_succeeded(self, workflow_id: str, parent_step_id: str, now_ms: float) -> None:
-        for step in self.store.list_steps(workflow_id):
-            if step.status == "PENDING" and parent_step_id in step.depends_on:
-                _update_step_sql(
-                    str(self.store.db_path),
-                    workflow_id,
-                    step.step_id,
-                    status="READY",
-                    pending_deps=max(0, step.pending_deps - 1),
-                    next_ready_ms=now_ms,
-                    last_error=step.last_error,
-                    updated_ms=now_ms,
-                )
+        _advance_children_sql(self.store, workflow_id, parent_step_id, now_ms, early=True)
+        self.store.finalize_workflow(workflow_id, updated_ms=now_ms)
 
 
 class CancelDispatchesChildrenOrchestrator(TopologicalLeaseOrchestrator):
@@ -803,21 +905,34 @@ class CancelDispatchesChildrenOrchestrator(TopologicalLeaseOrchestrator):
         next_ready_ms: float | None = None,
     ) -> bool:
         wf = self.store.get_workflow(workflow_id)
-        defer_finalize = wf is not None and wf.canceled
-        return self.store.commit_step_result(
+        if wf is None or not wf.canceled:
+            return super()._commit_completion(
+                workflow_id,
+                step_id,
+                status=status,
+                attempt_token=attempt_token,
+                updated_ms=updated_ms,
+                output_payload=output_payload,
+                error=error,
+                next_ready_ms=next_ready_ms,
+            )
+        if _fence_check_step(self.store, workflow_id, step_id, attempt_token, updated_ms) is None:
+            return False
+        _update_step_sql(
+            str(self.store.db_path),
             workflow_id,
             step_id,
             status=status,
-            attempt_token=attempt_token,
-            updated_ms=updated_ms,
-            output_payload=output_payload,
-            error=error,
-            enforce_fence=self._enforce_attempt_fence(),
+            lease_expires_ms=None,
             next_ready_ms=next_ready_ms,
-            promote_children=True,
-            skip_descendants_on_failure=True,
-            finalize_workflow=not defer_finalize,
+            last_error=error,
+            updated_ms=updated_ms,
         )
+        if output_payload is not None:
+            self.store.write_payload(workflow_id, step_id, "output", output_payload)
+        if status == "SUCCEEDED":
+            _advance_children_sql(self.store, workflow_id, step_id, updated_ms, early=False)
+        return True
 
     def _list_ready_including_canceled(self, now_ms: float) -> list[StepRecord]:
         matches: list[StepRecord] = []
@@ -907,8 +1022,41 @@ class CancelDispatchesChildrenOrchestrator(TopologicalLeaseOrchestrator):
 class FailedBranchDeadlockOrchestrator(TopologicalLeaseOrchestrator):
     """Mutant M5: leaves downstream join steps PENDING after an upstream terminal failure."""
 
-    def _skip_on_failure_in_commit(self) -> bool:
-        return False
+    def _commit_completion(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        status: str,
+        attempt_token: int,
+        updated_ms: float,
+        output_payload: str | None = None,
+        error: str | None = None,
+        next_ready_ms: float | None = None,
+    ) -> bool:
+        if status != "FAILED":
+            return super()._commit_completion(
+                workflow_id,
+                step_id,
+                status=status,
+                attempt_token=attempt_token,
+                updated_ms=updated_ms,
+                output_payload=output_payload,
+                error=error,
+                next_ready_ms=next_ready_ms,
+            )
+        if _fence_check_step(self.store, workflow_id, step_id, attempt_token, updated_ms) is None:
+            return False
+        _update_step_sql(
+            str(self.store.db_path),
+            workflow_id,
+            step_id,
+            status="FAILED",
+            lease_expires_ms=None,
+            last_error=error,
+            updated_ms=updated_ms,
+        )
+        return True
 
 
 class UnflushedTransitionOrchestrator(TopologicalLeaseOrchestrator):

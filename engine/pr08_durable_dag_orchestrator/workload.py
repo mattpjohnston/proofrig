@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import itertools
+import sqlite3
 import tempfile
-from collections.abc import Callable
+import types
+from collections import deque
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,12 +20,13 @@ from .activity_client import (
     ActivityHandler,
     ActivityOutcome,
     ActivityRequest,
+    CompletedActivity,
 )
 from .workflow_store import StepDefinition, WorkflowDefinition, WorkflowRecord, WorkflowStore
 
 _CYCLE_FALLBACK_HORIZON_MS = 20_000.0
 _MAX_TICK_LIMIT = 4_000
-_MAX_OBJECT_WALK_NODES = 10_000
+_MAX_OBJECT_WALK_NODES = 20_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +125,8 @@ class PlannedCancel:
 
     workflow_id: str
     cancel_ms: float
+    wait_for_steps_started: frozenset[str] = frozenset()
+    delay_after_started_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,10 +445,17 @@ def _build_fanout_cycle_cancel(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
                 submitted_ms=0.0,
             )
         )
-        cancels.append(PlannedCancel(workflow_id=wid, cancel_ms=cancel_at))
+        cancels.append(
+            PlannedCancel(
+                workflow_id=wid,
+                cancel_ms=cancel_at,
+                wait_for_steps_started=frozenset({"b_slow"}),
+                delay_after_started_ms=cfg.cancel_trigger_offset_ms,
+            )
+        )
         expected_statuses[wid] = "CANCELED"
         req_ok[wid] = frozenset({"root"})
-        req_disp[wid] = frozenset({"b_fast", "b_slow"})
+        req_disp[wid] = frozenset({"b_slow"})
 
     # 1 payload linear chain (default 10 * 2 = 20 -> exact 90 total blobs on default seed)
     pc_id = f"payload_chain{tag}"
@@ -608,88 +621,184 @@ def _collect_payload_markers(schedule: WorkloadSchedule) -> set[str]:
     return markers
 
 
-def _iter_child_objects(obj: object) -> list[object]:
-    if isinstance(obj, dict):
-        items: list[object] = []
-        for k, v in obj.items():
-            items.append(k)
-            items.append(v)
-        return items
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        return list(obj)
-    children: list[object] = []
-    if hasattr(obj, "__dict__"):
-        children.extend(vars(obj).values())
-    slots = getattr(obj, "__slots__", None)
-    if slots is not None:
-        slot_names = (slots,) if isinstance(slots, str) else list(slots)
-        for slot in slot_names:
-            if isinstance(slot, str) and hasattr(obj, slot):
-                children.append(getattr(obj, slot))
-    return children
-
-
-def _walk_resident_markers(obj: object, markers: set[str], seen_ids: set[int], found: set[str]) -> None:
-    if len(seen_ids) >= _MAX_OBJECT_WALK_NODES or isinstance(obj, (WorkflowStore, ActivityExecutor)):
-        return
-    obj_id = id(obj)
-    if obj_id in seen_ids:
-        return
-    seen_ids.add(obj_id)
-    if isinstance(obj, str):
-        for marker in markers:
-            if marker not in found and marker in obj:
-                found.add(marker)
-        return
-    for child in _iter_child_objects(obj):
-        _walk_resident_markers(child, markers, seen_ids, found)
-
-
-def _count_resident_payload_markers(orch: object, markers: set[str]) -> int:
-    found: set[str] = set()
-    seen: set[int] = set()
-    raw_dict = vars(orch) if hasattr(orch, "__dict__") else {}
-    for attr_name, val in raw_dict.items():
-        if attr_name in {"store", "executor"}:
-            continue
-        _walk_resident_markers(val, markers, seen, found)
-    return len(found)
-
-
-def _audit_premature_dependencies(
+def _deps_by_non_cyclic_workflow(
     workflows: tuple[WorkflowDefinition, ...],
-    logs: list[ActivityAttemptLog],
     cyclic_ids: frozenset[str],
-    durable_parent_commit_ms: dict[tuple[str, str], float],
-    crash_lost_steps: set[tuple[str, str]],
-) -> int:
-    deps_by_wf: dict[str, dict[str, tuple[str, ...]]] = {
+) -> dict[str, dict[str, tuple[str, ...]]]:
+    return {
         wf.workflow_id: {s.step_id: s.depends_on for s in wf.steps}
         for wf in workflows
         if wf.workflow_id not in cyclic_ids
     }
-    first_finish: dict[tuple[str, str], float] = {}
-    for log in logs:
-        if log.succeeded:
-            key = (log.workflow_id, log.step_id)
-            prev = first_finish.get(key)
-            if prev is None or log.finished_ms < prev:
-                first_finish[key] = log.finished_ms
-    premature = 0
-    for log in logs:
-        deps = deps_by_wf.get(log.workflow_id, {}).get(log.step_id, ())
-        if not deps:
+
+
+def _expected_step_defs(schedule: WorkloadSchedule) -> dict[tuple[str, str], StepDefinition]:
+    return {
+        (wf.workflow_id, step.step_id): step
+        for wf in schedule.workflows
+        if wf.workflow_id not in schedule.cyclic_workflow_ids
+        for step in wf.steps
+    }
+
+
+def _matches_step_contract(log: ActivityAttemptLog, expected: StepDefinition | None) -> bool:
+    return (
+        expected is not None
+        and log.activity_name == expected.activity_name
+        and log.input_payload == expected.input_payload
+    )
+
+
+def _is_expired_attempt(log: ActivityAttemptLog) -> bool:
+    return log.lease_expires_ms is not None and log.finished_ms > log.lease_expires_ms
+
+
+class _AuditingActivityExecutor(ActivityExecutor):
+    """Host executor wrapper verifying parent delivery and live SQLite commits at dispatch."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        start_ms: float,
+        handlers: Mapping[str, ActivityHandler],
+        step_lease_ttls: Mapping[tuple[str, str], float],
+        deps_by_wf: dict[str, dict[str, tuple[str, ...]]],
+        observer_conn: sqlite3.Connection,
+        prior_accepted_keys: Mapping[tuple[str, str], frozenset[str]] | None = None,
+        prior_accepted_steps: frozenset[tuple[str, str]] | None = None,
+        prior_key_owners: Mapping[str, tuple[str, str]] | None = None,
+        prior_delivered_succeeded: frozenset[tuple[str, str]] = frozenset(),
+    ) -> None:
+        super().__init__(
+            max_workers=max_workers,
+            start_ms=start_ms,
+            handlers=handlers,
+            step_lease_ttls=step_lease_ttls,
+            prior_accepted_keys=prior_accepted_keys,
+            prior_accepted_steps=prior_accepted_steps,
+            prior_key_owners=prior_key_owners,
+        )
+        self._deps_by_wf = deps_by_wf
+        self._observer_conn = observer_conn
+        self._log_by_invocation: dict[int, ActivityAttemptLog] = {}
+        self.delivered_logs: list[ActivityAttemptLog] = []
+        self.delivered_succeeded: set[tuple[str, str]] = set(prior_delivered_succeeded)
+        self.premature_order_dispatches: set[int] = set()
+        self.uncommitted_parent_dispatches: list[tuple[int, str, str, str | None]] = []
+
+    def submit_activity(
+        self,
+        slot_id: int,
+        request: ActivityRequest,
+        *,
+        lease_expires_ms: float | None = None,
+    ) -> int:
+        inv_id = super().submit_activity(slot_id, request, lease_expires_ms=lease_expires_ms)
+        self._log_by_invocation[inv_id] = self._logs[-1]
+        parents = self._deps_by_wf.get(request.workflow_id, {}).get(request.step_id, ())
+        for parent in parents:
+            if (request.workflow_id, parent) not in self.delivered_succeeded:
+                self.premature_order_dispatches.add(inv_id)
+            row = self._observer_conn.execute(
+                "SELECT status FROM steps WHERE workflow_id = ? AND step_id = ?",
+                (request.workflow_id, parent),
+            ).fetchone()
+            p_status = str(row[0]) if row is not None else None
+            if p_status != "SUCCEEDED":
+                self.uncommitted_parent_dispatches.append((inv_id, request.workflow_id, parent, p_status))
+        return inv_id
+
+    def poll_completed(self) -> list[CompletedActivity]:
+        ready = super().poll_completed()
+        for item in ready:
+            self.delivered_logs.append(self._log_by_invocation[item.invocation_id])
+            if item.succeeded:
+                self.delivered_succeeded.add((item.workflow_id, item.step_id))
+        return ready
+
+
+def _iter_object_attrs(obj: object, *, skip_names: frozenset[str] = frozenset()) -> list[object]:
+    values: list[object] = []
+    raw_dict = getattr(obj, "__dict__", None)
+    if isinstance(raw_dict, dict):
+        for attr_name, val in raw_dict.items():
+            if attr_name not in skip_names:
+                values.append(val)
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__")
+        if slots is None:
             continue
-        for parent in deps:
-            p_key = (log.workflow_id, parent)
-            if p_key in crash_lost_steps:
+        slot_names = (slots,) if isinstance(slots, str) else slots
+        for slot in slot_names:
+            if not isinstance(slot, str) or slot in skip_names or slot in {"__dict__", "__weakref__"}:
                 continue
-            p_end = first_finish.get(p_key)
-            p_commit = durable_parent_commit_ms.get(p_key)
-            if p_end is None or log.started_ms < p_end or (p_commit is not None and log.started_ms < p_commit):
-                premature += 1
-                break
-    return premature
+            resolved = (
+                f"_{cls.__name__.lstrip('_')}{slot}" if slot.startswith("__") and not slot.endswith("__") else slot
+            )
+            if hasattr(obj, resolved):
+                values.append(getattr(obj, resolved))
+    return values
+
+
+def _match_object_markers(
+    obj: object,
+    byte_markers: tuple[tuple[str, bytes], ...],
+    found: set[str],
+) -> bool:
+    if isinstance(obj, str):
+        for marker, _raw in byte_markers:
+            if marker not in found and marker in obj:
+                found.add(marker)
+        return True
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(obj)
+        for marker, b_marker in byte_markers:
+            if marker not in found and b_marker in raw_bytes:
+                found.add(marker)
+        return True
+    return False
+
+
+def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
+    if isinstance(obj, Mapping):
+        queue.extend(obj.keys())
+        queue.extend(obj.values())
+    elif isinstance(obj, Collection):
+        queue.extend(obj)
+    queue.extend(_iter_object_attrs(obj))
+
+
+def _count_resident_payload_markers(
+    orch: object,
+    store: WorkflowStore,
+    executor: ActivityExecutor,
+    *,
+    baseline_store_attrs: frozenset[str],
+    baseline_executor_attrs: frozenset[str],
+    byte_markers: tuple[tuple[str, bytes], ...],
+) -> int:
+    queue: deque[object] = deque(_iter_object_attrs(orch, skip_names=frozenset({"store", "executor"})))
+    queue.extend(val for name, val in vars(store).items() if name not in baseline_store_attrs)
+    queue.extend(val for name, val in vars(executor).items() if name not in baseline_executor_attrs)
+    seen: set[int] = set()
+    found: set[str] = set()
+    skip_types = (bool, int, float, complex, type, types.ModuleType, WorkflowStore, ActivityExecutor)
+    while queue:
+        obj = queue.popleft()
+        if obj is None or isinstance(obj, skip_types):
+            continue
+        obj_id = id(obj)
+        if obj_id in seen:
+            continue
+        if len(seen) >= _MAX_OBJECT_WALK_NODES:
+            # Fail closed when an object graph exceeds the walk cap.
+            return max(len(found), len(byte_markers), 65)
+        seen.add(obj_id)
+        if _match_object_markers(obj, byte_markers, found):
+            continue
+        _enqueue_object_children(obj, queue)
+    return len(found)
 
 
 def _audit_max_recovery_ms(logs: list[ActivityAttemptLog]) -> float:
@@ -700,7 +809,7 @@ def _audit_max_recovery_ms(logs: list[ActivityAttemptLog]) -> float:
     for items in by_step.values():
         items.sort(key=lambda item: (item.started_ms, item.invocation_id))
         for prev, nxt in itertools.pairwise(items):
-            if prev.lease_expires_ms is not None and prev.finished_ms > prev.lease_expires_ms:
+            if _is_expired_attempt(prev) and prev.lease_expires_ms is not None:
                 max_rec = max(max_rec, 0.0, nxt.started_ms - prev.lease_expires_ms)
             elif prev.timed_out:
                 max_rec = max(max_rec, 0.0, nxt.started_ms - prev.finished_ms)
@@ -718,43 +827,75 @@ def _audit_unbounded_retries(workflows: tuple[WorkflowDefinition, ...], logs: li
     return sum(1 for key, n in counts.items() if n > max_map.get(key, 3))
 
 
-def _audit_stale_output_overwrites(
+def _audit_stale_lease_steps(
     audit_store: WorkflowStore,
     logs: list[ActivityAttemptLog],
 ) -> int:
-    winning_by_step: dict[tuple[str, str], ActivityAttemptLog] = {}
-    all_outputs_by_step: dict[tuple[str, str], set[str]] = {}
+    stale_steps: set[tuple[str, str]] = {
+        (rec.workflow_id, rec.step_id)
+        for rec in audit_store.commit_audit_records()
+        if rec.presented_token < rec.active_token_before
+    }
+    succeeded_by_step: dict[tuple[str, str], list[ActivityAttemptLog]] = {}
     for log in logs:
-        if not log.succeeded or not log.output_payload:
+        if log.succeeded:
+            succeeded_by_step.setdefault((log.workflow_id, log.step_id), []).append(log)
+    for (wf_id, step_id), step_logs in succeeded_by_step.items():
+        rec = audit_store.get_step(wf_id, step_id)
+        if rec is None or rec.status != "SUCCEEDED":
             continue
-        key = (log.workflow_id, log.step_id)
-        all_outputs_by_step.setdefault(key, set()).add(log.output_payload)
-        prev = winning_by_step.get(key)
-        if prev is None or (log.started_ms, log.invocation_id) > (prev.started_ms, prev.invocation_id):
-            winning_by_step[key] = log
-    overwrites = 0
-    for (wf_id, step_id), outs in all_outputs_by_step.items():
-        if len(outs) < 2:
+        valid_logs = [log for log in step_logs if not _is_expired_attempt(log)]
+        expired_logs = [log for log in step_logs if _is_expired_attempt(log)]
+        if expired_logs and not valid_logs:
+            stale_steps.add((wf_id, step_id))
             continue
-        winner = winning_by_step[(wf_id, step_id)]
+        if not valid_logs:
+            continue
+        winner = max(valid_logs, key=lambda log: (log.started_ms, log.invocation_id))
         stored = audit_store.read_payload(wf_id, step_id, "output")
-        if stored is not None and stored != winner.output_payload:
-            overwrites += 1
-    return overwrites
+        distinct_outs = {log.output_payload for log in step_logs if log.output_payload}
+        if (expired_logs or len(distinct_outs) >= 2) and stored != winner.output_payload:
+            stale_steps.add((wf_id, step_id))
+    return len(stale_steps)
 
 
 def _audit_completed_workflows(
     schedule: WorkloadSchedule,
     wf_map: dict[str, WorkflowRecord],
     store: WorkflowStore,
-    logs: list[ActivityAttemptLog],
+    *,
+    all_logs: list[ActivityAttemptLog],
+    all_delivered_logs: list[ActivityAttemptLog],
+    committed_before_finish: set[tuple[str, str]],
 ) -> tuple[int, int]:
-    succeeded_steps: set[tuple[str, str]] = {(log.workflow_id, log.step_id) for log in logs if log.succeeded}
-    failed_steps: set[tuple[str, str]] = {(log.workflow_id, log.step_id) for log in logs if log.terminal_failure}
-    dispatched_steps: set[tuple[str, str]] = {(log.workflow_id, log.step_id) for log in logs}
+    expected_defs = _expected_step_defs(schedule)
+    bad_contract_wfs = {
+        log.workflow_id
+        for log in all_logs
+        if log.workflow_id not in schedule.cyclic_workflow_ids
+        and not _matches_step_contract(log, expected_defs.get((log.workflow_id, log.step_id)))
+    }
+    premature_commit_wfs = {wid for wid, _sid in committed_before_finish}
+    delivered_outputs: dict[tuple[str, str], set[str]] = {}
+    delivered_failed: set[tuple[str, str]] = set()
+    for log in all_delivered_logs:
+        skey = (log.workflow_id, log.step_id)
+        if not _matches_step_contract(log, expected_defs.get(skey)):
+            continue
+        if log.succeeded:
+            delivered_outputs.setdefault(skey, set()).add(log.output_payload)
+        if log.terminal_failure:
+            delivered_failed.add(skey)
+    dispatched_steps: set[tuple[str, str]] = {
+        (log.workflow_id, log.step_id)
+        for log in all_logs
+        if _matches_step_contract(log, expected_defs.get((log.workflow_id, log.step_id)))
+    }
     expected_wfs = [wf.workflow_id for wf in schedule.workflows if wf.workflow_id not in schedule.cyclic_workflow_ids]
     completed = 0
     for wid in expected_wfs:
+        if wid in bad_contract_wfs or wid in premature_commit_wfs:
+            continue
         rec = wf_map.get(wid)
         if rec is None or rec.status != schedule.expected_statuses.get(wid):
             continue
@@ -763,12 +904,21 @@ def _audit_completed_workflows(
         fail_reqs = schedule.required_failed_steps.get(wid, frozenset())
         disp_reqs = schedule.required_dispatched_steps.get(wid, frozenset())
         if any(
-            (wid, sid) not in succeeded_steps or sid not in step_map or step_map[sid].status != "SUCCEEDED"
+            (wid, sid) not in delivered_outputs or sid not in step_map or step_map[sid].status != "SUCCEEDED"
             for sid in ok_reqs
         ):
             continue
         if any(
-            (wid, sid) not in failed_steps or sid not in step_map or step_map[sid].status != "FAILED"
+            srec.status == "SUCCEEDED"
+            and (
+                (wid, srec.step_id) not in delivered_outputs
+                or store.read_payload(wid, srec.step_id, "output") not in delivered_outputs[(wid, srec.step_id)]
+            )
+            for srec in step_map.values()
+        ):
+            continue
+        if any(
+            (wid, sid) not in delivered_failed or sid not in step_map or step_map[sid].status != "FAILED"
             for sid in fail_reqs
         ):
             continue
@@ -790,41 +940,67 @@ class _PhaseOutcome:
     peak_workers: int
     leaked_slots: int
     logs: list[ActivityAttemptLog]
+    delivered_logs: list[ActivityAttemptLog]
     cancel_times: dict[str, float]
-    first_commit_ms: dict[tuple[str, str], float] = field(default_factory=dict)
+    premature_order_dispatches: set[int] = field(default_factory=set)
+    uncommitted_parent_dispatches: list[tuple[int, str, str, str | None]] = field(default_factory=list)
+    committed_during_run: set[tuple[str, str]] = field(default_factory=set)
+    committed_before_finish: set[tuple[str, str]] = field(default_factory=set)
     accepted_keys: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
     accepted_steps: frozenset[tuple[str, str]] = frozenset()
     key_owners: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
-def _record_done_and_commits(
+def _arm_ready_cancels(
     executor: ActivityExecutor,
-    store: WorkflowStore,
-    done_steps: set[tuple[str, str]],
-    first_commit_ms: dict[tuple[str, str], float],
+    waiting_cancels: list[PlannedCancel],
+    armed_cancel_ms: dict[str, float],
+    fired_cancels: set[str],
 ) -> None:
+    if not waiting_cancels:
+        return
+    started_by_step: dict[tuple[str, str], float] = {}
     for log in executor.attempt_logs():
-        if log.succeeded and log.finished_ms <= executor.now_ms:
-            skey = (log.workflow_id, log.step_id)
-            done_steps.add(skey)
-            if skey not in first_commit_ms:
-                rec = store.get_step(log.workflow_id, log.step_id)
-                if rec is not None and rec.status == "SUCCEEDED":
-                    first_commit_ms[skey] = rec.updated_ms
+        skey = (log.workflow_id, log.step_id)
+        prev = started_by_step.get(skey)
+        if prev is None or log.started_ms < prev:
+            started_by_step[skey] = log.started_ms
+    for pc in waiting_cancels:
+        if pc.workflow_id in armed_cancel_ms or pc.workflow_id in fired_cancels:
+            continue
+        if all((pc.workflow_id, sid) in started_by_step for sid in pc.wait_for_steps_started):
+            max_started = max(started_by_step[(pc.workflow_id, sid)] for sid in pc.wait_for_steps_started)
+            armed_cancel_ms[pc.workflow_id] = max(pc.cancel_ms, max_started + pc.delay_after_started_ms)
+
+
+def _fire_due_cancels(
+    orch: Any,
+    executor: ActivityExecutor,
+    armed_cancel_ms: dict[str, float],
+    fired_cancels: set[str],
+    cancel_times: dict[str, float],
+) -> None:
+    for wid, ts in sorted(armed_cancel_ms.items(), key=lambda kv: (kv[1], kv[0])):
+        if wid in fired_cancels or ts > executor.now_ms:
+            continue
+        fired_cancels.add(wid)
+        cancel_times.setdefault(wid, executor.now_ms)
+        orch.cancel_workflow(wid)
 
 
 def _next_phase_wakeup(
     orch: Any,
-    pending_cancels: list[PlannedCancel],
-    cancel_idx: int,
+    armed_cancel_ms: dict[str, float],
+    fired_cancels: set[str],
     horizon: float,
 ) -> float | None:
     candidates: list[float] = []
     w_orch = orch.next_wakeup_ms()
     if w_orch is not None:
         candidates.append(w_orch)
-    if cancel_idx < len(pending_cancels):
-        candidates.append(pending_cancels[cancel_idx].cancel_ms)
+    pending_times = [ts for wid, ts in armed_cancel_ms.items() if wid not in fired_cancels]
+    if pending_times:
+        candidates.append(min(pending_times))
     if not candidates:
         return None
     nxt = min(candidates)
@@ -844,6 +1020,63 @@ def _submit_initial_workflows(orch: Any, schedule: WorkloadSchedule) -> tuple[se
     return accepted_cyclic_ids, submitted_non_cyclic
 
 
+def _observe_committed_steps(
+    observer_conn: sqlite3.Connection,
+    delivered_succeeded: set[tuple[str, str]],
+    cyclic_ids: frozenset[str],
+    committed_during_run: set[tuple[str, str]],
+    committed_before_finish: set[tuple[str, str]],
+) -> None:
+    rows = observer_conn.execute("SELECT workflow_id, step_id FROM steps WHERE status = 'SUCCEEDED'").fetchall()
+    for wid_raw, sid_raw in rows:
+        wid = str(wid_raw)
+        if wid in cyclic_ids:
+            continue
+        skey = (wid, str(sid_raw))
+        committed_during_run.add(skey)
+        if skey not in delivered_succeeded:
+            committed_before_finish.add(skey)
+
+
+def _measure_tick_state(
+    orch: Any,
+    store: WorkflowStore,
+    executor: _AuditingActivityExecutor,
+    *,
+    baseline_store_attrs: frozenset[str],
+    baseline_executor_attrs: frozenset[str],
+    byte_markers: tuple[tuple[str, bytes], ...],
+    prior_delivered_succeeded: frozenset[tuple[str, str]],
+) -> tuple[int, int, int, set[tuple[str, str]]]:
+    resident = _count_resident_payload_markers(
+        orch,
+        store,
+        executor,
+        baseline_store_attrs=baseline_store_attrs,
+        baseline_executor_attrs=baseline_executor_attrs,
+        byte_markers=byte_markers,
+    )
+    peak_pay = max(int(orch.in_memory_payload_count()), resident)
+    done_steps = set(executor.delivered_succeeded) - set(prior_delivered_succeeded)
+    return peak_pay, executor.peak_active_workers, executor.unreleased_idle_slots(), done_steps
+
+
+def _finalize_phase(
+    orch: Any,
+    store: WorkflowStore,
+    executor: _AuditingActivityExecutor,
+    *,
+    crashed: bool,
+    max_leaked: int,
+) -> tuple[int, int]:
+    if crashed:
+        return store.count_corrupted_rows(), max(max_leaked, executor.unreleased_idle_slots())
+    # Measure leaks BEFORE shutdown so releasing stranded slots inside shutdown() cannot hide them.
+    max_leaked = max(max_leaked, executor.leaked_worker_slots())
+    orch.shutdown()
+    return 0, max(max_leaked, executor.leaked_worker_slots())
+
+
 def _drive_phase(
     orchestrator_cls: Callable[[WorkflowStore, ActivityExecutor], Any],
     db_path: Path,
@@ -852,109 +1085,145 @@ def _drive_phase(
     is_phase2: bool,
     start_ms: float,
     cancels: tuple[PlannedCancel, ...],
-    markers: set[str],
+    byte_markers: tuple[tuple[str, bytes], ...],
     cancel_times: dict[str, float],
     prior_keys: dict[tuple[str, str], frozenset[str]] | None = None,
     prior_steps: frozenset[tuple[str, str]] | None = None,
     prior_owners: dict[str, tuple[str, str]] | None = None,
+    prior_delivered_succeeded: frozenset[tuple[str, str]] = frozenset(),
 ) -> _PhaseOutcome:
     accepted_cyclic_ids: set[str] = set()
     submitted_non_cyclic: list[str] = []
-    peak_payloads = peak_workers = max_leaked = corrupted_at_boundary = 0
-    pending_cancels = sorted(cancels, key=lambda c: c.cancel_ms)
-    cancel_idx = 0
+    peak_payloads = peak_workers = max_leaked = 0
+    waiting_cancels = [pc for pc in cancels if pc.wait_for_steps_started]
+    armed_cancel_ms: dict[str, float] = {
+        pc.workflow_id: pc.cancel_ms for pc in cancels if not pc.wait_for_steps_started
+    }
+    fired_cancels: set[str] = set()
     crashed = False
     done_steps: set[tuple[str, str]] = set()
-    first_commit_ms: dict[tuple[str, str], float] = {}
-    end_ms = start_ms
+    committed_during_run: set[tuple[str, str]] = set()
+    committed_before_finish: set[tuple[str, str]] = set()
     handlers = schedule.phase2_handlers if (is_phase2 and schedule.phase2_handlers is not None) else schedule.handlers
     horizon = start_ms + _CYCLE_FALLBACK_HORIZON_MS
+    deps_by_wf = _deps_by_non_cyclic_workflow(schedule.workflows, schedule.cyclic_workflow_ids)
 
     with WorkflowStore(db_path) as store:
-        executor = ActivityExecutor(
-            max_workers=schedule.max_workers,
-            start_ms=start_ms,
-            handlers=handlers,
-            step_lease_ttls=_step_lease_ttls(schedule),
-            prior_accepted_keys=prior_keys,
-            prior_accepted_steps=prior_steps,
-            prior_key_owners=prior_owners,
-        )
-        orch = orchestrator_cls(store, executor)
-        if not is_phase2:
-            accepted_cyclic_ids, submitted_non_cyclic = _submit_initial_workflows(orch, schedule)
-
-        for _ in range(_MAX_TICK_LIMIT):
-            while cancel_idx < len(pending_cancels) and pending_cancels[cancel_idx].cancel_ms <= executor.now_ms:
-                pc = pending_cancels[cancel_idx]
-                cancel_idx += 1
-                cancel_times.setdefault(pc.workflow_id, executor.now_ms)
-                orch.cancel_workflow(pc.workflow_id)
-            orch.step()
-            peak_payloads = max(
-                peak_payloads,
-                int(orch.in_memory_payload_count()),
-                _count_resident_payload_markers(orch, markers),
+        observer_conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+        try:
+            observer_conn.execute("PRAGMA busy_timeout=5000")
+            observer_conn.execute("PRAGMA query_only=ON")
+            executor = _AuditingActivityExecutor(
+                max_workers=schedule.max_workers,
+                start_ms=start_ms,
+                handlers=handlers,
+                step_lease_ttls=_step_lease_ttls(schedule),
+                deps_by_wf=deps_by_wf,
+                observer_conn=observer_conn,
+                prior_accepted_keys=prior_keys,
+                prior_accepted_steps=prior_steps,
+                prior_key_owners=prior_owners,
+                prior_delivered_succeeded=prior_delivered_succeeded,
             )
-            peak_workers = max(peak_workers, executor.peak_active_workers)
-            max_leaked = max(max_leaked, executor.unreleased_idle_slots())
-            _record_done_and_commits(executor, store, done_steps, first_commit_ms)
-            if (
-                not is_phase2
-                and schedule.is_crash_restart
-                and len(done_steps) >= schedule.crash_after_phase1_completed_steps
-            ):
-                crashed = True
-                break
-            if not orch.has_pending_work() and cancel_idx >= len(pending_cancels):
-                break
-            nxt = _next_phase_wakeup(orch, pending_cancels, cancel_idx, horizon)
-            if nxt is None:
-                break
-            if nxt > executor.now_ms:
-                executor.advance_to(nxt)
+            baseline_store_attrs = frozenset(vars(store))
+            baseline_executor_attrs = frozenset(vars(executor))
+            orch = orchestrator_cls(store, executor)
+            if not is_phase2:
+                accepted_cyclic_ids, submitted_non_cyclic = _submit_initial_workflows(orch, schedule)
 
-        end_ms = executor.now_ms
-        if crashed:
-            corrupted_at_boundary = store.count_corrupted_rows()
-            max_leaked = max(max_leaked, executor.unreleased_idle_slots())
-        else:
-            # Measure leaks BEFORE shutdown so releasing stranded slots inside shutdown() cannot hide them.
-            max_leaked = max(max_leaked, executor.leaked_worker_slots())
-            orch.shutdown()
-            max_leaked = max(max_leaked, executor.leaked_worker_slots())
+            for _ in range(_MAX_TICK_LIMIT):
+                _fire_due_cancels(orch, executor, armed_cancel_ms, fired_cancels, cancel_times)
+                orch.step()
+                _arm_ready_cancels(executor, waiting_cancels, armed_cancel_ms, fired_cancels)
+                _fire_due_cancels(orch, executor, armed_cancel_ms, fired_cancels, cancel_times)
+                _observe_committed_steps(
+                    observer_conn,
+                    executor.delivered_succeeded,
+                    schedule.cyclic_workflow_ids,
+                    committed_during_run,
+                    committed_before_finish,
+                )
+                tick_pay, tick_wrk, tick_leak, done_steps = _measure_tick_state(
+                    orch,
+                    store,
+                    executor,
+                    baseline_store_attrs=baseline_store_attrs,
+                    baseline_executor_attrs=baseline_executor_attrs,
+                    byte_markers=byte_markers,
+                    prior_delivered_succeeded=prior_delivered_succeeded,
+                )
+                peak_payloads, peak_workers, max_leaked = (
+                    max(peak_payloads, tick_pay),
+                    max(peak_workers, tick_wrk),
+                    max(max_leaked, tick_leak),
+                )
+                if (
+                    not is_phase2
+                    and schedule.is_crash_restart
+                    and len(done_steps) >= schedule.crash_after_phase1_completed_steps
+                ):
+                    crashed = True
+                    break
+                if not orch.has_pending_work() and not any(wid not in fired_cancels for wid in armed_cancel_ms):
+                    break
+                nxt = _next_phase_wakeup(orch, armed_cancel_ms, fired_cancels, horizon)
+                if nxt is None:
+                    break
+                if nxt > executor.now_ms:
+                    executor.advance_to(nxt)
 
-        return _PhaseOutcome(
-            accepted_cyclic_ids=accepted_cyclic_ids,
-            submitted_non_cyclic=submitted_non_cyclic,
-            done_steps=done_steps,
-            crashed=crashed,
-            end_ms=end_ms,
-            corrupted_at_boundary=corrupted_at_boundary,
-            peak_payloads=peak_payloads,
-            peak_workers=peak_workers,
-            leaked_slots=max_leaked,
-            logs=list(executor.attempt_logs()),
-            cancel_times=cancel_times,
-            first_commit_ms=first_commit_ms,
-            accepted_keys=executor.accepted_keys_snapshot(),
-            accepted_steps=executor.accepted_steps_snapshot(),
-            key_owners=executor.key_owners_snapshot(),
-        )
+            corrupted_at_boundary, max_leaked = _finalize_phase(
+                orch, store, executor, crashed=crashed, max_leaked=max_leaked
+            )
+            return _PhaseOutcome(
+                accepted_cyclic_ids=accepted_cyclic_ids,
+                submitted_non_cyclic=submitted_non_cyclic,
+                done_steps=done_steps,
+                crashed=crashed,
+                end_ms=executor.now_ms,
+                corrupted_at_boundary=corrupted_at_boundary,
+                peak_payloads=peak_payloads,
+                peak_workers=peak_workers,
+                leaked_slots=max_leaked,
+                logs=list(executor.attempt_logs()),
+                delivered_logs=list(executor.delivered_logs),
+                cancel_times=cancel_times,
+                premature_order_dispatches=set(executor.premature_order_dispatches),
+                uncommitted_parent_dispatches=list(executor.uncommitted_parent_dispatches),
+                committed_during_run=committed_during_run,
+                committed_before_finish=committed_before_finish,
+                accepted_keys=executor.accepted_keys_snapshot(),
+                accepted_steps=executor.accepted_steps_snapshot(),
+                key_owners=executor.key_owners_snapshot(),
+            )
+        finally:
+            observer_conn.close()
 
 
-def _audit_crash_boundary(db_path: Path, p1: _PhaseOutcome) -> tuple[int, set[tuple[str, str]]]:
+def _audit_crash_boundary(
+    db_path: Path,
+    p1: _PhaseOutcome,
+    expected_defs: dict[tuple[str, str], StepDefinition],
+) -> tuple[int, dict[tuple[str, str], str]]:
+    p1_delivered_outputs: dict[tuple[str, str], set[str]] = {}
+    for log in p1.delivered_logs:
+        skey = (log.workflow_id, log.step_id)
+        if log.succeeded and _matches_step_contract(log, expected_defs.get(skey)):
+            p1_delivered_outputs.setdefault(skey, set()).add(log.output_payload)
     lost = 0
-    lost_steps: set[tuple[str, str]] = set()
+    surviving_outputs: dict[tuple[str, str], str] = {}
     with WorkflowStore(db_path) as store:
         durable_wfs = {wf.workflow_id for wf in store.list_workflows()}
         lost += sum(1 for wid in p1.submitted_non_cyclic if wid not in durable_wfs)
         for wid, sid in p1.done_steps:
             rec = store.get_step(wid, sid)
-            if rec is None or rec.status != "SUCCEEDED":
+            out = store.read_payload(wid, sid, "output")
+            valid_outs = p1_delivered_outputs.get((wid, sid), set())
+            if rec is None or rec.status != "SUCCEEDED" or out is None or out not in valid_outs:
                 lost += 1
-                lost_steps.add((wid, sid))
-    return lost, lost_steps
+            else:
+                surviving_outputs[(wid, sid)] = out
+    return lost, surviving_outputs
 
 
 def _detect_accepted_cycles(
@@ -977,12 +1246,53 @@ def _detect_accepted_cycles(
     return len(detected)
 
 
+def _count_premature_dispatches(phases: list[_PhaseOutcome], committed_during_run_all: set[tuple[str, str]]) -> int:
+    total = 0
+    for phase in phases:
+        bad_invs = set(phase.premature_order_dispatches)
+        for inv_id, wid, parent_id, p_status in phase.uncommitted_parent_dispatches:
+            if p_status == "RUNNING" or (wid, parent_id) in committed_during_run_all:
+                bad_invs.add(inv_id)
+        total += len(bad_invs)
+    return total
+
+
+def _audit_p2_retention(
+    audit_store: WorkflowStore,
+    p1_surviving_outputs: dict[tuple[str, str], str],
+    p2_logs: list[ActivityAttemptLog],
+) -> int:
+    p2_reran = {
+        (log.workflow_id, log.step_id) for log in p2_logs if (log.workflow_id, log.step_id) in p1_surviving_outputs
+    }
+    lost = len(p2_reran)
+    for (wid, sid), expected_out in p1_surviving_outputs.items():
+        if (wid, sid) in p2_reran:
+            continue
+        rec = audit_store.get_step(wid, sid)
+        final_out = audit_store.read_payload(wid, sid, "output")
+        if rec is None or rec.status != "SUCCEEDED" or final_out != expected_out:
+            lost += 1
+    return lost
+
+
+def _phase2_cancels(schedule: WorkloadSchedule, resume_ms: float) -> tuple[PlannedCancel, ...]:
+    if schedule.phase2_cancel_after_resume_ms is None:
+        return ()
+    return tuple(
+        PlannedCancel(wid, resume_ms + schedule.phase2_cancel_after_resume_ms)
+        for wid in schedule.phase2_cancel_workflows
+    )
+
+
 def run_blackbox_workload(
     orchestrator_cls: Callable[[WorkflowStore, ActivityExecutor], Any],
     schedule: WorkloadSchedule,
 ) -> Run:
     """Execute one PR-08 schedule against real SQLite WAL and return ObservableTelemetry."""
     markers = _collect_payload_markers(schedule)
+    byte_markers = tuple((marker, marker.encode("utf-8")) for marker in markers)
+    expected_defs = _expected_step_defs(schedule)
     cancel_times: dict[str, float] = {}
     with tempfile.TemporaryDirectory(prefix="pr08_run_") as tmpdir:
         db_path = Path(tmpdir) / "workflow.db"
@@ -993,104 +1303,89 @@ def run_blackbox_workload(
             is_phase2=False,
             start_ms=0.0,
             cancels=schedule.cancels,
-            markers=markers,
+            byte_markers=byte_markers,
             cancel_times=cancel_times,
         )
+        phases = [p1]
         all_logs = list(p1.logs)
-        peak_payloads = p1.peak_payloads
-        peak_workers = p1.peak_workers
-        max_leaked = p1.leaked_slots
+        all_delivered_logs = list(p1.delivered_logs)
+        peak_payloads, peak_workers, max_leaked = p1.peak_payloads, p1.peak_workers, p1.leaked_slots
         corrupted = p1.corrupted_at_boundary
         lost_transitions = 0
-        crash_lost_steps: set[tuple[str, str]] = set()
-        first_commits = dict(p1.first_commit_ms)
+        p1_surviving_outputs: dict[tuple[str, str], str] = {}
+        committed_during_run_all = set(p1.committed_during_run)
+        committed_before_finish_all = set(p1.committed_before_finish)
+        p2_logs: list[ActivityAttemptLog] = []
 
         if schedule.is_crash_restart:
             if not p1.crashed:
                 lost_transitions += max(1, schedule.crash_after_phase1_completed_steps - len(p1.done_steps))
             else:
-                b_lost, crash_lost_steps = _audit_crash_boundary(db_path, p1)
+                b_lost, p1_surviving_outputs = _audit_crash_boundary(db_path, p1, expected_defs)
                 lost_transitions += b_lost
                 resume_ms = p1.end_ms + schedule.crash_resume_gap_ms
-                p2_cancels = (
-                    tuple(
-                        PlannedCancel(wid, resume_ms + schedule.phase2_cancel_after_resume_ms)
-                        for wid in schedule.phase2_cancel_workflows
-                    )
-                    if schedule.phase2_cancel_after_resume_ms is not None
-                    else ()
-                )
                 p2 = _drive_phase(
                     orchestrator_cls,
                     db_path,
                     schedule,
                     is_phase2=True,
                     start_ms=resume_ms,
-                    cancels=p2_cancels,
-                    markers=markers,
+                    cancels=_phase2_cancels(schedule, resume_ms),
+                    byte_markers=byte_markers,
                     cancel_times=cancel_times,
                     prior_keys=p1.accepted_keys,
                     prior_steps=p1.accepted_steps,
                     prior_owners=p1.key_owners,
+                    prior_delivered_succeeded=frozenset(p1_surviving_outputs),
                 )
+                phases.append(p2)
+                p2_logs = p2.logs
                 all_logs.extend(p2.logs)
+                all_delivered_logs.extend(p2.delivered_logs)
                 peak_payloads = max(peak_payloads, p2.peak_payloads)
                 peak_workers = max(peak_workers, p2.peak_workers)
                 max_leaked = max(max_leaked, p2.leaked_slots)
-                for skey, ts in p2.first_commit_ms.items():
-                    first_commits.setdefault(skey, ts)
+                committed_during_run_all.update(p2.committed_during_run)
+                committed_before_finish_all.update(p2.committed_before_finish)
 
         with WorkflowStore(db_path) as audit_store:
-            final_corrupted = audit_store.count_corrupted_rows()
-            corrupted = max(corrupted, final_corrupted)
+            corrupted = max(corrupted, audit_store.count_corrupted_rows())
             wf_map = {wf.workflow_id: wf for wf in audit_store.list_workflows()}
             if schedule.is_crash_restart and p1.crashed:
-                for wid, sid in p1.done_steps:
-                    if (wid, sid) in crash_lost_steps:
-                        continue
-                    rec = audit_store.get_step(wid, sid)
-                    if rec is None or rec.status != "SUCCEEDED":
-                        lost_transitions += 1
-            durable_parent_commit_ms = dict(first_commits)
-            for wf in wf_map.values():
-                for srec in audit_store.list_steps(wf.workflow_id):
-                    if srec.status == "SUCCEEDED":
-                        durable_parent_commit_ms.setdefault((wf.workflow_id, srec.step_id), srec.updated_ms)
-            stale_commits = sum(
-                1 for rec in audit_store.commit_audit_records() if rec.presented_token < rec.active_token_before
-            )
-            stale_commits += _audit_stale_output_overwrites(audit_store, all_logs)
+                lost_transitions += _audit_p2_retention(audit_store, p1_surviving_outputs, p2_logs)
+            stale_commits = _audit_stale_lease_steps(audit_store, all_logs)
             accepted_cyclic = _detect_accepted_cycles(schedule, p1.accepted_cyclic_ids, audit_store, all_logs)
-            completed_wfs, expected_total = _audit_completed_workflows(schedule, wf_map, audit_store, all_logs)
+            completed_wfs, expected_total = _audit_completed_workflows(
+                schedule,
+                wf_map,
+                audit_store,
+                all_logs=all_logs,
+                all_delivered_logs=all_delivered_logs,
+                committed_before_finish=committed_before_finish_all,
+            )
 
         post_cancel = sum(
             1 for log in all_logs if log.workflow_id in cancel_times and log.started_ms >= cancel_times[log.workflow_id]
         )
-
-        telemetry = ObservableTelemetry(
-            schedule_name=schedule.name,
-            is_crash_restart=schedule.is_crash_restart,
-            expected_terminal_workflows=expected_total,
-            completed_workflows=completed_wfs,
-            duplicate_unkeyed_effects=sum(1 for log in all_logs if log.duplicate_unkeyed),
-            stale_lease_completions=stale_commits,
-            premature_join_executions=_audit_premature_dependencies(
-                schedule.workflows,
-                all_logs,
-                schedule.cyclic_workflow_ids,
-                durable_parent_commit_ms,
-                crash_lost_steps,
-            ),
-            accepted_cyclic_dags=accepted_cyclic,
-            concurrent_step_lease_overlaps=sum(1 for log in all_logs if log.lease_overlapped),
-            post_cancel_step_dispatches=post_cancel,
-            stalled_workflows=expected_total - completed_wfs,
-            max_step_recovery_ms=_audit_max_recovery_ms(all_logs),
-            lost_committed_transitions=lost_transitions,
-            corrupted_state_rows=corrupted,
-            unbounded_step_retries=_audit_unbounded_retries(schedule.workflows, all_logs),
-            peak_in_memory_payloads=peak_payloads,
-            peak_active_workers=peak_workers,
-            leaked_worker_slots=max_leaked,
+        return Run(
+            telemetry=ObservableTelemetry(
+                schedule_name=schedule.name,
+                is_crash_restart=schedule.is_crash_restart,
+                expected_terminal_workflows=expected_total,
+                completed_workflows=completed_wfs,
+                duplicate_unkeyed_effects=sum(1 for log in all_logs if log.duplicate_unkeyed),
+                stale_lease_completions=stale_commits,
+                premature_join_executions=_count_premature_dispatches(phases, committed_during_run_all),
+                accepted_cyclic_dags=accepted_cyclic,
+                concurrent_step_lease_overlaps=sum(1 for log in all_logs if log.lease_overlapped),
+                post_cancel_step_dispatches=post_cancel,
+                stalled_workflows=expected_total - completed_wfs,
+                max_step_recovery_ms=_audit_max_recovery_ms(all_logs),
+                lost_committed_transitions=lost_transitions,
+                corrupted_state_rows=corrupted,
+                unbounded_step_retries=_audit_unbounded_retries(schedule.workflows, all_logs),
+                peak_in_memory_payloads=peak_payloads,
+                peak_active_workers=peak_workers,
+                leaked_worker_slots=max_leaked,
+            )
         )
-        return Run(telemetry=telemetry)

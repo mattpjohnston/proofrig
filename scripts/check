@@ -294,6 +294,7 @@ PY
     tests.test_api_and_starters.StarterArchiveContractTests \
     tests.test_eval_and_packs.PackAndEvalFastContractTests \
     tests.test_private_pack_eval \
+    tests.test_seed_salt \
     tests.test_pr01_hardening \
     tests.test_pr05_webhook_dispatcher \
     tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests \

@@ -66,6 +66,7 @@ from engine.sandbox.runtime import (
     new_submission_id,
     oci_mount_tempdir,
     resolve_effective_image,
+    validate_seed_salt,
 )
 
 PR04_GUEST_PROTOCOL = "proofrig-isolated-fix-pr04/v1"
@@ -1825,9 +1826,12 @@ class _IsolatedWorkloadDriver:
         )
 
 
-def collect_spec_observations() -> tuple[SpecObservation, ...]:
+def collect_spec_observations(
+    *,
+    seed_config: pr04_workload.ScheduleSeedConfig | None = None,
+) -> tuple[SpecObservation, ...]:
     """Run all PR-04 reference and mutant implementations on the host for Track B grading."""
-    matrix = pr04_grader.run_matrix()
+    matrix = pr04_grader.run_matrix(seed_config=seed_config)
     return tuple(
         SpecObservation(
             impl_name=impl_name,
@@ -2480,14 +2484,28 @@ def _finalize_pr04_fix_result(
     )
 
 
+def _resolve_pr04_seed_config(
+    cfg: SandboxConfig,
+    seed_config: pr04_workload.ScheduleSeedConfig | None,
+) -> pr04_workload.ScheduleSeedConfig | None:
+    validated_salt = validate_seed_salt(cfg.seed_salt)
+    if seed_config is not None:
+        return seed_config
+    if validated_salt is not None:
+        return pr04_workload.ScheduleSeedConfig(seed_salt=validated_salt)
+    return None
+
+
 def grade_pr04_fix_isolated(
     *,
     submission_source: str,
     config: SandboxConfig | None = None,
+    seed_config: pr04_workload.ScheduleSeedConfig | None = None,
 ) -> SandboxGradeResult:
     """Grade PR-04 Track A (`lease_manager.py`) strictly out-of-container across all 3 schedules."""
     cfg = config or SandboxConfig()
-    _validate_sandbox_config(cfg)
+    _validate_sandbox_config(cfg, allow_seed_salt=True)
+    effective_seed_config = _resolve_pr04_seed_config(cfg, seed_config)
     validated_source = _validate_submission_source(submission_source)
     image = resolve_effective_image(cfg)
     run_id = _validate_run_id(os.environ.get("PROOFRIG_SANDBOX_RUN_ID"))
@@ -2521,7 +2539,7 @@ def grade_pr04_fix_isolated(
         try:
             work_dir = tmp_root / "w"
             stage_isolated_pr04_fix_bundle(work_dir, submission_source=validated_source)
-            visible_sched, split_sched, part_sched = pr04_workload.schedules()
+            visible_sched, split_sched, part_sched = pr04_workload.schedules(effective_seed_config)
 
             outcomes: list[_Pr04ScheduleOutcome] = []
             for tag, sched in (("p0", visible_sched), ("p1", split_sched)):
@@ -2620,8 +2638,13 @@ class Pr04OutOfContainerFixVerifier:
         return grade_pr04_fix_isolated(submission_source=submission_source, config=config)
 
 
-def _grade_fix_provider(submission_source: str, config: SandboxConfig | None = None) -> SandboxGradeResult:
-    return grade_pr04_fix_isolated(submission_source=submission_source, config=config)
+def _grade_fix_provider(
+    submission_source: str,
+    config: SandboxConfig | None = None,
+    *,
+    seed_config: pr04_workload.ScheduleSeedConfig | None = None,
+) -> SandboxGradeResult:
+    return grade_pr04_fix_isolated(submission_source=submission_source, config=config, seed_config=seed_config)
 
 
 PRIVATE_ISOLATED_SCENARIO = PrivateIsolatedScenarioProvider(

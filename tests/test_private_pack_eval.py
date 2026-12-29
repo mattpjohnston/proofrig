@@ -261,7 +261,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 "spec_complete_fenced_lease",
                 "withheld_partition_restart",
                 ("LearnerLeaseManager", "LeaseManager"),
-                False,
+                True,
             ),
             "pr05": (
                 "spec_complete_webhook_dispatcher",

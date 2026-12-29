@@ -401,6 +401,45 @@ def _load_private_fix_selector(
     return selector_fn
 
 
+def _derive_private_seed_config(req: dict[str, Any], *, scenario: str, pkg_prefix: str) -> Any | None:
+    """Derive a private scenario seed config from `request.json`.
+
+    Host callers gate rotation eligibility (including frozen scenarios) before staging `request.json`.
+    """
+    if "seed_salt" not in req or req["seed_salt"] is None:
+        return None
+    from engine.sandbox.runtime import validate_seed_salt  # noqa: PLC0415
+
+    validated_salt = validate_seed_salt(req["seed_salt"])
+    assert validated_salt is not None
+    pack_mod = importlib.import_module(f"{pkg_prefix}pack_provider")
+    provider = getattr(pack_mod, "PRIVATE_SCENARIO_PACK", None)
+    derive_fn = getattr(provider, "derive_seed_config", None)
+    if provider is None or not callable(derive_fn):
+        raise ValueError(f"Seed salt rotation is not supported for scenario {scenario!r}.")
+    derived = derive_fn(validated_salt)
+    if derived is None:
+        raise ValueError(f"derive_seed_config returned None for scenario {scenario!r}.")
+    return derived
+
+
+def _resolve_private_fix_seed_flags(
+    scenario: str,
+    schedules_fn: Any,
+    workload_fn: Any,
+    seed_cfg: Any | None,
+) -> tuple[bool, bool]:
+    if seed_cfg is None:
+        return False, False
+    from engine.sandbox.runtime import accepts_seed_config_kwarg  # noqa: PLC0415
+
+    schedules_accepts_seed = accepts_seed_config_kwarg(schedules_fn)
+    workload_accepts_seed = accepts_seed_config_kwarg(workload_fn)
+    if not (schedules_accepts_seed or workload_accepts_seed):
+        raise ValueError(f"Scenario {scenario!r} fix workload does not support seed_config rotation.")
+    return schedules_accepts_seed, workload_accepts_seed
+
+
 def _grade_private_scenario(req: dict[str, Any], submission_kind: str, submission_path: Path) -> dict[str, Any]:
     """Grade a dynamically described scenario using host-staged module metadata from `request.json`."""
     scenario = str(req["scenario"])
@@ -420,6 +459,7 @@ def _grade_private_scenario(req: dict[str, Any], submission_kind: str, submissio
     ):
         raise ValueError(f"Invalid dynamic scenario module configuration for {scenario!r}.")
 
+    seed_cfg = _derive_private_seed_config(req, scenario=scenario, pkg_prefix=pkg_prefix)
     selector_fn: Callable[[ModuleType], type[Any]] | None = None
     if submission_kind == "fix":
         selector_fn = _load_private_fix_selector(req, scenario=scenario, pkg_prefix=pkg_prefix)
@@ -434,7 +474,14 @@ def _grade_private_scenario(req: dict[str, Any], submission_kind: str, submissio
         def safe_spec(t: Any) -> bool:
             return _require_bool_verdict(raw_spec(t))
 
-        matrix = grader_mod.run_matrix()
+        if seed_cfg is not None:
+            from engine.sandbox.runtime import accepts_seed_config_kwarg  # noqa: PLC0415
+
+            if not accepts_seed_config_kwarg(grader_mod.run_matrix):
+                raise ValueError(f"Scenario {scenario!r} spec grader does not support seed_config rotation.")
+            matrix = grader_mod.run_matrix(seed_config=seed_cfg)
+        else:
+            matrix = grader_mod.run_matrix()
         report = grader_mod.grade_spec_across_mutants(safe_spec, matrix)
         return {
             "ok": True,
@@ -451,10 +498,21 @@ def _grade_private_scenario(req: dict[str, Any], submission_kind: str, submissio
     if not isinstance(candidate_cls, type):
         raise ValueError(f"fix_class_selector for {scenario!r} returned non-class {type(candidate_cls).__name__}.")
 
+    schedules_fn = telemetry_mod.schedules
+    workload_fn = telemetry_mod.run_blackbox_workload
+    schedules_accepts_seed, workload_accepts_seed = _resolve_private_fix_seed_flags(
+        scenario, schedules_fn, workload_fn, seed_cfg
+    )
+    active_schedules = schedules_fn(seed_config=seed_cfg) if schedules_accepts_seed else schedules_fn()
+
     schedule_results: list[dict[str, Any]] = []
     all_passed = True
-    for sched in telemetry_mod.schedules():
-        run = telemetry_mod.run_blackbox_workload(candidate_cls, sched)
+    for sched in active_schedules:
+        run = (
+            workload_fn(candidate_cls, sched, seed_config=seed_cfg)
+            if workload_accepts_seed
+            else workload_fn(candidate_cls, sched)
+        )
         checks = grader_mod.invariants(run.telemetry)
         sched_ok = all(checks.values())
         all_passed = all_passed and sched_ok
@@ -500,6 +558,8 @@ def main() -> int:
         submission_kind = str(req["submission_kind"])
         submission_path = Path(str(req["submission_path"]))
 
+        if scenario in {"pr01", "pr02", "pr03"} and req.get("seed_salt") is not None:
+            raise ValueError(f"Seed salt rotation is not supported for scenario {scenario!r}.")
         if scenario == "pr01":
             result = _grade_pr01(submission_kind, submission_path)
         elif scenario == "pr02":

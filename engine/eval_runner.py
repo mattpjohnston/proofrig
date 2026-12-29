@@ -41,6 +41,7 @@ from engine.pack import (
     CONTRACT_SPEC_FILENAME,
     PACK_SCHEMA_VERSION,
     STARTER_TEST_COMMAND,
+    ScenarioPackSpec,
     get_private_pack_provider,
     get_scenario_pack_spec,
     hash_directory_tree,
@@ -76,6 +77,7 @@ from engine.sandbox.runtime import (
     _repo_engine_root,
     _validate_run_id,
     _validate_submission_source,
+    accepts_seed_config_kwarg,
     detect_runtime,
     grade_submission_in_sandbox,
     inspect_image_digest,
@@ -83,7 +85,9 @@ from engine.sandbox.runtime import (
     parse_unittest_ran_count,
     resolve_effective_image,
     run_starter_tests_in_sandbox,
+    stage_engine_module,
     stage_spec_grading_module,
+    validate_seed_salt,
 )
 
 GraderMode = Literal["sandbox", "local"]
@@ -166,6 +170,7 @@ class EvalConfig:
     transcript_dir: Path | None = None
     allow_loopback_egress_for_tests: bool = False
     allow_env_image_override: bool = True
+    seed_salt: str | None = None
 
 
 def _resolve_eval_image(config: EvalConfig) -> str:
@@ -308,6 +313,43 @@ def _validate_preflight_eval_options(config: EvalConfig) -> None:
                 )
 
 
+def _validate_local_seed_signatures(
+    scenario: IsolatedScenarioId,
+    track: SubmissionKind,
+    spec: ScenarioPackSpec,
+) -> None:
+    if track == "spec":
+        grader_mod = importlib.import_module(spec.grader_module)
+        if not accepts_seed_config_kwarg(grader_mod.run_matrix):
+            raise SandboxValidationError(f"Scenario {scenario!r} spec grader does not support seed_config rotation.")
+        return
+    telemetry_mod = importlib.import_module(spec.telemetry_module)
+    schedules_ok = accepts_seed_config_kwarg(telemetry_mod.schedules)
+    workload_ok = accepts_seed_config_kwarg(telemetry_mod.run_blackbox_workload)
+    if not (schedules_ok or workload_ok):
+        raise SandboxValidationError(f"Scenario {scenario!r} fix workload does not support seed_config rotation.")
+
+
+def _validate_seed_salt_for_eval(
+    scenario: IsolatedScenarioId,
+    *,
+    track: SubmissionKind,
+    seed_salt: str | None,
+    grader_mode: GraderMode,
+) -> str | None:
+    validated_salt = validate_seed_salt(seed_salt)
+    if validated_salt is None:
+        return None
+    from engine.sandbox.isolated_verifier import _resolve_isolated_seed_config  # noqa: PLC0415
+
+    # Gate both local and sandbox rotation on the isolated verifier's capability so
+    # scenarios without host-verified seed rotation (including frozen packs) fail closed.
+    _resolve_isolated_seed_config(scenario, track, validated_salt)
+    if grader_mode == "local":
+        _validate_local_seed_signatures(scenario, track, get_scenario_pack_spec(scenario, allow_private=True))
+    return validated_salt
+
+
 def _validate_eval_config(config: EvalConfig) -> tuple[IsolatedScenarioId, dict[str, Any] | None]:
     if config.track not in {"fix", "spec"}:
         raise SandboxValidationError(f"Unsupported track: {config.track!r}")
@@ -339,12 +381,24 @@ def _validate_eval_config(config: EvalConfig) -> tuple[IsolatedScenarioId, dict[
             raise SandboxValidationError(
                 f"--scenario {config.scenario!r} conflicts with pack scenario {pack_scenario!r}."
             )
+        _validate_seed_salt_for_eval(
+            pack_scenario,
+            track=config.track,
+            seed_salt=config.seed_salt,
+            grader_mode=config.grader_mode,
+        )
         _validate_provenance_and_output(config)
         return pack_scenario, manifest
 
     if config.scenario is None:
         raise SandboxValidationError("Either --scenario or --pack must be provided.")
     scenario = normalize_scenario_id(config.scenario, allow_private=True)
+    _validate_seed_salt_for_eval(
+        scenario,
+        track=config.track,
+        seed_salt=config.seed_salt,
+        grader_mode=config.grader_mode,
+    )
     _validate_provenance_and_output(config)
     return scenario, None
 
@@ -909,9 +963,16 @@ def _grade_submission_local(
     submission_kind: SubmissionKind,
     submission_source: str,
     timeout_sec: float,
+    seed_salt: str | None = None,
 ) -> SandboxGradeResult:
     """Execute `engine/sandbox/worker.py` in a clean local Python subprocess for public or private scenarios."""
     validated_source = _validate_submission_source(submission_source)
+    validated_salt = _validate_seed_salt_for_eval(
+        scenario,
+        track=submission_kind,
+        seed_salt=seed_salt,
+        grader_mode="local",
+    )
     engine_root = _repo_engine_root()
     spec = get_scenario_pack_spec(scenario, allow_private=True)
     grader_parts = spec.grader_module.split(".")
@@ -930,6 +991,10 @@ def _grade_submission_local(
         _copy_clean_python_tree(engine_root / "sandbox", staged_engine / "sandbox")
         _copy_clean_python_tree(engine_root / pkg_name, staged_engine / pkg_name)
         stage_spec_grading_module(engine_root, staged_engine)
+        if validated_salt is not None:
+            # Private pack_provider.py imports engine.pack, which imports engine.api.
+            stage_engine_module(engine_root, staged_engine, "pack.py")
+            stage_engine_module(engine_root, staged_engine, "api.py")
 
         sub_dir = stage_root / "submission"
         sub_dir.mkdir()
@@ -950,6 +1015,8 @@ def _grade_submission_local(
                     "fix_class_selector": provider.fix_class_selector,
                 }
             )
+        if validated_salt is not None:
+            req_payload["seed_salt"] = validated_salt
         req_file = stage_root / "request.json"
         req_file.write_text(json.dumps(req_payload), encoding="utf-8")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -1311,11 +1378,18 @@ def _grade_trial_submission(
 
     try:
         if config.grader_mode == "sandbox":
+            grade_sandbox_cfg = SandboxConfig(
+                runtime=sandbox_cfg.runtime,
+                image=sandbox_cfg.image,
+                timeout_sec=sandbox_cfg.timeout_sec,
+                allow_env_image_override=False,
+                seed_salt=config.seed_salt,
+            )
             grade_res = grade_submission_in_sandbox(
                 scenario=prov.scenario,
                 submission_kind=config.track,
                 submission_source=target_source,
-                config=sandbox_cfg,
+                config=grade_sandbox_cfg,
                 isolation_mode="out-of-container",
             )
         else:
@@ -1324,6 +1398,7 @@ def _grade_trial_submission(
                 submission_kind=config.track,
                 submission_source=target_source,
                 timeout_sec=config.grade_timeout_sec,
+                seed_salt=config.seed_salt,
             )
     except (SandboxError, SandboxValidationError, OSError, subprocess.SubprocessError) as exc:
         observed.add("H3")

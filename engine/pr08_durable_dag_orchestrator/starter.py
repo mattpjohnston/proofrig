@@ -260,20 +260,32 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
 
 
 _FORBIDDEN_IMPORT_RE = re.compile(
-    rb"(?:^|[\r\n;:])\s*(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;]*,\s*)?engine(?:\b|\.))"
+    rb"(?:^|[\s;:`'\"(\[])(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;:`'\"]+?,\s*)?engine(?:\b|\.))"
 )
+
+
+def _is_forbidden_module_name(name: object) -> bool:
+    return isinstance(name, str) and (name == "engine" or name.startswith("engine."))
 
 
 def _has_forbidden_python_import(source_text: str, rel: str) -> bool:
     tree = ast.parse(source_text, filename=rel)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(alias.name == "engine" or alias.name.startswith("engine.") for alias in node.names):
+            if any(_is_forbidden_module_name(alias.name) for alias in node.names):
                 return True
-        elif isinstance(node, ast.ImportFrom) and (
-            node.module == "engine" or (node.module is not None and node.module.startswith("engine."))
-        ):
+        elif isinstance(node, ast.ImportFrom) and _is_forbidden_module_name(node.module):
             return True
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            fn_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+            first_arg = node.args[0]
+            if (
+                fn_name in {"__import__", "import_module"}
+                and isinstance(first_arg, ast.Constant)
+                and _is_forbidden_module_name(first_arg.value)
+            ):
+                return True
     return False
 
 
@@ -298,7 +310,7 @@ def verify_zero_leakage(dest: Path) -> None:
             if entry.suffix == ".py":
                 if _has_forbidden_python_import(raw.decode("utf-8"), rel):
                     raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
-            elif _FORBIDDEN_IMPORT_RE.search(raw):
+            elif _FORBIDDEN_IMPORT_RE.search(re.sub(rb"\\\r?\n", b" ", raw)):
                 raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
     if present != EXPECTED_STARTER_FILES:
         missing = sorted(EXPECTED_STARTER_FILES - present)

@@ -610,7 +610,6 @@ class WorkflowStore:
                                 "depends_on": list(s.depends_on),
                                 "max_retries": s.max_retries,
                                 "lease_ttl_ms": float(s.lease_ttl_ms),
-                                "input_payload": s.input_payload,
                             }
                             for s in definition.steps
                         ],
@@ -625,6 +624,16 @@ class WorkflowStore:
                     payload_json=event_body,
                     created_ms=submitted_ms,
                 )
+                for step in definition.steps:
+                    if step.input_payload:
+                        self._insert_event_tx(
+                            definition.workflow_id,
+                            step.step_id,
+                            "StepInputRecorded",
+                            attempt_token=0,
+                            payload_json=json.dumps({"input_payload": step.input_payload}, separators=(",", ":")),
+                            created_ms=submitted_ms,
+                        )
             self._conn.execute("COMMIT")
         except Exception:
             if self._conn.in_transaction:
@@ -814,7 +823,8 @@ class WorkflowStore:
                     "StepFailed" if next_status == "FAILED" else "StepRetryScheduled",
                     attempt_token=active_token,
                     payload_json=json.dumps(
-                        {"error": "lease_expired", "next_ready_ms": now_val}, separators=(",", ":")
+                        {"error": "lease_expired", "next_ready_ms": now_val, "reclaimed": True},
+                        separators=(",", ":"),
                     ),
                     created_ms=now_val,
                 )
@@ -896,6 +906,16 @@ class WorkflowStore:
                 new_status=status,
                 output_payload=output_payload,
             )
+            identical_terminal_recommit = (
+                not enforce_fence
+                and cur_status in {"SUCCEEDED", "FAILED", "SKIPPED"}
+                and not terminal_mutation
+                and attempt_token >= active_token
+                and (cur_expires is None or now_val <= cur_expires)
+            )
+            if identical_terminal_recommit:
+                self._conn.execute("COMMIT")
+                return True
             if attempt_token < active_token or (
                 not enforce_fence and ((cur_expires is not None and now_val > cur_expires) or terminal_mutation)
             ):
@@ -946,9 +966,9 @@ class WorkflowStore:
                     payload_json=json.dumps(event_body, separators=(",", ":")),
                     created_ms=now_val,
                 )
-            if status == "SUCCEEDED":
+            if status == "SUCCEEDED" and cur_status != "SUCCEEDED":
                 self._promote_children_tx(workflow_id, step_id, now_val)
-            elif status == "FAILED":
+            elif status == "FAILED" and cur_status != "FAILED":
                 self._skip_descendants_tx(workflow_id, step_id, now_val)
             self._finalize_workflow_tx(workflow_id, now_val)
             self._conn.execute("COMMIT")

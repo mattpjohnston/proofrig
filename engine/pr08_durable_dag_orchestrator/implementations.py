@@ -178,6 +178,29 @@ def _update_step_sql(
         conn.close()
 
 
+def _read_event_payload_sql(db_path: str, seq: int) -> dict[str, object] | None:
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    try:
+        row = conn.execute("SELECT payload_json FROM workflow_events WHERE seq = ?", (seq,)).fetchone()
+        if row is None:
+            return None
+        parsed = json.loads(str(row[0]))
+        return parsed if isinstance(parsed, dict) else None
+    finally:
+        conn.close()
+
+
+def _delete_payload_sql(db_path: str, workflow_id: str, step_id: str, kind: str) -> None:
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    try:
+        conn.execute(
+            "DELETE FROM step_payloads WHERE workflow_id = ? AND step_id = ? AND kind = ?",
+            (workflow_id, step_id, kind),
+        )
+    finally:
+        conn.close()
+
+
 def _ensure_workflow_sql(db_path: str, wf: _ReplayWorkflowState, *, updated_ms: float) -> None:
     canceled_flag = int(wf.canceled)
     chk = _workflow_checksum(
@@ -501,6 +524,7 @@ class _ReplayStepState:
     lease_ttl_ms: float
     lease_expires_ms: float | None
     next_ready_ms: float
+    succeeded_seq: int | None = None
 
 
 @dataclass(slots=True)
@@ -512,6 +536,7 @@ class _ReplayWorkflowState:
     children: dict[str, list[str]]
     submitted_ms: float = 0.0
     canceled_ms: float | None = None
+    submitted_seq: int = 0
 
 
 class EventSourcedReplayOrchestrator:
@@ -543,7 +568,9 @@ class EventSourcedReplayOrchestrator:
             self._cache_payload(wf_id, step_id, kind, text)
         return text
 
-    def _apply_submitted_event(self, workflow_id: str, created_ms: float, body: dict[str, object]) -> None:
+    def _apply_submitted_event(
+        self, workflow_id: str, event_seq: int, created_ms: float, body: dict[str, object]
+    ) -> None:
         raw_steps = body["steps"]
         assert isinstance(raw_steps, list)
         steps_map: dict[str, _ReplayStepState] = {}
@@ -574,6 +601,7 @@ class EventSourcedReplayOrchestrator:
             steps=steps_map,
             children=children,
             submitted_ms=created_ms,
+            submitted_seq=event_seq,
         )
 
     @staticmethod
@@ -618,7 +646,6 @@ class EventSourcedReplayOrchestrator:
         attempt_token: int,
         created_ms: float,
         body: dict[str, object],
-        authoritative_outputs: dict[tuple[str, str], str],
     ) -> None:
         if event_type == "StepClaimed":
             if attempt_token != event_seq:
@@ -629,6 +656,7 @@ class EventSourcedReplayOrchestrator:
             st.latest_claim_seq = attempt_token
             st.attempts += 1
             st.lease_expires_ms = created_ms + st.lease_ttl_ms
+            st.succeeded_seq = None
             return
         # Fence every completion/retry event against the latest StepClaimed sequence and lease validity.
         if attempt_token != st.latest_claim_seq or st.status != "RUNNING":
@@ -638,9 +666,7 @@ class EventSourcedReplayOrchestrator:
                 return
             st.status = "SUCCEEDED"
             st.lease_expires_ms = None
-            raw_out = body.get("output_payload")
-            if isinstance(raw_out, str):
-                authoritative_outputs[(wf.workflow_id, st.step_id)] = raw_out
+            st.succeeded_seq = event_seq
         elif event_type == "StepFailed":
             if (
                 st.lease_expires_ms is not None
@@ -650,16 +676,23 @@ class EventSourcedReplayOrchestrator:
                 return
             st.status = "FAILED"
             st.lease_expires_ms = None
+            st.succeeded_seq = None
         elif event_type == "StepRetryScheduled":
+            is_lease_reclaim = body.get("error") == "lease_expired"
+            if st.lease_expires_ms is not None and created_ms > st.lease_expires_ms and not is_lease_reclaim:
+                return
             st.status = "READY"
             st.lease_expires_ms = None
-            raw_next = body.get("next_ready_ms")
-            st.next_ready_ms = float(raw_next) if isinstance(raw_next, (int, float)) else created_ms
+            st.succeeded_seq = None
+            if is_lease_reclaim:
+                st.next_ready_ms = created_ms
+            else:
+                raw_next = body.get("next_ready_ms")
+                st.next_ready_ms = float(raw_next) if isinstance(raw_next, (int, float)) else created_ms
         EventSourcedReplayOrchestrator._derive_workflow_progress(wf, created_ms)
 
     def _rebuild_from_log(self) -> None:
         self._state.clear()
-        authoritative_outputs: dict[tuple[str, str], str] = {}
         after_seq: int | None = None
         while True:
             batch = self.store.list_events(after_seq=after_seq, limit=256)
@@ -673,7 +706,7 @@ class EventSourcedReplayOrchestrator:
                 after_seq = ev.seq
                 body = json.loads(ev.payload_json)
                 if ev.event_type == "Submitted":
-                    self._apply_submitted_event(ev.workflow_id, ev.created_ms, body)
+                    self._apply_submitted_event(ev.workflow_id, ev.seq, ev.created_ms, body)
                     continue
                 wf = self._state.get(ev.workflow_id)
                 if wf is None:
@@ -691,13 +724,54 @@ class EventSourcedReplayOrchestrator:
                         attempt_token=ev.attempt_token,
                         created_ms=ev.created_ms,
                         body=body,
-                        authoritative_outputs=authoritative_outputs,
                     )
         for wf in self._state.values():
             self._derive_workflow_progress(wf, self.executor.now_ms)
-        self._reconcile_materialized_projection(authoritative_outputs)
+        self._reconcile_materialized_projection()
 
-    def _reconcile_materialized_projection(self, authoritative_outputs: dict[tuple[str, str], str]) -> None:
+    def _load_submitted_inputs(self, submitted_seq: int) -> dict[str, str]:
+        body = _read_event_payload_sql(str(self.store.db_path), submitted_seq)
+        if body is None:
+            return {}
+        raw_steps = body.get("steps")
+        if not isinstance(raw_steps, list):
+            return {}
+        return {
+            str(item["step_id"]): str(item["input_payload"])
+            for item in raw_steps
+            if isinstance(item, dict) and isinstance(item.get("input_payload"), str)
+        }
+
+    def _reconcile_step_payloads(
+        self,
+        db_path: str,
+        wf: _ReplayWorkflowState,
+        st: _ReplayStepState,
+        *,
+        db_step_missing: bool,
+        submitted_inputs: dict[str, str] | None,
+    ) -> dict[str, str] | None:
+        if db_step_missing or (
+            st.status in {"READY", "PENDING", "RUNNING"}
+            and self.store.read_payload(wf.workflow_id, st.step_id, "input") is None
+        ):
+            if submitted_inputs is None:
+                submitted_inputs = self._load_submitted_inputs(wf.submitted_seq)
+            expected_in = submitted_inputs.get(st.step_id, "")
+            if expected_in:
+                self.store.write_payload(wf.workflow_id, st.step_id, "input", expected_in)
+        if st.status == "SUCCEEDED" and st.succeeded_seq is not None:
+            body = _read_event_payload_sql(db_path, st.succeeded_seq)
+            expected_out = body.get("output_payload") if body is not None else None
+            if isinstance(expected_out, str):
+                stored_out = self.store.read_payload(wf.workflow_id, st.step_id, "output")
+                if stored_out != expected_out:
+                    self.store.write_payload(wf.workflow_id, st.step_id, "output", expected_out)
+        elif st.status != "SUCCEEDED" and self.store.read_payload(wf.workflow_id, st.step_id, "output") is not None:
+            _delete_payload_sql(db_path, wf.workflow_id, st.step_id, "output")
+        return submitted_inputs
+
+    def _reconcile_materialized_projection(self) -> None:
         db_path = str(self.store.db_path)
         now_ms = self.executor.now_ms
         for wf in self._state.values():
@@ -706,6 +780,7 @@ class EventSourcedReplayOrchestrator:
                 _ensure_workflow_sql(db_path, wf, updated_ms=now_ms)
             elif db_wf.status != wf.status:
                 self.store.set_workflow_status(wf.workflow_id, wf.status, updated_ms=now_ms)
+            submitted_inputs: dict[str, str] | None = None
             for st in wf.steps.values():
                 expected_pending = sum(1 for dep in st.depends_on if wf.steps[dep].status != "SUCCEEDED")
                 db_step = self.store.get_step(wf.workflow_id, st.step_id)
@@ -742,11 +817,13 @@ class EventSourcedReplayOrchestrator:
                             last_error=db_step.last_error,
                             updated_ms=db_step.updated_ms,
                         )
-                expected_out = authoritative_outputs.get((wf.workflow_id, st.step_id))
-                if st.status == "SUCCEEDED" and expected_out is not None:
-                    stored_out = self.store.read_payload(wf.workflow_id, st.step_id, "output")
-                    if stored_out != expected_out:
-                        self.store.write_payload(wf.workflow_id, st.step_id, "output", expected_out)
+                submitted_inputs = self._reconcile_step_payloads(
+                    db_path,
+                    wf,
+                    st,
+                    db_step_missing=db_step is None,
+                    submitted_inputs=submitted_inputs,
+                )
 
     def submit_workflow(self, definition: WorkflowDefinition) -> bool:
         try:

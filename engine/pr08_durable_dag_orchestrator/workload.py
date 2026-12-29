@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import hmac
@@ -483,12 +484,14 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
     tag = _seed_suffix(cfg, "cr")
     handlers: dict[str, ActivityHandler] = {
         "p1_fast": _const_handler(15.0),
+        "p1_med": _const_handler(20.0),
+        "p1_slow": _const_handler(25.0),
         "p2_work": _const_handler(25.0),
         "cxl_timeout": _const_handler(
-            900.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
+            180.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
         ),
         "p2_recover": _const_handler(
-            900.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
+            180.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
         ),
     }
     phase2_handlers: dict[str, ActivityHandler] = {
@@ -517,10 +520,10 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
                 "f1", "p1_fast", depends_on=("f0",), input_payload=_input_marker(wid, "f1"), lease_ttl_ms=400.0
             ),
             StepDefinition(
-                "f2", "p1_fast", depends_on=("f0",), input_payload=_input_marker(wid, "f2"), lease_ttl_ms=400.0
+                "f2", "p1_med", depends_on=("f0",), input_payload=_input_marker(wid, "f2"), lease_ttl_ms=400.0
             ),
             StepDefinition(
-                "f3", "p1_fast", depends_on=("f0",), input_payload=_input_marker(wid, "f3"), lease_ttl_ms=400.0
+                "f3", "p1_slow", depends_on=("f0",), input_payload=_input_marker(wid, "f3"), lease_ttl_ms=400.0
             ),
             StepDefinition(
                 "f4",
@@ -780,6 +783,18 @@ def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
         queue.extend(obj.values())
     elif isinstance(obj, Collection):
         queue.extend(obj)
+    if callable(obj):
+        if hasattr(obj, "cache_info"):
+            queue.extend(
+                ref
+                for ref in gc.get_referents(obj)
+                if not isinstance(ref, (type, types.ModuleType, types.FunctionType))
+            )
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                with contextlib.suppress(ValueError):
+                    queue.append(cell.cell_contents)
     queue.extend(_iter_object_attrs(obj))
 
 
@@ -791,9 +806,7 @@ def _collect_class_cache_roots(orch: object) -> list[object]:
         for name, val in cls.__dict__.items():
             if name.startswith("__") and name.endswith("__"):
                 continue
-            if callable(val) and hasattr(val, "cache_info"):
-                roots.extend(ref for ref in gc.get_referents(val) if isinstance(ref, (dict, list, tuple, set, deque)))
-            elif not callable(val) and not hasattr(val, "__get__"):
+            if (callable(val) and hasattr(val, "cache_info")) or (not callable(val) and not hasattr(val, "__get__")):
                 roots.append(val)
     return roots
 
@@ -1140,15 +1153,33 @@ def _finalize_phase(
     orch: Any,
     store: WorkflowStore,
     executor: _AuditingActivityExecutor,
+    observer_conn: sqlite3.Connection,
     *,
     crashed: bool,
     max_leaked: int,
+    cyclic_ids: frozenset[str],
+    prior_delivered_succeeded: frozenset[tuple[str, str]],
+    committed_during_run: set[tuple[str, str]],
+    observed_commit_ms: dict[tuple[str, str], float],
 ) -> tuple[int, int]:
     if crashed:
         return store.count_corrupted_rows(), max(max_leaked, executor.unreleased_idle_slots())
     # Measure leaks BEFORE shutdown so releasing stranded slots inside shutdown() cannot hide them.
     max_leaked = max(max_leaked, executor.leaked_worker_slots())
+    pre_shutdown_running = {
+        (str(w), str(s))
+        for w, s in observer_conn.execute("SELECT workflow_id, step_id FROM steps WHERE status = 'RUNNING'").fetchall()
+    }
     orch.shutdown()
+    for wid_raw, sid_raw in observer_conn.execute(
+        "SELECT workflow_id, step_id FROM steps WHERE status = 'SUCCEEDED'"
+    ).fetchall():
+        wid, sid = str(wid_raw), str(sid_raw)
+        skey = (wid, sid)
+        if wid in cyclic_ids or skey in prior_delivered_succeeded:
+            continue
+        if bool(committed_during_run) or skey in pre_shutdown_running:
+            observed_commit_ms.setdefault(skey, executor.now_ms)
     return 0, max(max_leaked, executor.leaked_worker_slots())
 
 
@@ -1199,19 +1230,25 @@ def _run_phase_ticks(
             max(peak_workers, tick_wrk),
             max(max_leaked, tick_leak),
         )
+        pending = orch.has_pending_work()
+        observe()
+        nxt = _next_phase_wakeup(orch, armed_cancel_ms, fired_cancels, horizon)
+        observe()
         if (
             not is_phase2
             and schedule.is_crash_restart
             and len(done_steps) >= schedule.crash_after_phase1_completed_steps
+            and (nxt is None or nxt > executor.now_ms)
+            and (
+                any(log.activity_name in {"p2_recover", "cxl_timeout"} for log in executor.attempt_logs())
+                or not pending
+                or nxt is None
+            )
         ):
             crashed = True
             break
-        pending = orch.has_pending_work()
-        observe()
         if not pending and not any(wid not in fired_cancels for wid in armed_cancel_ms):
             break
-        nxt = _next_phase_wakeup(orch, armed_cancel_ms, fired_cancels, horizon)
-        observe()
         if nxt is None:
             break
         if nxt > executor.now_ms:
@@ -1296,7 +1333,16 @@ def _drive_phase(
                 observe=_observe,
             )
             corrupted_at_boundary, max_leaked = _finalize_phase(
-                orch, store, executor, crashed=crashed, max_leaked=max_leaked
+                orch,
+                store,
+                executor,
+                observer_conn,
+                crashed=crashed,
+                max_leaked=max_leaked,
+                cyclic_ids=schedule.cyclic_workflow_ids,
+                prior_delivered_succeeded=prior_delivered_succeeded,
+                committed_during_run=committed_during_run,
+                observed_commit_ms=observed_commit_ms,
             )
             return _PhaseOutcome(
                 accepted_cyclic_ids=accepted_cyclic_ids,

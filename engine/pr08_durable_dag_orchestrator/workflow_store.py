@@ -610,6 +610,7 @@ class WorkflowStore:
                                 "depends_on": list(s.depends_on),
                                 "max_retries": s.max_retries,
                                 "lease_ttl_ms": float(s.lease_ttl_ms),
+                                "input_payload": s.input_payload,
                             }
                             for s in definition.steps
                         ],
@@ -831,6 +832,28 @@ class WorkflowStore:
                 self._conn.execute("ROLLBACK")
             raise
 
+    def _is_terminal_mutation_tx(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        cur_status: str,
+        new_status: str,
+        output_payload: str | None,
+    ) -> bool:
+        if cur_status not in {"SUCCEEDED", "FAILED", "SKIPPED"}:
+            return False
+        if new_status != cur_status:
+            return True
+        if output_payload is None:
+            return False
+        prev_row = self._conn.execute(
+            "SELECT payload_text FROM step_payloads WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+            (workflow_id, step_id),
+        ).fetchone()
+        prev_output = str(prev_row["payload_text"]) if prev_row is not None else None
+        return prev_output != output_payload
+
     def commit_step_result(
         self,
         workflow_id: str,
@@ -866,12 +889,15 @@ class WorkflowStore:
             ):
                 self._conn.execute("ROLLBACK")
                 return False
+            terminal_mutation = not enforce_fence and self._is_terminal_mutation_tx(
+                workflow_id,
+                step_id,
+                cur_status=cur_status,
+                new_status=status,
+                output_payload=output_payload,
+            )
             if attempt_token < active_token or (
-                not enforce_fence
-                and (
-                    (cur_expires is not None and now_val > cur_expires)
-                    or cur_status in {"SUCCEEDED", "FAILED", "SKIPPED"}
-                )
+                not enforce_fence and ((cur_expires is not None and now_val > cur_expires) or terminal_mutation)
             ):
                 self._conn.execute(
                     """

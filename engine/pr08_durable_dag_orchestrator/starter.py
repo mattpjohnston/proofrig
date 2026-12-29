@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -258,7 +259,22 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
 )
 
 
-_FORBIDDEN_IMPORT_RE = re.compile(rb"(?:^|[\r\n;])\s*(?:from\s+engine(?:\s|\.)|import\s+engine(?:\s|\.|,|$))")
+_FORBIDDEN_IMPORT_RE = re.compile(
+    rb"(?:^|[\r\n;:])\s*(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;]*,\s*)?engine(?:\b|\.))"
+)
+
+
+def _has_forbidden_python_import(source_text: str, rel: str) -> bool:
+    tree = ast.parse(source_text, filename=rel)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name == "engine" or alias.name.startswith("engine.") for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom) and (
+            node.module == "engine" or (node.module is not None and node.module.startswith("engine."))
+        ):
+            return True
+    return False
 
 
 def verify_zero_leakage(dest: Path) -> None:
@@ -279,7 +295,10 @@ def verify_zero_leakage(dest: Path) -> None:
             for token in FORBIDDEN_LEAKAGE_TOKENS:
                 if token.encode("utf-8") in raw:
                     raise AssertionError(f"Starter leakage guard found {token!r} in {rel}")
-            if _FORBIDDEN_IMPORT_RE.search(raw):
+            if entry.suffix == ".py":
+                if _has_forbidden_python_import(raw.decode("utf-8"), rel):
+                    raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
+            elif _FORBIDDEN_IMPORT_RE.search(raw):
                 raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
     if present != EXPECTED_STARTER_FILES:
         missing = sorted(EXPECTED_STARTER_FILES - present)

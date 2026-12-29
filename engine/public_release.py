@@ -184,7 +184,7 @@ def _render_public_readme(scenario_rows: list[tuple[ScenarioId, str, str]]) -> s
 
 This repository contains the verified open starter packs, public contracts, public JSON schemas,
 and the Research Release #1 report template. Private evaluation code, fault schedules, and
-mutant suites are excluded from this repository and its Git history.
+private defective-implementation suites are excluded from this repository and its Git history.
 
 ## Included scenarios
 
@@ -342,7 +342,7 @@ def verify_public_release_tree(root: Path) -> dict[str, Any]:
     if missing_top:
         raise SandboxValidationError(f"Public release missing required top-level entries: {missing_top}")
 
-    forbidden_tokens = all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS)
+    forbidden_tokens = all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS, include_private=True)
     actual_files = _scan_public_tree_files(root, forbidden_tokens)
     manifest = _validate_public_manifest(root, actual_files)
     _verify_git_boundary(root)
@@ -430,7 +430,10 @@ def export_public_release_repo(
         shutil.copyfile(template_src, stage / REPORT_TEMPLATE_REL_PATH)
         (stage / "README.md").write_text(_render_public_readme(scenario_rows), encoding="utf-8")
 
-        file_hashes = _scan_public_tree_files(stage, all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS))
+        file_hashes = _scan_public_tree_files(
+            stage,
+            all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS, include_private=True),
+        )
         manifest: dict[str, Any] = {
             "schema_version": PUBLIC_RELEASE_SCHEMA_VERSION,
             "split": "public-open",

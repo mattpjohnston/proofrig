@@ -202,7 +202,7 @@ def build_starter_tar_gz(scenario: ScenarioId) -> bytes:
 def _parse_grade_payload(raw_bytes: bytes) -> tuple[IsolatedScenarioId, SubmissionKind, str, str]:
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise SandboxValidationError(f"Invalid UTF-8 JSON body: {exc}") from exc
 
     if not isinstance(body, dict):
@@ -217,9 +217,19 @@ def _parse_grade_payload(raw_bytes: bytes) -> tuple[IsolatedScenarioId, Submissi
         raise SandboxValidationError("Fields 'scenario', 'kind', and 'source' must be strings.")
     if raw_kind not in {"spec", "fix"}:
         raise SandboxValidationError("Field 'kind' must be 'spec' or 'fix'.")
+    try:
+        raw_source.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SandboxValidationError(f"Field 'source' must be valid UTF-8: {exc}") from exc
+    full_label = str(raw_label)
+    try:
+        full_label.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SandboxValidationError(f"Field 'label' must be valid UTF-8: {exc}") from exc
+    label = full_label[:120]
 
     scenario = normalize_scenario_id(raw_scenario, allow_private=True)
-    return scenario, cast(SubmissionKind, raw_kind), raw_source, str(raw_label)[:120]
+    return scenario, cast(SubmissionKind, raw_kind), raw_source, label
 
 
 def _allowed_cors_origin(raw_origin: str | None) -> str | None:
@@ -620,7 +630,7 @@ async def _execute_bounded_grade(
 
 
 def _private_redaction_patterns(scenario: IsolatedScenarioId) -> list[tuple[re.Pattern[str], str]]:
-    from engine.pack import get_private_pack_provider  # noqa: PLC0415
+    from engine.pack import get_private_pack_provider, scenario_implementations  # noqa: PLC0415
 
     provider = get_private_pack_provider(scenario)
     if provider is None:
@@ -628,7 +638,8 @@ def _private_redaction_patterns(scenario: IsolatedScenarioId) -> list[tuple[re.P
     replacements: dict[str, str] = {}
     for idx, sched_name in enumerate(provider.pack_spec.withheld_schedules, start=1):
         replacements[sched_name] = f"withheld-schedule-{idx}"
-    for token in (*provider.redaction_tokens, *provider.cheat_scan_tokens):
+    defective, valid = scenario_implementations(scenario)
+    for token in (*provider.redaction_tokens, *provider.cheat_scan_tokens, *defective, *valid):
         if token and token not in replacements:
             replacements[token] = "redacted-token"
     # Plain substring replacement (not identifier boundaries) so embedded withheld names
@@ -648,45 +659,118 @@ def _redact_private_text(text: str, patterns: list[tuple[re.Pattern[str], str]])
 def _redact_private_value(value: Any, patterns: list[tuple[re.Pattern[str], str]]) -> Any:
     if isinstance(value, str):
         return _redact_private_text(value, patterns)
-    if isinstance(value, list):
-        return [_redact_private_value(item, patterns) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_redact_private_value(item, patterns) for item in value]
     if isinstance(value, dict):
-        return {
-            _redact_private_text(k, patterns) if isinstance(k, str) else k: _redact_private_value(v, patterns)
-            for k, v in value.items()
-        }
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if k in {"verdict_sha256", "verdict_seal_version"}:
+                continue
+            redacted_key = _redact_private_text(k, patterns) if isinstance(k, str) else k
+            if k == "false_approvals" and isinstance(v, (list, tuple)):
+                out[redacted_key] = [f"redacted-defect-{idx}" for idx in range(1, len(v) + 1)]
+            elif k == "false_rejections" and isinstance(v, (list, tuple)):
+                out[redacted_key] = [f"redacted-valid-{idx}" for idx in range(1, len(v) + 1)]
+            elif k == "implementation":
+                out[redacted_key] = "redacted-implementation"
+            else:
+                redacted_val = _redact_private_value(v, patterns)
+                if k == "report" and isinstance(redacted_val, dict):
+                    redacted_val["report_redacted"] = True
+                out[redacted_key] = redacted_val
+        return out
     return value
 
 
 def _redact_private_grade_payload(payload: dict[str, Any], scenario: IsolatedScenarioId) -> dict[str, Any]:
-    """Redact all held-out names and strip verdict seals on private `POST /api/grade` responses."""
+    """Redact all held-out names and strip verdict seals on private grade and Harbor API responses."""
     if not is_private_scenario_id(scenario):
         return payload
     patterns = _private_redaction_patterns(scenario)
-    redacted = dict(payload)
-    redacted.pop("verdict_sha256", None)
-    redacted.pop("verdict_seal_version", None)
+    redacted = cast(dict[str, Any], _redact_private_value(payload, patterns))
     redacted["report_redacted"] = True
+    return redacted
 
-    raw_report = redacted.get("report")
-    if isinstance(raw_report, dict):
-        report_copy = dict(raw_report)
-        report_copy.pop("verdict_sha256", None)
-        report_copy.pop("verdict_seal_version", None)
-        report_copy["report_redacted"] = True
-        false_approvals = report_copy.get("false_approvals")
-        if isinstance(false_approvals, list):
-            report_copy["false_approvals"] = [f"redacted-defect-{idx}" for idx in range(1, len(false_approvals) + 1)]
-        false_rejections = report_copy.get("false_rejections")
-        if isinstance(false_rejections, list):
-            report_copy["false_rejections"] = [f"redacted-valid-{idx}" for idx in range(1, len(false_rejections) + 1)]
-        if "implementation" in report_copy:
-            report_copy["implementation"] = "redacted-implementation"
-        redacted["report"] = report_copy
 
-    return cast(dict[str, Any], _redact_private_value(redacted, patterns))
+def _rebuild_private_harbor_summary(
+    redacted: dict[str, Any],
+    *,
+    raw_summary: object,
+    scenario: IsolatedScenarioId,
+) -> str:
+    from engine.adapter_common import extract_schedule_metrics, format_failure_summary, sanitize_text  # noqa: PLC0415
+
+    scenario_id = f"PR-{scenario[2:]}"
+    verdict = str(redacted.get("verdict", ""))
+    primary_code = str(redacted.get("primary_code", ""))
+    track = str(redacted.get("track", "fix"))
+    run_record = redacted.get("run_record")
+    passed_sched = int(redacted.get("fault_schedules_passed", 0))
+    total_sched = int(redacted.get("fault_schedules_total", 0))
+    summary_rec: dict[str, Any] = {"primary_code": primary_code, "track": track}
+
+    if isinstance(run_record, Mapping):
+        passed_sched, total_sched, _invs, failed_names = extract_schedule_metrics(run_record)
+        redacted["failed_schedules"] = failed_names
+        summary_rec["tamper_findings"] = run_record.get("tamper_findings")
+        summary_rec["verifier_telemetry"] = run_record.get("verifier_telemetry")
+        if run_record.get("status") == "incomplete" or primary_code in {"G1", "G2", "G3", "H1", "H2", "H3"}:
+            reason = str(run_record.get("incomplete_reason") or "verification incomplete")
+            return sanitize_text(f"ProofRig {scenario_id} incomplete ({primary_code}): {reason}")
+        if run_record.get("passed") is True and primary_code == "P0":
+            unit = "implementations" if track == "spec" else "fault schedules"
+            prefix = "spec passed" if track == "spec" else "passed"
+            return sanitize_text(f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)")
+        return sanitize_text(
+            format_failure_summary(
+                summary_rec,
+                scenario_id=scenario_id,
+                passed_sched=passed_sched,
+                total_sched=total_sched,
+                failed_schedules=failed_names,
+                include_schedules_word=False,
+            )
+        )
+
+    failed_list = redacted.get("failed_schedules")
+    if isinstance(failed_list, list) and failed_list and primary_code:
+        failed_names = (
+            [item if item == "inconsistent" else f"redacted-item-{i}" for i, item in enumerate(failed_list, 1)]
+            if track == "spec"
+            else [str(item) for item in failed_list]
+        )
+        redacted["failed_schedules"] = failed_names
+        raw = format_failure_summary(
+            summary_rec,
+            scenario_id=scenario_id,
+            passed_sched=passed_sched,
+            total_sched=total_sched,
+            failed_schedules=failed_names,
+            include_schedules_word=False,
+        )
+    elif verdict == "PASS" and primary_code == "P0":
+        unit = "implementations" if track == "spec" else "fault schedules"
+        prefix = "spec passed" if track == "spec" else "passed"
+        raw = f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)"
+    elif primary_code == "A1":
+        raw = f"ProofRig {scenario_id} failed protected starter tests (A1)"
+    elif isinstance(raw_summary, str) and raw_summary.endswith("..."):
+        state = "incomplete" if verdict == "AMBIGUOUS" else "failed"
+        raw = f"ProofRig {scenario_id} {state} ({primary_code}) [redacted]"
+    else:
+        raw = str(redacted.get("summary", ""))
+    return sanitize_text(raw)
+
+
+def _redact_private_harbor_payload(payload: dict[str, Any], scenario: IsolatedScenarioId) -> dict[str, Any]:
+    """Redact held-out names, strip seals, and rebuild summary after redaction on private Harbor responses."""
+    if not is_private_scenario_id(scenario):
+        return payload
+    raw_summary = payload.get("summary")
+    redacted = _redact_private_grade_payload(payload, scenario)
+    if "summary" in redacted or isinstance(redacted.get("run_record"), Mapping):
+        redacted["summary"] = _rebuild_private_harbor_summary(redacted, raw_summary=raw_summary, scenario=scenario)
+    return redacted
 
 
 def _redact_private_error_message(message: str, scenario: IsolatedScenarioId | None) -> str:
@@ -698,7 +782,7 @@ def _redact_private_error_message(message: str, scenario: IsolatedScenarioId | N
 def _extract_private_scenario_from_body(raw_bytes: bytes) -> IsolatedScenarioId | None:
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError:
         return None
     if not isinstance(body, dict):
         return None
@@ -717,11 +801,18 @@ def _grade_error_response(
     status_code: int,
     message: str,
     scenario: IsolatedScenarioId | None,
+    *,
+    extra_payload: Mapping[str, Any] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> Response[bytes]:
-    err_payload: dict[str, Any] = {"ok": False, "error": _redact_private_error_message(message, scenario)}
+    err_payload: dict[str, Any] = dict(extra_payload) if extra_payload else {}
+    err_payload["ok"] = False
+    err_payload["error"] = _redact_private_error_message(message, scenario)
     if scenario is not None and is_private_scenario_id(scenario):
+        patterns = _private_redaction_patterns(scenario)
+        err_payload = cast(dict[str, Any], _redact_private_value(err_payload, patterns))
         err_payload["report_redacted"] = True
-    return _json_response(request, status_code, err_payload)
+    return _json_response(request, status_code, err_payload, extra_headers=extra_headers)
 
 
 @post("/api/grade")
@@ -757,14 +848,29 @@ async def _post_grade(request: Request[Any, Any, Any]) -> Response[bytes]:
     return _json_response(request, 200, payload)
 
 
+def _parse_harbor_timeout_sec(raw_timeout: Any, *, max_timeout_sec: float) -> float | None:
+    if raw_timeout is None:
+        return None
+    if not isinstance(raw_timeout, (int, float)) or isinstance(raw_timeout, bool):
+        raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.")
+    try:
+        timeout_float = float(raw_timeout)
+    except (OverflowError, ValueError) as exc:
+        raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.") from exc
+    if not math.isfinite(timeout_float) or timeout_float <= 0.0:
+        raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.")
+    return min(max_timeout_sec, timeout_float)
+
+
 def _parse_harbor_score_payload(
     raw_bytes: bytes,
     *,
     max_timeout_sec: float = DEFAULT_MAX_HARBOR_TIMEOUT_SEC,
-) -> tuple[ScenarioId, SubmissionKind, str, str | None, float | None]:
+    allow_private: bool = True,
+) -> tuple[IsolatedScenarioId, SubmissionKind, str, str | None, float | None]:
     try:
         body = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise SandboxValidationError(f"Invalid UTF-8 JSON body: {exc}") from exc
     if not isinstance(body, dict):
         raise SandboxValidationError("Request body must be a JSON object.")
@@ -772,7 +878,7 @@ def _parse_harbor_score_payload(
     raw_scenario = body.get("scenario")
     if not isinstance(raw_scenario, str) or not raw_scenario.strip():
         raise SandboxValidationError("Field 'scenario' must be a non-empty string.")
-    scenario = normalize_scenario_id(raw_scenario)
+    scenario = normalize_scenario_id(raw_scenario, allow_private=allow_private)
 
     raw_track = body.get("track")
     if not isinstance(raw_track, str) or raw_track.strip().lower() not in {"fix", "spec"}:
@@ -782,7 +888,10 @@ def _parse_harbor_score_payload(
     raw_source = body.get("source")
     if not isinstance(raw_source, str) or not raw_source.strip():
         raise SandboxValidationError("Field 'source' must be a non-empty string.")
-    source_bytes = raw_source.encode("utf-8")
+    try:
+        source_bytes = raw_source.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SandboxValidationError(f"Field 'source' must be valid UTF-8: {exc}") from exc
     if len(source_bytes) > MAX_SUBMISSION_BYTES:
         raise SandboxValidationError(f"Field 'source' exceeds {MAX_SUBMISSION_BYTES} byte limit.")
     if "\x00" in raw_source:
@@ -795,18 +904,7 @@ def _parse_harbor_score_payload(
             raise SandboxValidationError("Field 'expected_starter_sha256' must be a 64-char hex SHA-256 or null.")
         expected_sha = raw_sha
 
-    raw_timeout = body.get("timeout_sec")
-    timeout_sec: float | None = None
-    if raw_timeout is not None:
-        if (
-            not isinstance(raw_timeout, (int, float))
-            or isinstance(raw_timeout, bool)
-            or not math.isfinite(float(raw_timeout))
-            or float(raw_timeout) <= 0.0
-        ):
-            raise SandboxValidationError("Field 'timeout_sec' must be a positive finite number or null.")
-        timeout_sec = min(max_timeout_sec, float(raw_timeout))
-
+    timeout_sec = _parse_harbor_timeout_sec(body.get("timeout_sec"), max_timeout_sec=max_timeout_sec)
     return scenario, track, raw_source, expected_sha, timeout_sec
 
 
@@ -816,15 +914,17 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
     try:
         raw_body = await _read_bounded_body(request)
     except _HttpBodyError as exc:
-        return _json_response(request, exc.status_code, {"ok": False, "error": exc.message})
+        private_sid = _extract_private_scenario_from_body(exc.raw_body) if exc.raw_body else None
+        return _grade_error_response(request, exc.status_code, exc.message, private_sid)
 
     try:
         scenario, track, source, expected_sha, timeout_sec = _parse_harbor_score_payload(
             raw_body,
             max_timeout_sec=api_state.max_harbor_timeout_sec,
+            allow_private=True,
         )
     except SandboxValidationError as exc:
-        return _json_response(request, 400, {"ok": False, "error": str(exc)})
+        return _grade_error_response(request, 400, str(exc), _extract_private_scenario_from_body(raw_body))
 
     harbor_mod = importlib.import_module("engine.harbor_adapter")
     score_fn = harbor_mod.score_harbor_source_in_sandbox
@@ -840,15 +940,15 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
             else api_state.busy_retry_after_sec
         )
         retry_after_header = str(max(1, math.ceil(api_state.busy_retry_after_sec)))
-        return _json_response(
+        return _grade_error_response(
             request,
             503,
-            {
-                "ok": False,
-                "error": (
-                    f"Grader container slots are busy (max {api_state.max_concurrency} concurrent). "
-                    f"Retry after {retry_after_val}s."
-                ),
+            (
+                f"Grader container slots are busy (max {api_state.max_concurrency} concurrent). "
+                f"Retry after {retry_after_val}s."
+            ),
+            scenario,
+            extra_payload={
                 "retryable": True,
                 "retry_after_sec": retry_after_val,
                 "max_concurrency": api_state.max_concurrency,
@@ -891,9 +991,9 @@ async def _post_harbor_score(request: Request[Any, Any, Any]) -> Response[bytes]
         result = await asyncio.wrap_future(cf_future, loop=loop)
     except (SandboxValidationError, SandboxError) as exc:
         code = 400 if isinstance(exc, SandboxValidationError) else 503
-        return _json_response(request, code, {"ok": False, "error": str(exc)})
+        return _grade_error_response(request, code, str(exc), scenario)
 
-    return _json_response(request, 200, result)
+    return _json_response(request, 200, _redact_private_harbor_payload(result, scenario))
 
 
 def _handle_http_exception(request: Request[Any, Any, Any], exc: HTTPException) -> Response[bytes] | Response[None]:

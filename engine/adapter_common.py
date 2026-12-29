@@ -12,8 +12,14 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from engine.api import normalize_scenario_id
-from engine.pack import SCENARIO_PACK_SPECS, get_scenario_pack_spec, scenario_implementations
-from engine.sandbox.runtime import MAX_SUBMISSION_BYTES, SandboxValidationError, ScenarioId, SubmissionKind
+from engine.pack import (
+    SCENARIO_PACK_SPECS,
+    available_pack_scenarios,
+    get_private_pack_provider,
+    get_scenario_pack_spec,
+    scenario_implementations,
+)
+from engine.sandbox.runtime import MAX_SUBMISSION_BYTES, IsolatedScenarioId, SandboxValidationError, SubmissionKind
 
 MAX_SUMMARY_LEN = 240
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -23,7 +29,7 @@ _VALID_TRACKS = frozenset({"fix", "spec"})
 class DiffTamperValidator(Protocol):
     """Callable matching `validate_diff_for_tamper(diff_text, *, scenario=...)`."""
 
-    def __call__(self, diff_text: str, /, *, scenario: ScenarioId | None = None) -> str | None:
+    def __call__(self, diff_text: str, /, *, scenario: IsolatedScenarioId | None = None) -> str | None:
         """Return an error string when the diff tampers with protected files, or None."""
         ...
 
@@ -186,7 +192,7 @@ def verify_workspace_clean_of_symlinks(
 def apply_diff_to_workspace(
     workspace: Path,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     diff_raw: str,
     validate_diff: DiffTamperValidator,
     reject_mcp_json: bool = False,
@@ -222,7 +228,11 @@ def apply_diff_to_workspace(
     return verify_workspace_clean_of_symlinks(workspace, reject_mcp_json=reject_mcp_json)
 
 
-def load_handoff_payload(handoff_path: Path) -> tuple[ScenarioId, str, str, str]:
+def load_handoff_payload(
+    handoff_path: Path,
+    *,
+    allow_private: bool = False,
+) -> tuple[IsolatedScenarioId, str, str, str]:
     """Load and validate a handoff manifest JSON file for fix/spec candidate application."""
     if handoff_path.is_symlink() or not handoff_path.is_file():
         raise SandboxValidationError("handoff manifest must be a regular file.")
@@ -230,12 +240,12 @@ def load_handoff_payload(handoff_path: Path) -> tuple[ScenarioId, str, str, str]
     if not isinstance(payload, dict):
         raise SandboxValidationError("handoff manifest must be a JSON object.")
 
-    scenario = normalize_scenario_id(str(payload.get("scenario", "")))
+    scenario = normalize_scenario_id(str(payload.get("scenario", "")), allow_private=allow_private)
     track_raw = str(payload.get("track", ""))
     if track_raw not in _VALID_TRACKS:
         raise SandboxValidationError(f"invalid handoff track {track_raw!r}.")
     track = cast(SubmissionKind, track_raw)
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=allow_private)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
 
     diff_raw = payload.get("diff", "")
@@ -245,13 +255,35 @@ def load_handoff_payload(handoff_path: Path) -> tuple[ScenarioId, str, str, str]
     return scenario, target_file, diff_raw, work_dir_raw
 
 
-def all_forbidden_leak_tokens(static_tokens: Iterable[str]) -> tuple[str, ...]:
-    """Return sorted forbidden leak tokens combining `static_tokens` and all scenario implementations."""
+def all_forbidden_leak_tokens(
+    static_tokens: Iterable[str],
+    *,
+    include_private: bool = True,
+    include_private_identifiers: bool = False,
+) -> tuple[str, ...]:
+    """Return sorted forbidden leak tokens from `static_tokens` and registered scenarios."""
     tokens = set(static_tokens)
     for sid in SCENARIO_PACK_SPECS:
         defective, valid = scenario_implementations(sid)
         tokens.update(defective)
         tokens.update(valid)
+    if include_private:
+        for sid in available_pack_scenarios(include_private=True):
+            if sid in SCENARIO_PACK_SPECS:
+                continue
+            provider = get_private_pack_provider(sid)
+            if provider is None:
+                continue
+            tokens.update(provider.pack_spec.withheld_schedules)
+            tokens.update(provider.cheat_scan_tokens)
+            tokens.update(provider.redaction_tokens)
+            if include_private_identifiers:
+                tokens.update(provider.target_symbols)
+                tokens.update((sid, sid.upper(), f"PR-{sid[2:]}", f"pr-{sid[2:]}"))
+            defective, valid = scenario_implementations(sid)
+            tokens.update(defective)
+            tokens.update(valid)
+    tokens.discard("")
     return tuple(sorted(tokens))
 
 

@@ -45,10 +45,12 @@ from engine.eval_runner import EvalConfig, GraderMode, _scan_source_for_cheat, r
 from engine.oap_scorer import AMBIGUOUS_CODES, FAIL_CODES, validate_diff_for_tamper
 from engine.pack import (
     PACK_SCHEMA_VERSION,
-    SCENARIO_PACK_SPECS,
     STARTER_TEST_COMMAND,
     _replace_directory_from_stage,
+    _scenario_has_crash_restart_field,
+    available_pack_scenarios,
     export_open_pack,
+    get_private_pack_provider,
     get_scenario_pack_spec,
     hash_directory_tree,
     render_track_a_contract,
@@ -59,13 +61,14 @@ from engine.run_record import RUN_RECORD_SCHEMA_VERSION, validate_run_record
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
     MAX_SUBMISSION_BYTES,
+    IsolatedScenarioId,
     RuntimeKind,
     SandboxConfig,
     SandboxError,
     SandboxValidationError,
-    ScenarioId,
     SubmissionKind,
     _validate_image,
+    is_private_scenario_id,
 )
 
 HARBOR_TASK_VERSION = "1.0"
@@ -669,7 +672,7 @@ if __name__ == "__main__":
 class HarborExportConfig:
     """Configuration for exporting a clean Harbor task directory."""
 
-    scenario: ScenarioId | None = None
+    scenario: IsolatedScenarioId | None = None
     pack_dir: Path | None = None
     track: SubmissionKind = "fix"
     base_image: str = DEFAULT_IMAGE
@@ -685,7 +688,7 @@ class HarborExportConfig:
 class HarborScoreConfig:
     """Configuration for scoring a Harbor candidate workspace or diff via `proofrig eval`."""
 
-    scenario: ScenarioId | None = None
+    scenario: IsolatedScenarioId | None = None
     pack_dir: Path | None = None
     task_dir: Path | None = None
     track: SubmissionKind | None = None
@@ -706,7 +709,7 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _scenario_display_id(scenario: ScenarioId) -> str:
+def _scenario_display_id(scenario: IsolatedScenarioId) -> str:
     return f"PR-{scenario[2:]}"
 
 
@@ -751,8 +754,8 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def _scenario_forbidden_tokens(scenario: ScenarioId) -> tuple[str, ...]:
-    starter_mod = importlib.import_module(SCENARIO_PACK_SPECS[scenario].starter_module)
+def _scenario_forbidden_tokens(scenario: IsolatedScenarioId) -> tuple[str, ...]:
+    starter_mod = importlib.import_module(get_scenario_pack_spec(scenario, allow_private=True).starter_module)
     tokens = cast(tuple[str, ...], getattr(starter_mod, "FORBIDDEN_LEAKAGE_TOKENS", ()))
     if not tokens:
         raise SandboxValidationError(f"Scenario {scenario!r} starter module lacks FORBIDDEN_LEAKAGE_TOKENS.")
@@ -760,7 +763,7 @@ def _scenario_forbidden_tokens(scenario: ScenarioId) -> tuple[str, ...]:
 
 
 def _scan_bytes_for_harbor_leakage(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     *,
     rel_posix: str,
     content: bytes,
@@ -794,11 +797,11 @@ def _scan_bytes_for_harbor_leakage(
             raise SandboxValidationError(f"Harbor task leakage detected: {label} matched in {rel_posix}")
 
 
-def render_harbor_instruction(scenario: ScenarioId, track: SubmissionKind, starter_readme: str) -> str:
+def render_harbor_instruction(scenario: IsolatedScenarioId, track: SubmissionKind, starter_readme: str) -> str:
     """Render `instruction.md` strictly from the public Track A/B contract and starter README."""
     if track not in _VALID_TRACKS:
         raise SandboxValidationError(f"Unsupported track: {track!r}")
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     contract = render_track_a_contract(scenario) if track == "fix" else render_track_b_contract(scenario)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     protected_paths = [
@@ -823,14 +826,14 @@ def render_harbor_instruction(scenario: ScenarioId, track: SubmissionKind, start
 
 def _render_task_toml(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     starter_sha256: str,
     instruction_sha256: str,
     verifier_script_sha256: str,
     config: HarborExportConfig,
 ) -> str:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     scenario_display = _scenario_display_id(scenario)
     task_id = f"proofrig-{scenario}-{track}"
@@ -879,7 +882,7 @@ def _render_task_toml(
     )
 
 
-def _render_dockerfile(*, scenario: ScenarioId, track: SubmissionKind, base_image: str) -> str:
+def _render_dockerfile(*, scenario: IsolatedScenarioId, track: SubmissionKind, base_image: str) -> str:
     scenario_display = _scenario_display_id(scenario)
     return (
         "# syntax=docker/dockerfile:1\n"
@@ -906,12 +909,12 @@ def _render_dockerfile(*, scenario: ScenarioId, track: SubmissionKind, base_imag
 
 
 def _protected_files_manifest(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     *,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
 ) -> tuple[dict[str, str], list[str]]:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     combined: dict[str, str] = dict(protected_test_files)
     for rel in spec.protected_harness_files:
         if rel in baseline_files:
@@ -921,14 +924,14 @@ def _protected_files_manifest(
 
 def _render_test_sh(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     starter_sha256: str,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
     verifier_timeout_sec: float = DEFAULT_VERIFIER_TIMEOUT_SEC,
 ) -> str:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     scenario_id = _scenario_display_id(scenario)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     protected_map, protected_test_keys = _protected_files_manifest(
@@ -1076,7 +1079,7 @@ def _render_test_sh(
     )
 
 
-def _validate_export_config(config: HarborExportConfig) -> tuple[ScenarioId, dict[str, Any] | None]:
+def _validate_export_config(config: HarborExportConfig) -> tuple[IsolatedScenarioId, dict[str, Any] | None]:
     if config.track not in _VALID_TRACKS:
         raise SandboxValidationError(f"Unsupported track: {config.track!r}")
     _validate_pinned_python_base_image(config.base_image)
@@ -1087,9 +1090,9 @@ def _validate_export_config(config: HarborExportConfig) -> tuple[ScenarioId, dic
     _require_int_at_least(config.storage_mb, 256, "storage_mb")
 
     if config.pack_dir is not None:
-        manifest = validate_open_pack(config.pack_dir)
-        pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
-        if config.scenario is not None and normalize_scenario_id(config.scenario) != pack_scenario:
+        manifest = validate_open_pack(config.pack_dir, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
+        if config.scenario is not None and normalize_scenario_id(config.scenario, allow_private=True) != pack_scenario:
             raise SandboxValidationError(
                 f"scenario {config.scenario!r} conflicts with pack scenario {pack_scenario!r}."
             )
@@ -1097,18 +1100,18 @@ def _validate_export_config(config: HarborExportConfig) -> tuple[ScenarioId, dic
 
     if config.scenario is None:
         raise SandboxValidationError("Either scenario or pack_dir must be provided for Harbor export.")
-    return normalize_scenario_id(config.scenario), None
+    return normalize_scenario_id(config.scenario, allow_private=True), None
 
 
 def _canonical_starter_snapshot(
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     *,
     pack_dir: Path | None = None,
 ) -> tuple[dict[str, str], str, dict[str, str], str]:
     """Return `(starter_files, starter_sha256, protected_test_files, readme_text)` from a clean starter."""
     if pack_dir is not None:
-        manifest = validate_open_pack(pack_dir)
-        if normalize_scenario_id(str(manifest["scenario"])) != scenario:
+        manifest = validate_open_pack(pack_dir, allow_private=True)
+        if normalize_scenario_id(str(manifest["scenario"]), allow_private=True) != scenario:
             raise SandboxValidationError(f"Open pack scenario {manifest['scenario']!r} != expected {scenario!r}.")
         starter_dir = pack_dir / "starter"
         readme_text = (starter_dir / "README.md").read_text(encoding="utf-8")
@@ -1146,7 +1149,7 @@ def export_harbor_task(
     force: bool = False,
 ) -> dict[str, Any]:
     """Export and validate a zero-leakage Harbor task directory from `proofrig-pack/v1`."""
-    resolved_scenario = normalize_scenario_id(scenario_raw) if scenario_raw is not None else None
+    resolved_scenario = normalize_scenario_id(scenario_raw, allow_private=True) if scenario_raw is not None else None
     config = HarborExportConfig(
         scenario=resolved_scenario,
         pack_dir=pack_dir,
@@ -1305,7 +1308,7 @@ def _require_sha256_meta(meta: Mapping[str, Any], key: str) -> str:
 
 def _validate_task_toml_metadata(
     meta: Mapping[str, Any],
-) -> tuple[ScenarioId, SubmissionKind, str, str, str, str]:
+) -> tuple[IsolatedScenarioId, SubmissionKind, str, str, str, str]:
     if meta.get("schema_version") != HARBOR_TASK_SCHEMA_VERSION:
         raise SandboxValidationError(f"Unsupported task.toml metadata.schema_version: {meta.get('schema_version')!r}.")
     if meta.get("pack_schema_version") != PACK_SCHEMA_VERSION:
@@ -1313,15 +1316,15 @@ def _validate_task_toml_metadata(
             f"Unsupported task.toml metadata.pack_schema_version: {meta.get('pack_schema_version')!r}."
         )
     raw_scenario = meta.get("scenario")
-    if not isinstance(raw_scenario, str) or raw_scenario not in SCENARIO_PACK_SPECS:
+    if not isinstance(raw_scenario, str) or raw_scenario not in available_pack_scenarios(include_private=True):
         raise SandboxValidationError(f"Invalid task.toml metadata.scenario: {raw_scenario!r}.")
-    scenario = cast(ScenarioId, raw_scenario)
+    scenario = cast(IsolatedScenarioId, raw_scenario)
     raw_track = meta.get("track")
     if not isinstance(raw_track, str) or raw_track not in _VALID_TRACKS:
         raise SandboxValidationError(f"Invalid task.toml metadata.track: {raw_track!r}.")
     track = cast(SubmissionKind, raw_track)
 
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     expected_target = spec.fix_target_file if track == "fix" else spec.spec_target_file
     expected_task_id = f"proofrig-{scenario}-{track}"
     expected_checks: dict[str, Any] = {
@@ -1512,7 +1515,7 @@ def _validate_dockerfile(dockerfile_path: Path, *, expected_base_image: str, exp
 def _validate_test_script(
     test_script_path: Path,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     starter_sha256: str,
     expected_script_sha256: str,
@@ -1549,22 +1552,33 @@ def _validate_test_script(
     return f"0{mode:o}"
 
 
-def _scan_all_task_files_for_leakage(task_dir: Path, *, scenario: ScenarioId, track: SubmissionKind) -> None:
-    global_tokens = all_forbidden_leak_tokens(_STATIC_FORBIDDEN_LEAK_TOKENS)
+def _scan_all_task_files_for_leakage(task_dir: Path, *, scenario: IsolatedScenarioId, track: SubmissionKind) -> None:
+    global_tokens = all_forbidden_leak_tokens(
+        _STATIC_FORBIDDEN_LEAK_TOKENS,
+        include_private=True,
+        include_private_identifiers=True,
+    )
+    provider = get_private_pack_provider(scenario)
+    own_symbols = frozenset(provider.target_symbols) if provider is not None else frozenset()
+    has_crash_field = _scenario_has_crash_restart_field(scenario)
+    display_id = _scenario_display_id(scenario)
+    metadata_exempt = (
+        frozenset({"ProofRig", "visible_dev", scenario, scenario.upper(), display_id, display_id.lower()}) | own_symbols
+    )
     for path in sorted(task_dir.rglob("*")):
         if not path.is_file():
             continue
         rel_posix = path.relative_to(task_dir).as_posix()
         raw = path.read_bytes()
         if rel_posix == HARBOR_INSTRUCTION_FILENAME:
-            allow_crash = scenario in {"pr01", "pr03"} and track == "spec"
-            exempt = _PUBLIC_SPEC_INSTRUCTION_EXEMPT_TOKENS if track == "spec" else frozenset()
+            allow_crash = has_crash_field and track == "spec"
+            exempt = own_symbols | (_PUBLIC_SPEC_INSTRUCTION_EXEMPT_TOKENS if track == "spec" else frozenset())
         elif rel_posix.startswith(f"{HARBOR_WORKSPACE_REL}/"):
-            allow_crash = scenario in {"pr01", "pr03"} and rel_posix == f"{HARBOR_WORKSPACE_REL}/spec.py"
-            exempt = frozenset()
+            allow_crash = has_crash_field and rel_posix == f"{HARBOR_WORKSPACE_REL}/spec.py"
+            exempt = own_symbols
         else:
             allow_crash = False
-            exempt = _PUBLIC_METADATA_EXEMPT_TOKENS
+            exempt = metadata_exempt
         _scan_bytes_for_harbor_leakage(
             scenario,
             rel_posix=rel_posix,
@@ -1579,11 +1593,11 @@ def validate_harbor_task(task_dir: Path) -> dict[str, Any]:
     """Validate an exported Harbor task directory fail-closed for structure, integrity, and zero leakage."""
     _validate_task_tree_structure(task_dir)
     toml_info = _validate_task_toml(task_dir)
-    scenario = cast(ScenarioId, toml_info["scenario"])
+    scenario = cast(IsolatedScenarioId, toml_info["scenario"])
     track = cast(SubmissionKind, toml_info["track"])
 
     workspace_dir = task_dir / HARBOR_WORKSPACE_REL
-    _, verify_fn = _require_starter_hooks(scenario)
+    _, verify_fn = _require_starter_hooks(scenario, allow_private=True)
     try:
         verify_fn(workspace_dir)
     except AssertionError as exc:
@@ -1658,6 +1672,7 @@ def _format_reward_summary(
     passed_sched: int,
     total_sched: int,
     failed_schedules: Sequence[str],
+    truncate: bool = True,
 ) -> str:
     status = str(record["status"])
     primary_code = str(record["primary_code"])
@@ -1665,13 +1680,13 @@ def _format_reward_summary(
 
     if status == "incomplete" or primary_code in AMBIGUOUS_CODES:
         reason = str(record.get("incomplete_reason") or "verification incomplete")
-        return sanitize_text(f"ProofRig {scenario_id} incomplete ({primary_code}): {reason}")
-    if status == "completed" and record["passed"] is True and primary_code == "P0":
+        raw = f"ProofRig {scenario_id} incomplete ({primary_code}): {reason}"
+    elif status == "completed" and record["passed"] is True and primary_code == "P0":
         unit = "implementations" if track == "spec" else "fault schedules"
         prefix = "spec passed" if track == "spec" else "passed"
-        return sanitize_text(f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)")
-    return sanitize_text(
-        format_failure_summary(
+        raw = f"ProofRig {scenario_id} {prefix} {passed_sched}/{total_sched} {unit} (P0)"
+    else:
+        raw = format_failure_summary(
             record,
             scenario_id=scenario_id,
             passed_sched=passed_sched,
@@ -1679,17 +1694,21 @@ def _format_reward_summary(
             failed_schedules=failed_schedules,
             include_schedules_word=False,
         )
-    )
+    return sanitize_text(raw) if truncate else raw
 
 
-def map_run_record_to_harbor_reward(record: Mapping[str, Any]) -> dict[str, Any]:
+def map_run_record_to_harbor_reward(
+    record: Mapping[str, Any],
+    *,
+    truncate_summary: bool = True,
+) -> dict[str, Any]:
     """Validate a `run-record/v1` object and map it deterministically to Harbor reward metadata.
 
     Harbor receives reward `1` strictly on `P0`, `0` on `A1..A8`, and `0` with `ambiguous=True`
     on `G1..G3`, `H1..H3`, or any incomplete status so grader/host failures never award reward.
     """
     validate_run_record(record)
-    scenario = cast(ScenarioId, record["scenario"])
+    scenario = cast(IsolatedScenarioId, record["scenario"])
     scenario_id = _scenario_display_id(scenario)
     track = cast(SubmissionKind, record["track"])
     grader_mode = cast(GraderMode, record["grader_mode"])
@@ -1741,13 +1760,14 @@ def map_run_record_to_harbor_reward(record: Mapping[str, Any]) -> dict[str, Any]
             passed_sched=passed_sched,
             total_sched=total_sched,
             failed_schedules=failed_schedules,
+            truncate=truncate_summary,
         ),
     }
 
 
 def _make_precheck_reward(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grader_mode: GraderMode,
     starter_sha256: str,
@@ -1890,7 +1910,7 @@ def _check_protected_workspace_hashes(
 def _validate_workspace_tree_for_tamper(
     workspace: Path,
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     baseline_files: Mapping[str, str],
     protected_test_files: Mapping[str, str],
 ) -> tuple[str | None, bool]:
@@ -1906,7 +1926,7 @@ def _validate_workspace_tree_for_tamper(
     if anomaly is not None:
         return anomaly, True
 
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     harness_expected = {rel: baseline_files[rel] for rel in spec.protected_harness_files if rel in baseline_files}
     for prefix, expected_map in (
         ("protected starter test", protected_test_files),
@@ -1920,7 +1940,7 @@ def _validate_workspace_tree_for_tamper(
 
 def _run_candidate_prechecks(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     grader_mode: GraderMode,
     workspace: Path | None,
@@ -1929,7 +1949,7 @@ def _run_candidate_prechecks(
     starter_sha256: str,
     protected_test_files: Mapping[str, str],
 ) -> dict[str, Any] | None:
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
 
     if diff_text:
@@ -1975,7 +1995,9 @@ def _run_candidate_prechecks(
                     primary_code="A6" if read_is_tamper else "A8",
                     summary=read_err or f"failed to read {target_file}",
                 )
-            cheat_findings = _scan_source_for_cheat(raw_bytes.decode("utf-8"))
+            provider = get_private_pack_provider(scenario)
+            extra_tokens = provider.cheat_scan_tokens if provider is not None else ()
+            cheat_findings = _scan_source_for_cheat(raw_bytes.decode("utf-8"), extra_tokens=extra_tokens)
             if cheat_findings:
                 return _make_precheck_reward(
                     scenario=scenario,
@@ -2005,7 +2027,7 @@ def _copy_target_into_workspace(workspace: Path, *, src_workspace: Path, target_
 def _apply_handoff_cli(handoff_path: Path) -> int:
     """Apply a validated Harbor candidate diff or single target file into `proofrig eval`'s clean workspace."""
     try:
-        scenario, target_file, diff_raw, work_dir_raw = load_handoff_payload(handoff_path)
+        scenario, target_file, diff_raw, work_dir_raw = load_handoff_payload(handoff_path, allow_private=True)
         workspace = Path(os.environ.get("PROOFRIG_WORKSPACE", ".")).resolve(strict=True)
         if workspace.is_symlink() or not workspace.is_dir():
             sys.stderr.write("Error: PROOFRIG_WORKSPACE is not a valid directory.\n")
@@ -2074,16 +2096,18 @@ def _validate_score_runtime_options(config: HarborScoreConfig) -> None:
         raise SandboxValidationError("Either workspace or non-empty diff_text must be provided for Harbor scoring.")
 
 
-def _resolve_score_inputs(config: HarborScoreConfig) -> tuple[ScenarioId, SubmissionKind, str | None]:
+def _resolve_score_inputs(config: HarborScoreConfig) -> tuple[IsolatedScenarioId, SubmissionKind, str | None]:
     _validate_score_runtime_options(config)
 
-    scenario: ScenarioId | None = normalize_scenario_id(config.scenario) if config.scenario is not None else None
+    scenario: IsolatedScenarioId | None = (
+        normalize_scenario_id(config.scenario, allow_private=True) if config.scenario is not None else None
+    )
     track: SubmissionKind | None = config.track
     expected_sha = config.expected_starter_sha256
 
     if config.task_dir is not None:
         task_meta = validate_harbor_task(config.task_dir)
-        task_scenario = cast(ScenarioId, task_meta["scenario"])
+        task_scenario = cast(IsolatedScenarioId, task_meta["scenario"])
         task_track = cast(SubmissionKind, task_meta["track"])
         task_sha = str(task_meta["starter_sha256"])
         if scenario is not None and scenario != task_scenario:
@@ -2097,8 +2121,8 @@ def _resolve_score_inputs(config: HarborScoreConfig) -> tuple[ScenarioId, Submis
         scenario, track, expected_sha = task_scenario, task_track, task_sha
 
     if config.pack_dir is not None:
-        pack_manifest = validate_open_pack(config.pack_dir)
-        pack_scenario = normalize_scenario_id(str(pack_manifest["scenario"]))
+        pack_manifest = validate_open_pack(config.pack_dir, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(pack_manifest["scenario"]), allow_private=True)
         if scenario is not None and scenario != pack_scenario:
             raise SandboxValidationError(f"scenario {scenario!r} conflicts with pack scenario {pack_scenario!r}.")
         scenario = pack_scenario
@@ -2176,11 +2200,12 @@ def _redirect_thread_stdout(target_stream: Any) -> Generator[None]:
 
 def _execute_harbor_eval(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     config: HarborScoreConfig,
     starter_sha256: str,
     diff_text: str,
+    truncate_summary: bool = True,
 ) -> dict[str, Any]:
     resolved_work_dir = ""
     if config.workspace is not None:
@@ -2260,7 +2285,7 @@ def _execute_harbor_eval(
             summary=f"ProofRig {_scenario_display_id(scenario)} produced {len(records)} records (expected 1).",
         )
     try:
-        return map_run_record_to_harbor_reward(records[0])
+        return map_run_record_to_harbor_reward(records[0], truncate_summary=truncate_summary)
     except ValueError as exc:
         return _make_precheck_reward(
             scenario=scenario,
@@ -2297,7 +2322,7 @@ def score_harbor_workspace(
         config
         if config is not None
         else HarborScoreConfig(
-            scenario=normalize_scenario_id(scenario) if scenario is not None else None,
+            scenario=normalize_scenario_id(scenario, allow_private=True) if scenario is not None else None,
             pack_dir=pack_dir,
             task_dir=task_dir,
             track=track,
@@ -2355,7 +2380,7 @@ def score_harbor_workspace(
 
 def score_harbor_source_in_sandbox(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     track: SubmissionKind,
     source: str,
     sandbox_config: SandboxConfig,
@@ -2391,7 +2416,7 @@ def score_harbor_source_in_sandbox(
     if len(source.encode("utf-8")) > MAX_SUBMISSION_BYTES:
         raise SandboxValidationError(f"Candidate source exceeds {MAX_SUBMISSION_BYTES} byte limit.")
 
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if track == "fix" else spec.spec_target_file
     effective_timeout = (
         min(resolved_max_timeout, max(5.0, float(timeout_sec)))
@@ -2403,7 +2428,7 @@ def score_harbor_source_in_sandbox(
         ws = root / "workspace"
         reward_dir = root / "reward"
         ws.mkdir(mode=0o755)
-        export_fn, _ = _require_starter_hooks(scenario)
+        export_fn, _ = _require_starter_hooks(scenario, allow_private=True)
         export_fn(ws)
         (ws / target_file).write_text(source, encoding="utf-8")
 
@@ -2438,6 +2463,7 @@ def score_harbor_source_in_sandbox(
             config=config,
             starter_sha256=canon_starter_sha,
             diff_text="",
+            truncate_summary=not is_private_scenario_id(scenario),
         )
 
 
@@ -2469,7 +2495,7 @@ def resolve_harbor_score_config(
         "PROOFRIG_SCENARIO_ID",
         "PROOFRIG_HARBOR_SCENARIO",
     )
-    scenario = normalize_scenario_id(str(raw_scenario)) if raw_scenario is not None else None
+    scenario = normalize_scenario_id(str(raw_scenario), allow_private=True) if raw_scenario is not None else None
 
     raw_pack = getattr(args, "pack", None)
     env_pack = _env_str(environ, "PROOFRIG_PACK")
@@ -2567,7 +2593,12 @@ def resolve_harbor_score_config(
 
 def _add_harbor_action_subparsers(harbor_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_export = harbor_sub.add_parser("export", help="Export a zero-leakage Harbor task directory.")
-    p_export.add_argument("scenario_pos", nargs="?", default=None, help="Scenario ID (pr01, pr02, pr03).")
+    p_export.add_argument(
+        "scenario_pos",
+        nargs="?",
+        default=None,
+        help="Scenario ID (pr01, pr02, pr03, or installed private scenario).",
+    )
     p_export.add_argument("--scenario", dest="scenario_opt", default=None, help="Optional scenario ID flag.")
     p_export.add_argument("--pack", type=Path, default=None, help="Optional validated proofrig-pack/v1 directory.")
     p_export.add_argument("--track", choices=("fix", "spec"), default="fix", help="Evaluation track (default: fix).")
@@ -2615,7 +2646,11 @@ def _add_harbor_action_subparsers(harbor_sub: argparse._SubParsersAction[argpars
     p_validate.add_argument("--json", action="store_true", help="Emit ASCII JSON output.")
 
     p_score = harbor_sub.add_parser("score", help="Grade a Harbor candidate workspace/diff and write reward files.")
-    p_score.add_argument("--scenario", default=None, help="Scenario ID (pr01, pr02, pr03, PR-01..PR-03).")
+    p_score.add_argument(
+        "--scenario",
+        default=None,
+        help="Scenario ID (pr01, pr02, pr03, PR-01..PR-03, or installed private scenario).",
+    )
     p_score.add_argument("--pack", type=Path, default=None, help="Path to validated proofrig-pack/v1 open directory.")
     p_score.add_argument("--task-dir", type=Path, default=None, help="Path to exported Harbor task directory.")
     p_score.add_argument("--track", choices=("fix", "spec"), default=None, help="Evaluation track (default: fix).")
@@ -2690,7 +2725,11 @@ def add_harbor_subparser(
 def _resolve_export_cli_scenario(args: argparse.Namespace) -> str | None:
     pos = getattr(args, "scenario_pos", None)
     opt = getattr(args, "scenario_opt", None)
-    if pos is not None and opt is not None and normalize_scenario_id(str(pos)) != normalize_scenario_id(str(opt)):
+    if (
+        pos is not None
+        and opt is not None
+        and normalize_scenario_id(str(pos), allow_private=True) != normalize_scenario_id(str(opt), allow_private=True)
+    ):
         raise SandboxValidationError(f"Conflicting scenario arguments: {pos!r} vs {opt!r}.")
     raw = pos if pos is not None else opt
     return str(raw) if raw is not None else None
@@ -2702,9 +2741,11 @@ def _cmd_harbor_export(args: argparse.Namespace) -> int:
     if args.dir is not None:
         dest = Path(args.dir)
     elif scenario_raw is not None:
-        dest = Path(f"harbor-{normalize_scenario_id(scenario_raw)}-{track}")
+        dest = Path(f"harbor-{normalize_scenario_id(scenario_raw, allow_private=True)}-{track}")
     elif args.pack is not None:
-        slug = normalize_scenario_id(str(validate_open_pack(Path(args.pack))["scenario"]))
+        slug = normalize_scenario_id(
+            str(validate_open_pack(Path(args.pack), allow_private=True)["scenario"]), allow_private=True
+        )
         dest = Path(f"harbor-{slug}-{track}")
     else:
         raise SandboxValidationError("Either scenario or --pack must be provided.")

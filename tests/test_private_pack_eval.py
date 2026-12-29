@@ -566,18 +566,66 @@ class PrivatePackEvalTests(unittest.TestCase):
             assert report["implementation"] == "redacted-implementation"
             mock_grade.assert_called_once()
 
-            harbor_resp = client.post(
-                "/api/harbor-score",
-                json={"scenario": "pr04", "track": "spec", "source": "def check(t):\n    return True\n"},
-            )
-            assert harbor_resp.status_code == 400
-            assert harbor_resp.json()["ok"] is False
-            assert "Unknown scenario" in harbor_resp.json()["error"]
+            self._assert_harbor_score_private_vs_unknown(client)
 
         for sid in ("pr04", "pr05", "pr06"):
             formatted = cli_mod._format_schedule_telemetry(sid, {"schedule_name": "visible_dev"})
             assert formatted
             assert "schedule_name" not in formatted
+
+    def _assert_harbor_score_private_vs_unknown(self, client: Any) -> None:
+        fake_harbor_result = {
+            "schema_version": "proofrig-harbor-reward/v1",
+            "run_record_schema_version": "run-record/v1",
+            "reward": 0,
+            "verdict": "FAIL",
+            "ambiguous": False,
+            "scenario": "pr04",
+            "scenario_id": "PR-04",
+            "track": "spec",
+            "primary_code": "A5a",
+            "secondary_codes": [],
+            "run_id": "fake-harbor-pr04",
+            "isolation": "network=none,pull=never",
+            "starter_sha256": "a" * 64,
+            "oci_image_digest": "",
+            "fault_schedules_passed": 8,
+            "fault_schedules_total": 12,
+            "invariants_failed": 1,
+            "failed_schedules": ["M1_client_side_fence_check_only"],
+            "summary": "failed withheld_pause_split_brain M1_client_side_fence_check_only",
+            "verdict_sha256": "c" * 64,
+            "verdict_seal_version": "proofrig-verdict-seal/v1",
+        }
+        harbor_mod = types.SimpleNamespace(score_harbor_source_in_sandbox=lambda **_kw: fake_harbor_result)
+        real_import = api_mod.importlib.import_module
+        with mock.patch.object(
+            api_mod.importlib,
+            "import_module",
+            side_effect=lambda name, package=None: (
+                harbor_mod if name == "engine.harbor_adapter" else real_import(name, package)
+            ),
+        ):
+            harbor_resp = client.post(
+                "/api/harbor-score",
+                json={"scenario": "pr04", "track": "spec", "source": "def check(t):\n    return True\n"},
+            )
+        assert harbor_resp.status_code == 200
+        harbor_body = harbor_resp.json()
+        assert harbor_body["report_redacted"] is True
+        assert "verdict_sha256" not in harbor_body
+        assert "verdict_seal_version" not in harbor_body
+        assert "withheld_pause_split_brain" not in harbor_resp.text
+        assert "M1_client_side_fence_check_only" not in harbor_resp.text
+
+        unknown_harbor_resp = client.post(
+            "/api/harbor-score",
+            json={"scenario": "pr99", "track": "spec", "source": "def check(t):\n    return True\n"},
+        )
+        assert unknown_harbor_resp.status_code == 400
+        assert unknown_harbor_resp.json()["ok"] is False
+        assert "Unknown scenario" in unknown_harbor_resp.json()["error"]
+        assert "report_redacted" not in unknown_harbor_resp.json()
 
     def test_api_private_fix_redaction_and_error_sanitization(self) -> None:
         app = api_mod.create_app(sandbox_config=SandboxConfig(image="python:3.14-slim"))

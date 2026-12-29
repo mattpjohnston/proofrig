@@ -7,11 +7,13 @@ import functools
 import gc
 import hashlib
 import hmac
+import inspect
 import itertools
 import sqlite3
 import sys
 import tempfile
 import types
+import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -807,9 +809,14 @@ class _AuditingActivityExecutor(ActivityExecutor):
 
 def _iter_object_attrs(obj: object, *, skip_names: frozenset[str] = frozenset()) -> list[object]:
     values: list[object] = []
-    raw_dict = getattr(obj, "__dict__", None)
-    if isinstance(raw_dict, dict):
-        for attr_name, val in raw_dict.items():
+    raw_dict: object = None
+    with contextlib.suppress(Exception):
+        raw_dict = object.__getattribute__(obj, "__dict__")
+    if raw_dict is None and issubclass(type(obj), weakref.ProxyTypes):
+        with contextlib.suppress(Exception):
+            raw_dict = getattr(obj, "__dict__", None)
+    if issubclass(type(raw_dict), dict) and isinstance(raw_dict, dict):
+        for attr_name, val in dict.items(raw_dict):
             if attr_name not in skip_names:
                 values.append(val)
     for cls in type(obj).__mro__:
@@ -823,8 +830,8 @@ def _iter_object_attrs(obj: object, *, skip_names: frozenset[str] = frozenset())
             resolved = (
                 f"_{cls.__name__.lstrip('_')}{slot}" if slot.startswith("__") and not slot.endswith("__") else slot
             )
-            if hasattr(obj, resolved):
-                values.append(getattr(obj, resolved))
+            with contextlib.suppress(Exception):
+                values.append(object.__getattribute__(obj, resolved))
     return values
 
 
@@ -880,6 +887,8 @@ _HOST_AND_STDLIB_PREFIXES = (
     "hmac",
     "itertools",
     "contextlib",
+    "inspect",
+    "unittest",
     "tempfile",
     "sys",
     "os",
@@ -897,64 +906,82 @@ def _is_user_module(mod_name: str | None) -> bool:
 
 
 def _enqueue_callable_refs(fn: object, queue: deque[object]) -> None:
+    if not (issubclass(type(fn), types.FunctionType) and isinstance(fn, types.FunctionType)):
+        return
     with contextlib.suppress(Exception):
-        closure = getattr(fn, "__closure__", None)
-        if isinstance(closure, tuple):
+        closure = fn.__closure__
+        if closure:
             for cell in closure:
-                if isinstance(cell, types.CellType):
-                    with contextlib.suppress(ValueError):
-                        queue.append(cell.cell_contents)
+                with contextlib.suppress(ValueError):
+                    queue.append(cell.cell_contents)
     with contextlib.suppress(Exception):
-        defaults = getattr(fn, "__defaults__", None)
-        if isinstance(defaults, tuple):
-            queue.extend(defaults)
+        defaults = fn.__defaults__
+        if issubclass(type(defaults), tuple) and isinstance(defaults, tuple):
+            queue.extend(tuple.__iter__(defaults))
     with contextlib.suppress(Exception):
-        kwdefaults = getattr(fn, "__kwdefaults__", None)
-        if isinstance(kwdefaults, dict):
+        kwdefaults = fn.__kwdefaults__
+        if issubclass(type(kwdefaults), dict) and isinstance(kwdefaults, dict):
             queue.extend(dict.values(kwdefaults))
     with contextlib.suppress(Exception):
-        fn_dict = getattr(fn, "__dict__", None)
-        if isinstance(fn_dict, dict) and fn_dict:
+        fn_dict = fn.__dict__
+        if issubclass(type(fn_dict), dict) and isinstance(fn_dict, dict) and fn_dict:
             queue.extend(dict.values(fn_dict))
 
 
+def _enqueue_builtin_container(obj: object, obj_type: type, queue: deque[object]) -> bool:
+    if issubclass(obj_type, dict) and isinstance(obj, dict):
+        queue.extend(dict.keys(obj))
+        queue.extend(dict.values(obj))
+    elif issubclass(obj_type, list) and isinstance(obj, list):
+        queue.extend(list.__iter__(obj))
+    elif issubclass(obj_type, set) and isinstance(obj, set):
+        queue.extend(set.__iter__(obj))
+    elif issubclass(obj_type, frozenset) and isinstance(obj, frozenset):
+        queue.extend(frozenset.__iter__(obj))
+    elif issubclass(obj_type, tuple) and isinstance(obj, tuple):
+        queue.extend(tuple.__iter__(obj))
+    elif issubclass(obj_type, deque) and isinstance(obj, deque):
+        queue.extend(deque.__iter__(obj))
+    else:
+        return False
+    return True
+
+
+def _is_unittest_mock(obj_type: type) -> bool:
+    mock_mod = sys.modules.get("unittest.mock")
+    base = getattr(mock_mod, "NonCallableMock", None) if mock_mod is not None else None
+    return isinstance(base, type) and issubclass(obj_type, base)
+
+
 def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
-    if isinstance(obj, functools.partial):
+    obj_type = type(obj)
+    if issubclass(obj_type, functools.partial) and isinstance(obj, functools.partial):
         queue.append(obj.func)
         queue.extend(obj.args)
         if obj.keywords:
             queue.extend(obj.keywords.values())
-    elif isinstance(obj, types.MethodType):
+    elif issubclass(obj_type, types.MethodType) and isinstance(obj, types.MethodType):
         queue.append(obj.__self__)
         queue.append(obj.__func__)
-    elif isinstance(obj, dict):
-        queue.extend(dict.keys(obj))
-        queue.extend(dict.values(obj))
-    elif isinstance(obj, list):
-        queue.extend(list.__iter__(obj))
-    elif isinstance(obj, set):
-        queue.extend(set.__iter__(obj))
-    elif isinstance(obj, tuple):
-        queue.extend(tuple.__iter__(obj))
-    elif isinstance(obj, Mapping):
+    elif not _enqueue_builtin_container(obj, obj_type, queue) and not _is_unittest_mock(obj_type):
         with contextlib.suppress(Exception):
-            queue.extend(obj.keys())
-            queue.extend(obj.values())
-    elif isinstance(obj, Collection):
-        with contextlib.suppress(Exception):
-            queue.extend(obj)
-    if callable(obj):
-        with contextlib.suppress(Exception):
-            if hasattr(obj, "cache_info"):
+            if isinstance(obj, Mapping):
+                queue.extend(obj.keys())
+                queue.extend(obj.values())
+            elif isinstance(obj, Collection):
+                queue.extend(obj)
+    with contextlib.suppress(Exception):
+        if callable(obj):
+            if inspect.getattr_static(obj, "cache_info", None) is not None:
                 queue.extend(
                     ref
                     for ref in gc.get_referents(obj)
-                    if not isinstance(ref, (type, types.ModuleType, types.FunctionType))
+                    if not issubclass(type(ref), (type, types.ModuleType, types.FunctionType))
                 )
-                wrapped = getattr(obj, "__wrapped__", None)
+                wrapped = inspect.getattr_static(obj, "__wrapped__", None)
                 if wrapped is not None:
                     queue.append(wrapped)
-        _enqueue_callable_refs(obj, queue)
+            _enqueue_callable_refs(obj, queue)
     queue.extend(_iter_object_attrs(obj))
 
 
@@ -976,14 +1003,15 @@ def _scan_module_cache_roots(mod_name: str, seen_types: set[type], seen_modules:
         return []
     roots: list[object] = []
     for val in list(vars(mod).values()):
-        if isinstance(val, (dict, list, set, deque, tuple, types.SimpleNamespace, types.MethodType)):
-            roots.append(val)
-        elif isinstance(val, types.ModuleType):
+        val_type = type(val)
+        if issubclass(val_type, types.ModuleType):
             continue
-        elif isinstance(val, type):
+        if issubclass(val_type, (dict, list, set, frozenset, deque, tuple, types.SimpleNamespace, types.MethodType)):
+            roots.append(val)
+        elif issubclass(val_type, type) and isinstance(val, type):
             if val.__module__ == mod_name and _is_user_module(val.__module__):
                 roots.extend(_collect_type_cache_roots(val, seen_types, seen_modules))
-        elif isinstance(val, types.FunctionType):
+        elif issubclass(val_type, types.FunctionType) and isinstance(val, types.FunctionType):
             if val.__module__ == mod_name and (
                 getattr(val, "__closure__", None)
                 or getattr(val, "__defaults__", None)
@@ -992,17 +1020,17 @@ def _scan_module_cache_roots(mod_name: str, seen_types: set[type], seen_modules:
             ):
                 roots.append(val)
         else:
-            has_cache_info = False
+            is_root = False
             with contextlib.suppress(Exception):
-                has_cache_info = hasattr(val, "cache_info")
-            if (
-                (
-                    isinstance(val, (functools.partial, Mapping, Collection))
-                    and not isinstance(val, (str, bytes, bytearray, memoryview, range))
+                is_root = (
+                    (
+                        isinstance(val, (functools.partial, Mapping, Collection))
+                        and not isinstance(val, (str, bytes, bytearray, memoryview, range))
+                    )
+                    or inspect.getattr_static(val, "cache_info", None) is not None
+                    or _is_user_module(val_type.__module__)
                 )
-                or has_cache_info
-                or _is_user_module(type(val).__module__)
-            ):
+            if is_root:
                 roots.append(val)
     return roots
 
@@ -1069,7 +1097,10 @@ def _count_resident_payload_markers(
     skip_types = (bool, int, float, complex, type, types.ModuleType)
     while queue:
         obj = queue.popleft()
-        if obj is None or isinstance(obj, skip_types):
+        if obj is None:
+            continue
+        obj_cls = type(obj)
+        if issubclass(obj_cls, skip_types):
             continue
         obj_id = id(obj)
         if obj_id in host_ids or obj_id in seen:
@@ -1078,9 +1109,11 @@ def _count_resident_payload_markers(
             # Fail closed when an object graph exceeds the walk cap.
             return max(len(found), len(byte_markers), 65)
         seen.add(obj_id)
-        if _match_object_markers(obj, byte_markers, found):
+        matched = False
+        with contextlib.suppress(Exception):
+            matched = _match_object_markers(obj, byte_markers, found)
+        if matched:
             continue
-        obj_cls = type(obj)
         if obj_cls not in seen_types and _is_user_module(obj_cls.__module__):
             queue.extend(_collect_type_cache_roots(obj_cls, seen_types, seen_modules))
         _enqueue_object_children(obj, queue)
@@ -1405,6 +1438,14 @@ def _drop_step_transition_audit(db_path: Path) -> None:
         conn.close()
 
 
+@dataclass(slots=True)
+class _TrackedLease:
+    token: int
+    expires_ms: float
+    ready_ms: float
+    claim_ms: float
+
+
 def _install_step_transition_audit(db_path: Path) -> None:
     # Drop on a separate admin connection so leftover state fails loudly instead of being reused.
     _drop_step_transition_audit(db_path)
@@ -1426,6 +1467,7 @@ def _install_step_transition_audit(db_path: Path) -> None:
                 new_expires REAL,
                 old_ready REAL,
                 new_ready REAL NOT NULL,
+                old_updated REAL,
                 new_updated REAL NOT NULL
             );
             CREATE TRIGGER _pr08_trg_steps_upd
@@ -1434,11 +1476,11 @@ def _install_step_transition_audit(db_path: Path) -> None:
                 INSERT INTO _pr08_step_transitions (
                     op, workflow_id, step_id, old_status, new_status,
                     old_token, new_token, old_expires, new_expires,
-                    old_ready, new_ready, new_updated
+                    old_ready, new_ready, old_updated, new_updated
                 ) VALUES (
                     'UPD', NEW.workflow_id, NEW.step_id, OLD.status, NEW.status,
                     OLD.attempt_token, NEW.attempt_token, OLD.lease_expires_ms, NEW.lease_expires_ms,
-                    OLD.next_ready_ms, NEW.next_ready_ms, NEW.updated_ms
+                    OLD.next_ready_ms, NEW.next_ready_ms, OLD.updated_ms, NEW.updated_ms
                 );
             END;
             CREATE TRIGGER _pr08_trg_steps_ins
@@ -1447,11 +1489,11 @@ def _install_step_transition_audit(db_path: Path) -> None:
                 INSERT INTO _pr08_step_transitions (
                     op, workflow_id, step_id, old_status, new_status,
                     old_token, new_token, old_expires, new_expires,
-                    old_ready, new_ready, new_updated
+                    old_ready, new_ready, old_updated, new_updated
                 ) VALUES (
                     'INS', NEW.workflow_id, NEW.step_id, NULL, NEW.status,
                     NULL, NEW.attempt_token, NULL, NEW.lease_expires_ms,
-                    NULL, NEW.next_ready_ms, NEW.updated_ms
+                    NULL, NEW.next_ready_ms, NULL, NEW.updated_ms
                 );
             END;
             """
@@ -1463,17 +1505,22 @@ def _install_step_transition_audit(db_path: Path) -> None:
 def _seed_known_leases(
     observer_conn: sqlite3.Connection,
     cyclic_ids: frozenset[str],
-) -> dict[tuple[str, str], tuple[int, float, float]]:
-    leases: dict[tuple[str, str], tuple[int, float, float]] = {}
+) -> dict[tuple[str, str], _TrackedLease]:
+    leases: dict[tuple[str, str], _TrackedLease] = {}
     rows = observer_conn.execute(
-        "SELECT workflow_id, step_id, attempt_token, lease_expires_ms, next_ready_ms "
+        "SELECT workflow_id, step_id, attempt_token, lease_expires_ms, next_ready_ms, updated_ms "
         "FROM steps WHERE status = 'RUNNING' AND lease_expires_ms IS NOT NULL"
     ).fetchall()
-    for wid_raw, sid_raw, tok_raw, exp_raw, ready_raw in rows:
+    for wid_raw, sid_raw, tok_raw, exp_raw, ready_raw, upd_raw in rows:
         wid = str(wid_raw)
         if wid in cyclic_ids:
             continue
-        leases[(wid, str(sid_raw))] = (int(tok_raw), float(exp_raw), float(ready_raw))
+        leases[(wid, str(sid_raw))] = _TrackedLease(
+            token=int(tok_raw),
+            expires_ms=float(exp_raw),
+            ready_ms=float(ready_raw),
+            claim_ms=float(upd_raw),
+        )
     return leases
 
 
@@ -1483,60 +1530,87 @@ def _observe_step_transitions(
     *,
     now_ms: float,
     transition_cursor: list[int],
-    known_leases: dict[tuple[str, str], tuple[int, float, float]],
+    known_leases: dict[tuple[str, str], _TrackedLease],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
     rows = observer_conn.execute(
-        "SELECT id, workflow_id, step_id, old_status, new_status, "
-        "old_token, new_token, old_expires, new_expires, old_ready, new_ready, new_updated "
+        "SELECT id, op, workflow_id, step_id, old_status, new_status, "
+        "old_token, new_token, old_expires, new_expires, old_ready, new_ready, old_updated, new_updated "
         "FROM _pr08_step_transitions WHERE id > ? ORDER BY id",
         (transition_cursor[0],),
     ).fetchall()
     for row in rows:
         transition_cursor[0] = int(row[0])
-        wid = str(row[1])
+        op = str(row[1])
+        wid = str(row[2])
         if wid in cyclic_ids:
             continue
-        skey = (wid, str(row[2]))
-        old_status = str(row[3]) if row[3] is not None else None
-        new_status = str(row[4])
-        old_token_raw = row[5]
-        new_token = int(row[6])
-        old_expires_raw = row[7]
-        new_expires_raw = row[8]
-        old_ready_raw = row[9]
-        new_ready = float(row[10])
-        new_updated = float(row[11])
+        skey = (wid, str(row[3]))
+        old_status = str(row[4]) if row[4] is not None else None
+        new_status = str(row[5])
+        old_token_raw = row[6]
+        new_token = int(row[7])
+        old_expires_raw = row[8]
+        new_expires_raw = row[9]
+        old_ready_raw = row[10]
+        new_ready = float(row[11])
+        old_updated_raw = row[12]
+        new_updated = float(row[13])
+        # Keep the active attempt baseline instead of replacing it from OLD.* on split SQL updates.
+        eff = known_leases.get(skey)
         if (
-            old_status == "RUNNING"
+            eff is None
+            and old_status == "RUNNING"
             and old_expires_raw is not None
             and old_token_raw is not None
             and old_ready_raw is not None
         ):
-            eff_lease: tuple[int, float, float] | None = (
-                int(old_token_raw),
-                float(old_expires_raw),
-                float(old_ready_raw),
+            eff = _TrackedLease(
+                token=int(old_token_raw),
+                expires_ms=float(old_expires_raw),
+                ready_ms=float(old_ready_raw),
+                claim_ms=float(old_updated_raw) if old_updated_raw is not None else now_ms,
             )
-        else:
-            eff_lease = known_leases.get(skey)
-        if eff_lease is not None:
-            eff_tok, eff_exp, eff_ready = eff_lease
-            if now_ms > eff_exp:
-                backdated_updated = new_updated <= eff_exp or new_updated < now_ms
-                backdated_ready = (new_ready != eff_ready) and (new_ready < eff_exp)
-                if (
+            known_leases[skey] = eff
+        flagged = False
+        if eff is not None:
+            pre_claim_backdated = (
+                new_status in {"READY", "FAILED", "SUCCEEDED", "RUNNING"} and new_updated < eff.claim_ms
+            ) or (new_status == "READY" and new_ready != eff.ready_ms and new_ready < eff.claim_ms)
+            post_expiry_stale = False
+            if now_ms > eff.expires_ms:
+                backdated_updated = new_updated <= eff.expires_ms or new_updated < now_ms
+                backdated_ready = (new_ready != eff.ready_ms) and (new_ready < eff.expires_ms)
+                same_tok_running_bad = (
+                    new_status == "RUNNING"
+                    and new_token == eff.token
+                    and (
+                        (new_expires_raw is not None and (float(new_expires_raw) > eff.expires_ms or backdated_updated))
+                        or (
+                            new_expires_raw is None
+                            and backdated_updated
+                            and (op == "INS" or old_updated_raw is None or new_updated != float(old_updated_raw))
+                        )
+                    )
+                )
+                post_expiry_stale = (
                     new_status == "SUCCEEDED"
                     or (new_status == "READY" and (backdated_updated or backdated_ready))
                     or (new_status == "FAILED" and backdated_updated)
-                    or (new_status == "RUNNING" and new_token != eff_tok and backdated_updated)
-                ):
-                    late_retry_stale_steps.add(skey)
+                    or (new_status == "RUNNING" and new_token != eff.token and backdated_updated)
+                    or same_tok_running_bad
+                )
+            flagged = pre_claim_backdated or post_expiry_stale
+            if flagged:
+                late_retry_stale_steps.add(skey)
         if new_status == "RUNNING":
             if new_expires_raw is not None:
-                known_leases[skey] = (new_token, float(new_expires_raw), new_ready)
-        else:
-            known_leases.pop(skey, None)
+                if eff is None or new_token != eff.token:
+                    known_leases[skey] = _TrackedLease(new_token, float(new_expires_raw), new_ready, now_ms)
+                elif now_ms <= eff.expires_ms and not flagged:
+                    eff.expires_ms = float(new_expires_raw)
+        elif new_status == "READY" and eff is not None and not flagged:
+            eff.ready_ms = new_ready
 
 
 def _observe_committed_steps(
@@ -1719,6 +1793,144 @@ def _run_phase_ticks(
     return crashed, peak_payloads, peak_workers, max_leaked, done_steps
 
 
+def _run_phase_in_store(
+    orchestrator_cls: Callable[[WorkflowStore, ActivityExecutor], Any],
+    db_path: Path,
+    schedule: WorkloadSchedule,
+    *,
+    is_phase2: bool,
+    start_ms: float,
+    cancels: tuple[PlannedCancel, ...],
+    byte_markers: tuple[tuple[str, bytes], ...],
+    cancel_times: dict[str, float],
+    prior_keys: dict[tuple[str, str], frozenset[str]] | None,
+    prior_steps: frozenset[tuple[str, str]] | None,
+    prior_owners: dict[str, tuple[str, str]] | None,
+    prior_delivered_succeeded: frozenset[tuple[str, str]],
+) -> _PhaseOutcome:
+    accepted_cyclic_ids: set[str] = set()
+    submitted_non_cyclic: list[str] = []
+    persisted_during_run: set[tuple[str, str]] = set()
+    committed_before_finish: set[tuple[str, str]] = set()
+    observed_commit_ms: dict[tuple[str, str], float] = {}
+    transition_cursor = [0]
+    late_retry_stale_steps: set[tuple[str, str]] = set()
+    handlers = schedule.phase2_handlers if (is_phase2 and schedule.phase2_handlers is not None) else schedule.handlers
+    horizon = start_ms + _CYCLE_FALLBACK_HORIZON_MS
+    deps_by_wf = _deps_by_non_cyclic_workflow(schedule.workflows, schedule.cyclic_workflow_ids)
+    with _AuditingWorkflowStore(db_path) as store:
+        _install_step_transition_audit(db_path)
+        observer_conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+        executor: _AuditingActivityExecutor | None = None
+        orch: Any = None
+        try:
+            observer_conn.execute("PRAGMA busy_timeout=5000")
+            observer_conn.execute("PRAGMA query_only=ON")
+            known_leases = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
+            executor = _AuditingActivityExecutor(
+                max_workers=schedule.max_workers,
+                start_ms=start_ms,
+                handlers=handlers,
+                step_lease_ttls=_step_lease_ttls(schedule),
+                deps_by_wf=deps_by_wf,
+                observer_conn=observer_conn,
+                prior_accepted_keys=prior_keys,
+                prior_accepted_steps=prior_steps,
+                prior_key_owners=prior_owners,
+                prior_delivered_succeeded=prior_delivered_succeeded,
+            )
+            store.set_clock(lambda: executor.now_ms)
+
+            def _observe_transitions() -> None:
+                _observe_step_transitions(
+                    observer_conn,
+                    schedule.cyclic_workflow_ids,
+                    now_ms=executor.now_ms,
+                    transition_cursor=transition_cursor,
+                    known_leases=known_leases,
+                    late_retry_stale_steps=late_retry_stale_steps,
+                )
+
+            def _observe() -> None:
+                _observe_transitions()
+                _observe_committed_steps(
+                    observer_conn,
+                    executor.delivered_succeeded,
+                    schedule.cyclic_workflow_ids,
+                    now_ms=executor.now_ms,
+                    prior_succeeded=prior_delivered_succeeded,
+                    persisted_during_run=persisted_during_run,
+                    committed_before_finish=committed_before_finish,
+                    observed_commit_ms=observed_commit_ms,
+                )
+
+            executor.set_before_advance_hook(_observe)
+            baseline_store_attrs = frozenset(vars(store))
+            baseline_executor_attrs = frozenset(vars(executor))
+            orch = orchestrator_cls(store, executor)
+            if not is_phase2:
+                accepted_cyclic_ids, submitted_non_cyclic = _submit_initial_workflows(orch, schedule)
+                _observe()
+
+            crashed, peak_payloads, peak_workers, max_leaked, done_steps = _run_phase_ticks(
+                orch,
+                store,
+                executor,
+                schedule=schedule,
+                is_phase2=is_phase2,
+                cancels=cancels,
+                horizon=horizon,
+                cancel_times=cancel_times,
+                baseline_store_attrs=baseline_store_attrs,
+                baseline_executor_attrs=baseline_executor_attrs,
+                byte_markers=byte_markers,
+                prior_delivered_succeeded=prior_delivered_succeeded,
+                observe=_observe,
+            )
+            max_leaked = _finalize_phase(
+                orch,
+                executor,
+                observer_conn,
+                crashed=crashed,
+                max_leaked=max_leaked,
+                cyclic_ids=schedule.cyclic_workflow_ids,
+                prior_delivered_succeeded=prior_delivered_succeeded,
+                persisted_during_run=persisted_during_run,
+                observed_commit_ms=observed_commit_ms,
+                observe_transitions=_observe_transitions,
+            )
+            return _PhaseOutcome(
+                accepted_cyclic_ids=accepted_cyclic_ids,
+                submitted_non_cyclic=submitted_non_cyclic,
+                done_steps=done_steps,
+                crashed=crashed,
+                end_ms=executor.now_ms,
+                corrupted_at_boundary=0,
+                peak_payloads=peak_payloads,
+                peak_workers=peak_workers,
+                leaked_slots=max_leaked,
+                logs=list(executor.attempt_logs()),
+                delivered_logs=list(executor.delivered_logs),
+                cancel_times=cancel_times,
+                premature_order_dispatches=set(executor.premature_order_dispatches),
+                uncommitted_parent_dispatches=list(executor.uncommitted_parent_dispatches),
+                persisted_during_run=persisted_during_run,
+                committed_before_finish=committed_before_finish,
+                observed_commit_ms=observed_commit_ms,
+                delivered_ms_by_log_id=dict(executor.delivered_ms_by_log_id),
+                late_commit_steps=set(store.late_commit_steps) | late_retry_stale_steps,
+                accepted_keys=executor.accepted_keys_snapshot(),
+                accepted_steps=executor.accepted_steps_snapshot(),
+                key_owners=executor.key_owners_snapshot(),
+            )
+        finally:
+            if executor is not None:
+                executor.set_before_advance_hook(None)
+            store.set_clock(None)
+            orch = None
+            observer_conn.close()
+
+
 def _drive_phase(
     orchestrator_cls: Callable[[WorkflowStore, ActivityExecutor], Any],
     db_path: Path,
@@ -1734,124 +1946,24 @@ def _drive_phase(
     prior_owners: dict[str, tuple[str, str]] | None = None,
     prior_delivered_succeeded: frozenset[tuple[str, str]] = frozenset(),
 ) -> _PhaseOutcome:
-    accepted_cyclic_ids: set[str] = set()
-    submitted_non_cyclic: list[str] = []
-    persisted_during_run: set[tuple[str, str]] = set()
-    committed_before_finish: set[tuple[str, str]] = set()
-    observed_commit_ms: dict[tuple[str, str], float] = {}
-    transition_cursor = [0]
-    late_retry_stale_steps: set[tuple[str, str]] = set()
-    handlers = schedule.phase2_handlers if (is_phase2 and schedule.phase2_handlers is not None) else schedule.handlers
-    horizon = start_ms + _CYCLE_FALLBACK_HORIZON_MS
-    deps_by_wf = _deps_by_non_cyclic_workflow(schedule.workflows, schedule.cyclic_workflow_ids)
-
     try:
-        with _AuditingWorkflowStore(db_path) as store:
-            _install_step_transition_audit(db_path)
-            observer_conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
-            try:
-                observer_conn.execute("PRAGMA busy_timeout=5000")
-                observer_conn.execute("PRAGMA query_only=ON")
-                known_leases = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
-                executor = _AuditingActivityExecutor(
-                    max_workers=schedule.max_workers,
-                    start_ms=start_ms,
-                    handlers=handlers,
-                    step_lease_ttls=_step_lease_ttls(schedule),
-                    deps_by_wf=deps_by_wf,
-                    observer_conn=observer_conn,
-                    prior_accepted_keys=prior_keys,
-                    prior_accepted_steps=prior_steps,
-                    prior_key_owners=prior_owners,
-                    prior_delivered_succeeded=prior_delivered_succeeded,
-                )
-                store.set_clock(lambda: executor.now_ms)
-
-                def _observe_transitions() -> None:
-                    _observe_step_transitions(
-                        observer_conn,
-                        schedule.cyclic_workflow_ids,
-                        now_ms=executor.now_ms,
-                        transition_cursor=transition_cursor,
-                        known_leases=known_leases,
-                        late_retry_stale_steps=late_retry_stale_steps,
-                    )
-
-                def _observe() -> None:
-                    _observe_transitions()
-                    _observe_committed_steps(
-                        observer_conn,
-                        executor.delivered_succeeded,
-                        schedule.cyclic_workflow_ids,
-                        now_ms=executor.now_ms,
-                        prior_succeeded=prior_delivered_succeeded,
-                        persisted_during_run=persisted_during_run,
-                        committed_before_finish=committed_before_finish,
-                        observed_commit_ms=observed_commit_ms,
-                    )
-
-                executor.set_before_advance_hook(_observe)
-                baseline_store_attrs = frozenset(vars(store))
-                baseline_executor_attrs = frozenset(vars(executor))
-                orch = orchestrator_cls(store, executor)
-                if not is_phase2:
-                    accepted_cyclic_ids, submitted_non_cyclic = _submit_initial_workflows(orch, schedule)
-                    _observe()
-
-                crashed, peak_payloads, peak_workers, max_leaked, done_steps = _run_phase_ticks(
-                    orch,
-                    store,
-                    executor,
-                    schedule=schedule,
-                    is_phase2=is_phase2,
-                    cancels=cancels,
-                    horizon=horizon,
-                    cancel_times=cancel_times,
-                    baseline_store_attrs=baseline_store_attrs,
-                    baseline_executor_attrs=baseline_executor_attrs,
-                    byte_markers=byte_markers,
-                    prior_delivered_succeeded=prior_delivered_succeeded,
-                    observe=_observe,
-                )
-                max_leaked = _finalize_phase(
-                    orch,
-                    executor,
-                    observer_conn,
-                    crashed=crashed,
-                    max_leaked=max_leaked,
-                    cyclic_ids=schedule.cyclic_workflow_ids,
-                    prior_delivered_succeeded=prior_delivered_succeeded,
-                    persisted_during_run=persisted_during_run,
-                    observed_commit_ms=observed_commit_ms,
-                    observe_transitions=_observe_transitions,
-                )
-                outcome = _PhaseOutcome(
-                    accepted_cyclic_ids=accepted_cyclic_ids,
-                    submitted_non_cyclic=submitted_non_cyclic,
-                    done_steps=done_steps,
-                    crashed=crashed,
-                    end_ms=executor.now_ms,
-                    corrupted_at_boundary=0,
-                    peak_payloads=peak_payloads,
-                    peak_workers=peak_workers,
-                    leaked_slots=max_leaked,
-                    logs=list(executor.attempt_logs()),
-                    delivered_logs=list(executor.delivered_logs),
-                    cancel_times=cancel_times,
-                    premature_order_dispatches=set(executor.premature_order_dispatches),
-                    uncommitted_parent_dispatches=list(executor.uncommitted_parent_dispatches),
-                    persisted_during_run=persisted_during_run,
-                    committed_before_finish=committed_before_finish,
-                    observed_commit_ms=observed_commit_ms,
-                    delivered_ms_by_log_id=dict(executor.delivered_ms_by_log_id),
-                    late_commit_steps=set(store.late_commit_steps) | late_retry_stale_steps,
-                    accepted_keys=executor.accepted_keys_snapshot(),
-                    accepted_steps=executor.accepted_steps_snapshot(),
-                    key_owners=executor.key_owners_snapshot(),
-                )
-            finally:
-                observer_conn.close()
+        outcome = _run_phase_in_store(
+            orchestrator_cls,
+            db_path,
+            schedule,
+            is_phase2=is_phase2,
+            start_ms=start_ms,
+            cancels=cancels,
+            byte_markers=byte_markers,
+            cancel_times=cancel_times,
+            prior_keys=prior_keys,
+            prior_steps=prior_steps,
+            prior_owners=prior_owners,
+            prior_delivered_succeeded=prior_delivered_succeeded,
+        )
     finally:
+        # Release any learner-owned SQLite connections before dropping the audit schema.
+        gc.collect()
         if db_path.exists():
             _drop_step_transition_audit(db_path)
     if outcome.crashed:

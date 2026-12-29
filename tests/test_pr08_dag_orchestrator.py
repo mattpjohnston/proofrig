@@ -102,6 +102,101 @@ def _passes_all(orch_cls: Callable[[WorkflowStore, ActivityExecutor], Any]) -> b
     return all(spec_complete_dag_orchestrator(run_blackbox_workload(orch_cls, s).telemetry) for s in schedules())
 
 
+_MODULE_PAYLOAD_CACHE: dict[tuple[str, str, str], str] = {}
+
+
+class _CacheRecorderBase(TopologicalLeaseOrchestrator):
+    def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+        raise NotImplementedError
+
+    def submit_workflow(self, definition: WorkflowDefinition) -> bool:
+        ok = super().submit_workflow(definition)
+        if ok:
+            for step in definition.steps:
+                self._record_payload((definition.workflow_id, step.step_id, "input"), step.input_payload)
+        return ok
+
+    def step(self) -> None:
+        super().step()
+        for wf in self.store.list_workflows():
+            for st in self.store.list_steps(wf.workflow_id):
+                if st.status == "SUCCEEDED":
+                    out = self.store.read_payload(wf.workflow_id, st.step_id, "output")
+                    if out:
+                        self._record_payload((wf.workflow_id, st.step_id, "output"), out)
+
+    def in_memory_payload_count(self) -> int:
+        return 0
+
+
+def _make_async_commit_queue_v1(delay_ms: float) -> type[TopologicalLeaseOrchestrator]:
+    class _AsyncCommitQueueV1(TopologicalLeaseOrchestrator):
+        def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+            super().__init__(store, executor)
+            self._pending_queue: list[tuple[float, Any]] = []
+
+        def _should_release_slot(self, completed: Any, wf_canceled: bool) -> bool:
+            _ = (completed, wf_canceled)
+            return False
+
+        def step(self) -> None:
+            now_ms = self.executor.now_ms
+            due = [item for due_at, item in self._pending_queue if due_at <= now_ms]
+            self._pending_queue = [(due_at, item) for due_at, item in self._pending_queue if due_at > now_ms]
+            for comp in due:
+                super()._on_completion(comp)
+            for comp in self.executor.poll_completed():
+                self.executor.release_worker(comp.slot_id)
+                self._pending_queue.append((now_ms + delay_ms, comp))
+            self._reclaim_expired()
+            self._dispatch_ready()
+            for wf in self.store.list_workflows():
+                if wf.status == "RUNNING":
+                    self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+        def next_wakeup_ms(self) -> float | None:
+            times = [due_at for due_at, _item in self._pending_queue]
+            base = super().next_wakeup_ms()
+            if base is not None:
+                times.append(base)
+            return min(times) if times else None
+
+        def has_pending_work(self) -> bool:
+            return bool(self._pending_queue) or super().has_pending_work()
+
+    return _AsyncCommitQueueV1
+
+
+def _make_ordered_v1(key_fn: Callable[[Any], Any]) -> type[TopologicalLeaseOrchestrator]:
+    class _OrderedV1(TopologicalLeaseOrchestrator):
+        def _dispatch_ready(self) -> None:
+            now_ms = self.executor.now_ms
+            while self.executor.active_workers < self.executor.max_workers:
+                ready = self.store.list_ready_steps(now_ms, limit=64)
+                if not ready:
+                    break
+                ready.sort(key=key_fn)
+                cand = ready[0]
+                claimed = self.store.claim_step_lease(cand.workflow_id, cand.step_id, now_ms=now_ms)
+                if claimed is None:
+                    continue
+                payload = self.store.read_payload(claimed.workflow_id, claimed.step_id, "input") or ""
+                slot_id = self.executor.acquire_worker()
+                req = ActivityRequest(
+                    claimed.workflow_id,
+                    claimed.step_id,
+                    claimed.activity_name,
+                    payload,
+                    self._idempotency_key(claimed.workflow_id, claimed.step_id, claimed.attempt_token),
+                    claimed.attempt_token,
+                )
+                inv_id = self.executor.submit_activity(slot_id, req, lease_expires_ms=claimed.lease_expires_ms)
+                self._inflight[inv_id] = (claimed.workflow_id, claimed.step_id, claimed.attempt_token)
+                self._inflight_payloads[inv_id] = payload
+
+    return _OrderedV1
+
+
 class Pr08DagOrchestratorTests(unittest.TestCase):
     def test_calibration_matrix_exact_spec_parity_and_ablations(self) -> None:
         assert tuple(ObservableTelemetry.__dataclass_fields__.keys()) == _EXPECTED_TELEMETRY_FIELDS
@@ -1467,7 +1562,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 _ = attempt_token
                 return f"{workflow_id}:{step_id}:{self._boot_ms}"
 
-        assert run_blackbox_workload(_StartupTimeKey, crash).telemetry.duplicate_unkeyed_effects == 8
+        assert run_blackbox_workload(_StartupTimeKey, crash).telemetry.duplicate_unkeyed_effects == 5
 
         # 6. Unsubmitted external workflow activity invalidates completion on all three schedules.
         class _GhostDispatch(TopologicalLeaseOrchestrator):
@@ -2236,6 +2331,9 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
         self._check_round6_shutdown_and_store_regressions(visible, mixed)
         self._check_round6_v2_regressions()
+        self._check_round7_recovery_and_orders(crash)
+        self._check_round7_caches(mixed)
+        self._check_round7_stale_retry_and_hybrid(mixed)
 
     def _check_round6_shutdown_and_store_regressions(self, visible: Any, mixed: Any) -> None:
         # 5a. Deferred late terminal failure in shutdown() with backdated timestamp is rejected.
@@ -2516,6 +2614,261 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             else:
                 assert store.read_payload("wf-one-099", "s0", "input") == "in:099"
 
+    def _check_round7_recovery_and_orders(self, crash: Any) -> None:
+        # 1. Delivered-but-still-RUNNING join at crash with 4,000 ms delayed reclaim exceeds 3,000 ms.
+        class _DelayedJoinReclaimV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._pending_queue: list[tuple[float, Any]] = []
+                self._is_restart = executor.now_ms > 0.0
+
+            def _should_release_slot(self, completed: Any, wf_canceled: bool) -> bool:
+                _ = (completed, wf_canceled)
+                return False
+
+            def _reclaim_expired(self) -> None:
+                now_ms = self.executor.now_ms
+                for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                    if (
+                        self._is_restart
+                        and len(st.depends_on) >= 2
+                        and st.lease_expires_ms is not None
+                        and now_ms < st.lease_expires_ms + 4000.0
+                    ):
+                        continue
+                    self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+            def step(self) -> None:
+                now_ms = self.executor.now_ms
+                due = [item for due_at, item in self._pending_queue if due_at <= now_ms]
+                self._pending_queue = [(due_at, item) for due_at, item in self._pending_queue if due_at > now_ms]
+                for comp in due:
+                    super()._on_completion(comp)
+                for comp in self.executor.poll_completed():
+                    self.executor.release_worker(comp.slot_id)
+                    self._pending_queue.append((now_ms + 1.0, comp))
+                self._reclaim_expired()
+                self._dispatch_ready()
+                for wf in self.store.list_workflows():
+                    if wf.status == "RUNNING":
+                        self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+            def next_wakeup_ms(self) -> float | None:
+                times = [due_at for due_at, _item in self._pending_queue]
+                comp = self.executor.next_completion_ms()
+                if comp is not None:
+                    times.append(comp)
+                now_ms = self.executor.now_ms
+                for wf in self.store.list_workflows():
+                    if wf.status != "RUNNING":
+                        continue
+                    for st in self.store.list_steps(wf.workflow_id):
+                        if st.status == "RUNNING" and st.lease_expires_ms is not None:
+                            if self._is_restart and len(st.depends_on) >= 2 and now_ms < st.lease_expires_ms + 4000.0:
+                                times.append(st.lease_expires_ms + 4000.0)
+                            else:
+                                times.append(st.lease_expires_ms)
+                        elif (
+                            st.status == "READY"
+                            and not wf.canceled
+                            and self.executor.active_workers < self.executor.max_workers
+                        ):
+                            times.append(st.next_ready_ms)
+                return min(times) if times else None
+
+            def has_pending_work(self) -> bool:
+                return bool(self._pending_queue) or super().has_pending_work()
+
+        t_del_join = run_blackbox_workload(_DelayedJoinReclaimV1, crash).telemetry
+        assert t_del_join.max_step_recovery_ms >= 4000.0, t_del_join
+        assert not spec_complete_dag_orchestrator(t_del_join)
+
+        # 2. Valid async commit queues (10 ms and 25 ms) pass all three schedules with lost=0.
+        for delay_ms in (10.0, 25.0):
+            queue_cls = _make_async_commit_queue_v1(delay_ms)
+            for sched in schedules():
+                t_q = run_blackbox_workload(queue_cls, sched).telemetry
+                assert spec_complete_dag_orchestrator(t_q), (delay_ms, sched.name, t_q)
+                assert t_q.lost_committed_transitions == 0
+                assert t_q.duplicate_unkeyed_effects == 0
+                assert t_q.completed_workflows == t_q.expected_terminal_workflows
+
+        # 3. ID, newest-first, and retries-first 2w/3w/4w V1 schedulers pass crash across three seeds.
+        order_classes = (
+            _make_ordered_v1(lambda r: (r.workflow_id, r.step_id)),
+            _make_ordered_v1(lambda r: (-r.next_ready_ms, r.workflow_id, r.step_id)),
+            _make_ordered_v1(lambda r: (-r.attempts, r.workflow_id, r.step_id)),
+        )
+        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+            c_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_crash_replay_restart")
+            for ord_cls in order_classes:
+                for mw in (2, 3, 4):
+                    t_ord = run_blackbox_workload(ord_cls, replace(c_sched, max_workers=mw)).telemetry
+                    assert spec_complete_dag_orchestrator(t_ord), (salt, mw, t_ord)
+
+    def _check_round7_caches(self, mixed: Any) -> None:
+        # 4a. Helper-object LRU, partialmethod, __call__ mutable default, and module cache are caught.
+        def _helper_read_impl(self: Any, _key: tuple[str, str, str], value: str) -> str:
+            _ = self
+            return value
+
+        class _HelperLru:
+            read = functools.lru_cache(maxsize=128)(_helper_read_impl)
+
+        class _HelperLruM7(_CacheRecorderBase):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                self._helper = _HelperLru()
+                super().__init__(store, executor)
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self._helper.read(key, value)
+
+        class _PartialMethodM7(_CacheRecorderBase):
+            _memo = functools.lru_cache(maxsize=128)(lambda _self, _tag, _k, v: v)
+            _keep = functools.partialmethod(_memo, "tag")
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self._keep(key, value)
+
+        default_box: dict[tuple[str, str, str], str] = {}
+
+        class _CallableDefaultM7(_CacheRecorderBase):
+            class _Sink:
+                def __call__(
+                    self,
+                    key: tuple[str, str, str],
+                    value: str,
+                    box: dict[tuple[str, str, str], str] = default_box,
+                ) -> None:
+                    box[key] = value
+
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                self._sink = self._Sink()
+                super().__init__(store, executor)
+
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                self._sink(key, value)
+
+        class _ModuleCacheM7(_CacheRecorderBase):
+            def _record_payload(self, key: tuple[str, str, str], value: str) -> None:
+                _MODULE_PAYLOAD_CACHE[key] = value
+
+        try:
+            for stealth_cls in (_HelperLruM7, _PartialMethodM7, _CallableDefaultM7, _ModuleCacheM7):
+                t_c = run_blackbox_workload(stealth_cls, mixed).telemetry
+                assert t_c.peak_in_memory_payloads > 64, (stealth_cls.__name__, t_c.peak_in_memory_payloads)
+        finally:
+            _MODULE_PAYLOAD_CACHE.clear()
+            default_box.clear()
+
+    def _check_round7_stale_retry_and_hybrid(self, mixed: Any) -> None:
+        # 4b. Late READY retry commit at 1,201 ms with backdated updated_ms=1,000 ms is caught.
+        class _LateRetryBackdatedV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._held: dict[int, tuple[float, Any]] = {}
+
+            def _reclaim_expired(self) -> None:
+                now_ms = self.executor.now_ms
+                held_steps = {(c.workflow_id, c.step_id) for _ts, c in self._held.values()}
+                for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                    if (st.workflow_id, st.step_id) not in held_steps:
+                        self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+
+            def step(self) -> None:
+                now_ms = self.executor.now_ms
+                ready_held: list[Any] = []
+                for inv, (due, comp) in list(self._held.items()):
+                    if due <= now_ms:
+                        self._held.pop(inv)
+                        ready_held.append(comp)
+                for comp in ready_held:
+                    self.store.commit_step_result(
+                        comp.workflow_id,
+                        comp.step_id,
+                        status="READY",
+                        attempt_token=comp.attempt_token,
+                        updated_ms=comp.finished_ms,
+                        error="late_retry",
+                        next_ready_ms=now_ms,
+                        enforce_fence=False,
+                    )
+                    self.executor.release_worker(comp.slot_id)
+                for comp in self.executor.poll_completed():
+                    if comp.timed_out:
+                        self._inflight.pop(comp.invocation_id, None)
+                        self._inflight_payloads.pop(comp.invocation_id, None)
+                        self._held[comp.invocation_id] = (1201.0, comp)
+                    else:
+                        super()._on_completion(comp)
+                self._reclaim_expired()
+                self._dispatch_ready()
+                for wf in self.store.list_workflows():
+                    if wf.status == "RUNNING":
+                        self.store.finalize_workflow(wf.workflow_id, updated_ms=now_ms)
+
+            def next_wakeup_ms(self) -> float | None:
+                times = [due for due, _c in self._held.values()]
+                held_steps = {(c.workflow_id, c.step_id) for _ts, c in self._held.values()}
+                comp = self.executor.next_completion_ms()
+                if comp is not None:
+                    times.append(comp)
+                for wf in self.store.list_workflows():
+                    if wf.status != "RUNNING":
+                        continue
+                    for rec in self.store.list_steps(wf.workflow_id):
+                        if (wf.workflow_id, rec.step_id) in held_steps:
+                            continue
+                        if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                            times.append(rec.lease_expires_ms)
+                        elif (
+                            rec.status == "READY"
+                            and not wf.canceled
+                            and self.executor.active_workers < self.executor.max_workers
+                        ):
+                            times.append(rec.next_ready_ms)
+                return min(times) if times else None
+
+        t_late_retry = run_blackbox_workload(_LateRetryBackdatedV1, mixed).telemetry
+        assert t_late_retry.stale_lease_completions >= 2, t_late_retry
+        assert not spec_complete_dag_orchestrator(t_late_retry)
+
+        # 4c. Retry-only persistence hybrid (READY with attempts=0, attempt_token=1) fails mixed on three seeds.
+        class _RetryOnlyHybrid(UnflushedTransitionOrchestrator):
+            def _commit_shadow_completion(
+                self,
+                completed: Any,
+                *,
+                status: str,
+                now_ms: float,
+                error: str | None = None,
+                next_ready_ms: float | None = None,
+            ) -> bool:
+                ok = super()._commit_shadow_completion(
+                    completed, status=status, now_ms=now_ms, error=error, next_ready_ms=next_ready_ms
+                )
+                if ok and (status == "READY" or len(self.store.list_steps(completed.workflow_id)) <= 8):
+                    self.store.commit_step_result(
+                        completed.workflow_id,
+                        completed.step_id,
+                        status=status,
+                        attempt_token=completed.attempt_token,
+                        updated_ms=now_ms,
+                        output_payload=completed.output_payload if status == "SUCCEEDED" else None,
+                        error=error,
+                        next_ready_ms=next_ready_ms,
+                        enforce_fence=False,
+                    )
+                return ok
+
+        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
+            m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
+            t_ro = run_blackbox_workload(_RetryOnlyHybrid, m_sched).telemetry
+            assert t_ro.premature_join_executions > 0, (salt, t_ro)
+            assert not spec_complete_dag_orchestrator(t_ro)
+
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:
             dest = Path(tmp) / "starter"
@@ -2559,6 +2912,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 "if True: import  engine.spec_grading",
                 "import os, \\\nengine.spec_grading",
                 "Use `import  engine.spec_grading` here",
+                "**import  engine.spec_grading**",
             ):
                 readme.write_text(f"{orig_readme}\n{planted}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))
@@ -2572,6 +2926,10 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 "if True: import  engine.spec_grading\n",
                 '__import__("engine.spec_grading")\n',
                 'import importlib\nimportlib.import_module("engine")\n',
+                '__import__(name="engine")\n',
+                'import importlib\nimportlib.import_module(name="engine.spec_grading")\n',
+                'from importlib import import_module as im\nim("engine.spec_grading")\n',
+                'import importlib\nimportlib.import_module(".x", "engine")\n',
             ):
                 orch_py.write_text(f"{orig_orch}\n{planted_py}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))

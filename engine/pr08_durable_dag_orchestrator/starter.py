@@ -260,7 +260,7 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
 
 
 _FORBIDDEN_IMPORT_RE = re.compile(
-    rb"(?:^|[\s;:`'\"(\[])(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;:`'\"]+?,\s*)?engine(?:\b|\.))"
+    rb"(?:^|[\s;:`'\"(\[*_])(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;:`'\"*_]+?,\s*)?engine(?:\b|\.))"
 )
 
 
@@ -268,24 +268,48 @@ def _is_forbidden_module_name(name: object) -> bool:
     return isinstance(name, str) and (name == "engine" or name.startswith("engine."))
 
 
-def _has_forbidden_python_import(source_text: str, rel: str) -> bool:
-    tree = ast.parse(source_text, filename=rel)
+def _collect_dynamic_import_aliases(tree: ast.AST) -> tuple[bool, set[str], set[str]]:
+    importlib_aliases = {"importlib"}
+    import_module_aliases = {"import_module"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(_is_forbidden_module_name(alias.name) for alias in node.names):
-                return True
-        elif isinstance(node, ast.ImportFrom) and _is_forbidden_module_name(node.module):
+            for alias in node.names:
+                if _is_forbidden_module_name(alias.name):
+                    return True, importlib_aliases, import_module_aliases
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if _is_forbidden_module_name(node.module):
+                return True, importlib_aliases, import_module_aliases
+            if node.module == "importlib":
+                import_module_aliases.update(
+                    alias.asname or alias.name for alias in node.names if alias.name == "import_module"
+                )
+    return False, importlib_aliases, import_module_aliases
+
+
+def _has_forbidden_python_import(source_text: str, rel: str) -> bool:
+    tree = ast.parse(source_text, filename=rel)
+    found_static, importlib_aliases, import_module_aliases = _collect_dynamic_import_aliases(tree)
+    if found_static:
+        return True
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_dynamic = (isinstance(func, ast.Name) and (func.id == "__import__" or func.id in import_module_aliases)) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in importlib_aliases
+        )
+        if not is_dynamic:
+            continue
+        if any(
+            isinstance(arg, ast.Constant) and _is_forbidden_module_name(arg.value)
+            for arg in (*node.args, *(kw.value for kw in node.keywords))
+        ):
             return True
-        elif isinstance(node, ast.Call) and node.args:
-            func = node.func
-            fn_name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
-            first_arg = node.args[0]
-            if (
-                fn_name in {"__import__", "import_module"}
-                and isinstance(first_arg, ast.Constant)
-                and _is_forbidden_module_name(first_arg.value)
-            ):
-                return True
     return False
 
 

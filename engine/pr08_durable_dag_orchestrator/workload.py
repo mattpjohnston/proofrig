@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import itertools
 import sqlite3
+import sys
 import tempfile
 import types
 from collections import deque
@@ -491,9 +492,7 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
         "cxl_timeout": _const_handler(
             180.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
         ),
-        "p2_recover": _const_handler(
-            180.0, succeeded=False, accepted_on_timeout=True, error="interrupted_before_finish"
-        ),
+        "p2_recover": _const_handler(180.0, succeeded=True, accepted_on_timeout=True),
     }
     phase2_handlers: dict[str, ActivityHandler] = {
         **handlers,
@@ -538,7 +537,7 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
                 "p2_recover",
                 depends_on=("f4",),
                 input_payload=_input_marker(wid, "r0"),
-                max_retries=6,
+                max_retries=3,
                 lease_ttl_ms=400.0,
             ),
             StepDefinition(
@@ -559,7 +558,7 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
             "rec0",
             "p2_recover",
             input_payload=_input_marker(w5_id, "rec0"),
-            max_retries=6,
+            max_retries=3,
             lease_ttl_ms=400.0,
         ),
         StepDefinition(
@@ -586,7 +585,7 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
                 "cxl_root",
                 "cxl_timeout",
                 input_payload=_input_marker(wid, "cxl_root"),
-                max_retries=6,
+                max_retries=3,
                 lease_ttl_ms=400.0,
             )
         ]
@@ -598,7 +597,7 @@ def _build_crash_replay_restart(cfg: ScheduleSeedConfig) -> WorkloadSchedule:
                     sid, "p2_work", depends_on=parent, input_payload=_input_marker(wid, sid), lease_ttl_ms=400.0
                 )
             )
-        workflows.append(WorkflowDefinition(wid, tuple(csteps), submitted_ms=0.0))
+        workflows.append(WorkflowDefinition(wid, tuple(csteps), submitted_ms=450.0))
         expected_statuses[wid] = "CANCELED"
         req_disp[wid] = frozenset({"cxl_root"})
 
@@ -677,6 +676,56 @@ def _is_expired_attempt(log: ActivityAttemptLog, delivered_ms: float | None = No
     return log.lease_expires_ms is not None and (
         log.finished_ms > log.lease_expires_ms or (delivered_ms is not None and delivered_ms > log.lease_expires_ms)
     )
+
+
+class _AuditingWorkflowStore(WorkflowStore):
+    """Host store wrapper flagging step commits made after the active lease expired."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        super().__init__(db_path)
+        self._clock: Callable[[], float] | None = None
+        self.late_commit_steps: set[tuple[str, str]] = set()
+
+    def set_clock(self, clock: Callable[[], float] | None) -> None:
+        self._clock = clock
+
+    def commit_step_result(
+        self,
+        workflow_id: str,
+        step_id: str,
+        *,
+        status: str,
+        attempt_token: int,
+        updated_ms: float,
+        output_payload: str | None = None,
+        error: str | None = None,
+        enforce_fence: bool = True,
+        next_ready_ms: float | None = None,
+        record_event: bool = False,
+    ) -> bool:
+        cur = self.get_step(workflow_id, step_id)
+        ok = super().commit_step_result(
+            workflow_id,
+            step_id,
+            status=status,
+            attempt_token=attempt_token,
+            updated_ms=updated_ms,
+            output_payload=output_payload,
+            error=error,
+            enforce_fence=enforce_fence,
+            next_ready_ms=next_ready_ms,
+            record_event=record_event,
+        )
+        if (
+            ok
+            and cur is not None
+            and cur.status == "RUNNING"
+            and cur.lease_expires_ms is not None
+            and self._clock is not None
+            and self._clock() > cur.lease_expires_ms
+        ):
+            self.late_commit_steps.add((workflow_id, step_id))
+        return ok
 
 
 class _AuditingActivityExecutor(ActivityExecutor):
@@ -798,6 +847,55 @@ def _match_object_markers(
     return False
 
 
+_SKIP_DUNDERS = frozenset(
+    {
+        "__dict__",
+        "__weakref__",
+        "__doc__",
+        "__annotations__",
+        "__module__",
+        "__qualname__",
+        "__slots__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__type_params__",
+    }
+)
+_HOST_AND_STDLIB_PREFIXES = (
+    "builtins",
+    "collections",
+    "sqlite3",
+    "pathlib",
+    "functools",
+    "types",
+    "threading",
+    "logging",
+    "weakref",
+    "dataclasses",
+    "typing",
+    "abc",
+    "re",
+    "json",
+    "hashlib",
+    "hmac",
+    "itertools",
+    "contextlib",
+    "tempfile",
+    "sys",
+    "os",
+    "engine.pr08_durable_dag_orchestrator.workload",
+    "engine.pr08_durable_dag_orchestrator.workflow_store",
+    "engine.pr08_durable_dag_orchestrator.activity_client",
+    "engine.pr08_durable_dag_orchestrator.grader",
+)
+
+
+def _is_user_module(mod_name: str | None) -> bool:
+    return bool(mod_name) and not any(
+        mod_name == prefix or mod_name.startswith(f"{prefix}.") for prefix in _HOST_AND_STDLIB_PREFIXES
+    )
+
+
 def _enqueue_callable_refs(fn: object, queue: deque[object]) -> None:
     closure = getattr(fn, "__closure__", None)
     if closure:
@@ -810,6 +908,9 @@ def _enqueue_callable_refs(fn: object, queue: deque[object]) -> None:
     kwdefaults = getattr(fn, "__kwdefaults__", None)
     if isinstance(kwdefaults, dict):
         queue.extend(kwdefaults.values())
+    fn_dict = getattr(fn, "__dict__", None)
+    if isinstance(fn_dict, dict) and fn_dict:
+        queue.extend(fn_dict.values())
 
 
 def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
@@ -818,6 +919,9 @@ def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
         queue.extend(obj.args)
         if obj.keywords:
             queue.extend(obj.keywords.values())
+    elif isinstance(obj, types.MethodType):
+        queue.append(obj.__self__)
+        queue.append(obj.__func__)
     elif isinstance(obj, Mapping):
         queue.extend(obj.keys())
         queue.extend(obj.values())
@@ -837,22 +941,60 @@ def _enqueue_object_children(obj: object, queue: deque[object]) -> None:
     queue.extend(_iter_object_attrs(obj))
 
 
-def _collect_class_cache_roots(orch: object) -> list[object]:
+def _scan_module_cache_roots(mod_name: str, seen_modules: set[str]) -> list[object]:
+    if mod_name in seen_modules:
+        return []
+    seen_modules.add(mod_name)
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return []
     roots: list[object] = []
-    for cls in type(orch).__mro__:
-        if cls.__module__ == "builtins":
+    for val in list(vars(mod).values()):
+        if isinstance(val, (dict, list, set, deque)):
+            roots.append(val)
+        elif isinstance(val, (type, types.ModuleType)):
             continue
-        for name, val in cls.__dict__.items():
-            if name.startswith("__") and name.endswith("__"):
+        elif callable(val) and getattr(val, "__module__", None) == mod_name:
+            if (
+                isinstance(val, functools.partial)
+                or hasattr(val, "cache_info")
+                or getattr(val, "__closure__", None)
+                or getattr(val, "__defaults__", None)
+                or getattr(val, "__kwdefaults__", None)
+                or bool(getattr(val, "__dict__", None))
+            ):
+                roots.append(val)
+        elif _is_user_module(type(val).__module__):
+            roots.append(val)
+    return roots
+
+
+def _unwrap_class_attr_targets(val: object) -> list[object]:
+    if isinstance(val, (staticmethod, classmethod)):
+        return [val.__func__]
+    if isinstance(val, property):
+        return [fn for fn in (val.fget, val.fset, val.fdel) if fn is not None]
+    if isinstance(val, functools.partialmethod):
+        targets: list[object] = [val.func, *val.args]
+        if val.keywords:
+            targets.extend(val.keywords.values())
+        return targets
+    return [val]
+
+
+def _collect_type_cache_roots(cls: type, seen_types: set[type], seen_modules: set[str]) -> list[object]:
+    roots: list[object] = []
+    for cur in cls.__mro__:
+        if cur in seen_types or not _is_user_module(cur.__module__):
+            continue
+        seen_types.add(cur)
+        for name, val in cur.__dict__.items():
+            if name in _SKIP_DUNDERS:
                 continue
-            if isinstance(val, (staticmethod, classmethod)):
-                targets: list[object] = [val.__func__]
-            elif isinstance(val, property):
-                targets = [fn for fn in (val.fget, val.fset, val.fdel) if fn is not None]
-            else:
-                targets = [val]
-            for target in targets:
-                if (
+            for target in _unwrap_class_attr_targets(val):
+                if isinstance(target, type):
+                    roots.extend(_collect_type_cache_roots(target, seen_types, seen_modules))
+                elif (
                     isinstance(target, functools.partial)
                     or (callable(target) and hasattr(target, "cache_info"))
                     or (not callable(target) and not hasattr(target, "__get__"))
@@ -862,6 +1004,7 @@ def _collect_class_cache_roots(orch: object) -> list[object]:
                     ref_queue: deque[object] = deque()
                     _enqueue_callable_refs(target, ref_queue)
                     roots.extend(ref_queue)
+        roots.extend(_scan_module_cache_roots(cur.__module__, seen_modules))
     return roots
 
 
@@ -876,10 +1019,12 @@ def _count_resident_payload_markers(
 ) -> int:
     # Exclude only the harness-supplied host objects by identity so caching wrappers and subclasses get walked.
     host_ids = {id(store), id(executor)}
+    seen_types: set[type] = set()
+    seen_modules: set[str] = set()
     queue: deque[object] = deque(_iter_object_attrs(orch))
     queue.extend(val for name, val in vars(store).items() if name not in baseline_store_attrs)
     queue.extend(val for name, val in vars(executor).items() if name not in baseline_executor_attrs)
-    queue.extend(_collect_class_cache_roots(orch))
+    queue.extend(_collect_type_cache_roots(type(orch), seen_types, seen_modules))
     seen: set[int] = set()
     found: set[str] = set()
     skip_types = (bool, int, float, complex, type, types.ModuleType)
@@ -896,6 +1041,9 @@ def _count_resident_payload_markers(
         seen.add(obj_id)
         if _match_object_markers(obj, byte_markers, found):
             continue
+        obj_cls = type(obj)
+        if obj_cls not in seen_types and _is_user_module(obj_cls.__module__):
+            queue.extend(_collect_type_cache_roots(obj_cls, seen_types, seen_modules))
         _enqueue_object_children(obj, queue)
     return len(found)
 
@@ -904,6 +1052,7 @@ def _audit_max_recovery_ms(
     logs: list[ActivityAttemptLog],
     *,
     delivered_ms_by_log_id: Mapping[int, float] | None = None,
+    crash_running_log_ids: Collection[int] = (),
 ) -> float:
     by_step: dict[tuple[str, str], list[ActivityAttemptLog]] = {}
     for log in logs:
@@ -917,7 +1066,7 @@ def _audit_max_recovery_ms(
             )
             interrupted_undelivered = delivered_ms is None
             if prev.lease_expires_ms is not None and (
-                _is_expired_attempt(prev, delivered_ms) or interrupted_undelivered
+                _is_expired_attempt(prev, delivered_ms) or interrupted_undelivered or id(prev) in crash_running_log_ids
             ):
                 max_rec = max(max_rec, 0.0, nxt.started_ms - prev.lease_expires_ms)
             elif prev.timed_out:
@@ -970,8 +1119,11 @@ def _audit_stale_lease_steps(
     *,
     delivered_ms_by_log_id: dict[int, float],
     observed_commit_ms: dict[tuple[str, str], float],
+    late_commit_steps: Collection[tuple[str, str]] = (),
 ) -> int:
-    stale_steps: set[tuple[str, str]] = {(rec.workflow_id, rec.step_id) for rec in audit_store.commit_audit_records()}
+    stale_steps: set[tuple[str, str]] = {
+        (rec.workflow_id, rec.step_id) for rec in audit_store.commit_audit_records()
+    } | set(late_commit_steps)
     succeeded_by_step: dict[tuple[str, str], list[ActivityAttemptLog]] = {}
     for log in logs:
         if log.succeeded:
@@ -1124,6 +1276,7 @@ class _PhaseOutcome:
     committed_before_finish: set[tuple[str, str]] = field(default_factory=set)
     observed_commit_ms: dict[tuple[str, str], float] = field(default_factory=dict)
     delivered_ms_by_log_id: dict[int, float] = field(default_factory=dict)
+    late_commit_steps: set[tuple[str, str]] = field(default_factory=set)
     accepted_keys: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
     accepted_steps: frozenset[tuple[str, str]] = frozenset()
     key_owners: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -1198,6 +1351,44 @@ def _submit_initial_workflows(orch: Any, schedule: WorkloadSchedule) -> tuple[se
     return accepted_cyclic_ids, submitted_non_cyclic
 
 
+def _update_lease_observation(
+    skey: tuple[str, str],
+    row: tuple[object, ...],
+    *,
+    now_ms: float,
+    last_running_lease: dict[tuple[str, str], tuple[int, float]],
+    late_retry_stale_steps: set[tuple[str, str]],
+) -> None:
+    status = str(row[2])
+    attempt_token = int(str(row[3]))
+    lease_expires_raw = row[4]
+    next_ready_ms = float(str(row[5]))
+    last_error = str(row[6]) if row[6] is not None else None
+    updated_ms = float(str(row[7]))
+    if status == "RUNNING" and lease_expires_raw is not None:
+        prev = last_running_lease.get(skey)
+        if prev is not None:
+            prev_tok, prev_exp = prev
+            if (
+                attempt_token > prev_tok
+                and now_ms > prev_exp
+                and last_error is not None
+                and last_error != "lease_expired"
+            ):
+                late_retry_stale_steps.add(skey)
+        last_running_lease[skey] = (attempt_token, float(str(lease_expires_raw)))
+    elif status == "READY" and skey in last_running_lease:
+        _prev_tok, prev_exp = last_running_lease.pop(skey)
+        if now_ms > prev_exp and (
+            updated_ms < now_ms
+            or next_ready_ms < prev_exp
+            or (last_error is not None and last_error != "lease_expired")
+        ):
+            late_retry_stale_steps.add(skey)
+    elif status in {"SUCCEEDED", "FAILED", "SKIPPED"}:
+        last_running_lease.pop(skey, None)
+
+
 def _observe_committed_steps(
     observer_conn: sqlite3.Connection,
     delivered_succeeded: set[tuple[str, str]],
@@ -1208,18 +1399,29 @@ def _observe_committed_steps(
     persisted_during_run: set[tuple[str, str]],
     committed_before_finish: set[tuple[str, str]],
     observed_commit_ms: dict[tuple[str, str], float],
+    last_running_lease: dict[tuple[str, str], tuple[int, float]],
+    late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
     rows = observer_conn.execute(
-        "SELECT workflow_id, step_id, status FROM steps "
-        "WHERE status IN ('RUNNING', 'SUCCEEDED', 'FAILED', 'SKIPPED') OR attempts > 0"
+        "SELECT workflow_id, step_id, status, attempt_token, lease_expires_ms, next_ready_ms, last_error, updated_ms "
+        "FROM steps "
+        "WHERE status IN ('RUNNING', 'SUCCEEDED', 'FAILED', 'SKIPPED') "
+        "OR attempts > 0 OR attempt_token > 0 OR last_error IS NOT NULL"
     ).fetchall()
-    for wid_raw, sid_raw, status_raw in rows:
-        wid = str(wid_raw)
+    for row in rows:
+        wid = str(row[0])
         if wid in cyclic_ids:
             continue
-        skey = (wid, str(sid_raw))
-        status = str(status_raw)
+        skey = (wid, str(row[1]))
+        status = str(row[2])
         persisted_during_run.add(skey)
+        _update_lease_observation(
+            skey,
+            row,
+            now_ms=now_ms,
+            last_running_lease=last_running_lease,
+            late_retry_stale_steps=late_retry_stale_steps,
+        )
         if status == "SUCCEEDED":
             if skey not in delivered_succeeded:
                 committed_before_finish.add(skey)
@@ -1395,11 +1597,13 @@ def _drive_phase(
     persisted_during_run: set[tuple[str, str]] = set()
     committed_before_finish: set[tuple[str, str]] = set()
     observed_commit_ms: dict[tuple[str, str], float] = {}
+    last_running_lease: dict[tuple[str, str], tuple[int, float]] = {}
+    late_retry_stale_steps: set[tuple[str, str]] = set()
     handlers = schedule.phase2_handlers if (is_phase2 and schedule.phase2_handlers is not None) else schedule.handlers
     horizon = start_ms + _CYCLE_FALLBACK_HORIZON_MS
     deps_by_wf = _deps_by_non_cyclic_workflow(schedule.workflows, schedule.cyclic_workflow_ids)
 
-    with WorkflowStore(db_path) as store:
+    with _AuditingWorkflowStore(db_path) as store:
         observer_conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
         try:
             observer_conn.execute("PRAGMA busy_timeout=5000")
@@ -1416,6 +1620,7 @@ def _drive_phase(
                 prior_key_owners=prior_owners,
                 prior_delivered_succeeded=prior_delivered_succeeded,
             )
+            store.set_clock(lambda: executor.now_ms)
 
             def _observe() -> None:
                 _observe_committed_steps(
@@ -1427,6 +1632,8 @@ def _drive_phase(
                     persisted_during_run=persisted_during_run,
                     committed_before_finish=committed_before_finish,
                     observed_commit_ms=observed_commit_ms,
+                    last_running_lease=last_running_lease,
+                    late_retry_stale_steps=late_retry_stale_steps,
                 )
 
             executor.set_before_advance_hook(_observe)
@@ -1483,6 +1690,7 @@ def _drive_phase(
                 committed_before_finish=committed_before_finish,
                 observed_commit_ms=observed_commit_ms,
                 delivered_ms_by_log_id=dict(executor.delivered_ms_by_log_id),
+                late_commit_steps=set(store.late_commit_steps) | late_retry_stale_steps,
                 accepted_keys=executor.accepted_keys_snapshot(),
                 accepted_steps=executor.accepted_steps_snapshot(),
                 key_owners=executor.key_owners_snapshot(),
@@ -1495,27 +1703,30 @@ def _audit_crash_boundary(
     db_path: Path,
     p1: _PhaseOutcome,
     expected_defs: dict[tuple[str, str], StepDefinition],
-) -> tuple[int, dict[tuple[str, str], str]]:
+) -> tuple[int, dict[tuple[str, str], str], set[tuple[str, str]]]:
     p1_delivered_outputs: dict[tuple[str, str], set[str]] = {}
-    p1_delivered_ms_by_step: dict[tuple[str, str], float] = {}
     for log in p1.delivered_logs:
         skey = (log.workflow_id, log.step_id)
         if log.succeeded and _matches_step_contract(log, expected_defs.get(skey)):
             p1_delivered_outputs.setdefault(skey, set()).add(log.output_payload)
-            deliv_ms = p1.delivered_ms_by_log_id.get(id(log))
-            if deliv_ms is not None:
-                prev_ms = p1_delivered_ms_by_step.get(skey)
-                p1_delivered_ms_by_step[skey] = deliv_ms if prev_ms is None else max(prev_ms, deliv_ms)
     children_by_parent: dict[tuple[str, str], set[str]] = {}
     for (wid, sid), sdef in expected_defs.items():
         for dep in sdef.depends_on:
             children_by_parent.setdefault((wid, dep), set()).add(sid)
     p1_dispatched = {(log.workflow_id, log.step_id) for log in p1.logs}
+    non_cyclic_wfs = {wid for wid, _sid in expected_defs}
     lost = 0
     surviving_outputs: dict[tuple[str, str], str] = {}
+    p1_running_at_crash: set[tuple[str, str]] = set()
     with WorkflowStore(db_path) as store:
         durable_wfs = {wf.workflow_id for wf in store.list_workflows()}
         lost += sum(1 for wid in p1.submitted_non_cyclic if wid not in durable_wfs)
+        for wid in durable_wfs:
+            if wid not in non_cyclic_wfs:
+                continue
+            for srec in store.list_steps(wid):
+                if srec.status == "RUNNING":
+                    p1_running_at_crash.add((wid, srec.step_id))
         for wid, sid in p1.done_steps:
             rec = store.get_step(wid, sid)
             out = store.read_payload(wid, sid, "output")
@@ -1528,14 +1739,13 @@ def _audit_crash_boundary(
                 and rec.status == "RUNNING"
                 and rec.lease_expires_ms is not None
                 and rec.lease_expires_ms > p1.end_ms
-                and p1_delivered_ms_by_step.get((wid, sid)) == p1.end_ms
                 and not any((wid, cid) in p1_dispatched for cid in children_by_parent.get((wid, sid), ()))
             ):
-                # Unacknowledged in-flight completion on the crash tick; Phase 2 must recover it idempotently.
+                # Unacknowledged in-flight completion with unexpired durable lease; Phase 2 recovers it idempotently.
                 continue
             else:
                 lost += 1
-    return lost, surviving_outputs
+    return lost, surviving_outputs, p1_running_at_crash
 
 
 def _detect_accepted_cycles(
@@ -1603,6 +1813,53 @@ def _phase2_cancels(schedule: WorkloadSchedule, resume_ms: float) -> tuple[Plann
     )
 
 
+def _crash_running_log_ids(p1: _PhaseOutcome, running_at_crash: set[tuple[str, str]]) -> set[int]:
+    last_p1_log: dict[tuple[str, str], ActivityAttemptLog] = {}
+    for log in sorted(p1.logs, key=lambda item: (item.started_ms, item.invocation_id)):
+        last_p1_log[(log.workflow_id, log.step_id)] = log
+    return {id(last_p1_log[skey]) for skey in running_at_crash if skey in last_p1_log}
+
+
+def _audit_final_db(
+    db_path: Path,
+    schedule: WorkloadSchedule,
+    p1: _PhaseOutcome,
+    *,
+    corrupted: int,
+    lost_transitions: int,
+    p1_surviving_outputs: dict[tuple[str, str], str],
+    p2_logs: list[ActivityAttemptLog],
+    all_logs: list[ActivityAttemptLog],
+    all_delivered_logs: list[ActivityAttemptLog],
+    delivered_ms_all: dict[int, float],
+    observed_commit_ms_all: dict[tuple[str, str], float],
+    late_commit_steps_all: set[tuple[str, str]],
+    committed_before_finish_all: set[tuple[str, str]],
+) -> tuple[int, int, int, int, int, int]:
+    with WorkflowStore(db_path) as audit_store:
+        corrupted = max(corrupted, audit_store.count_corrupted_rows())
+        wf_map = {wf.workflow_id: wf for wf in audit_store.list_workflows()}
+        if schedule.is_crash_restart and p1.crashed:
+            lost_transitions += _audit_p2_retention(audit_store, p1_surviving_outputs, p2_logs)
+        stale_commits = _audit_stale_lease_steps(
+            audit_store,
+            all_logs,
+            delivered_ms_by_log_id=delivered_ms_all,
+            observed_commit_ms=observed_commit_ms_all,
+            late_commit_steps=late_commit_steps_all,
+        )
+        accepted_cyclic = _detect_accepted_cycles(schedule, p1.accepted_cyclic_ids, audit_store, all_logs)
+        completed_wfs, expected_total = _audit_completed_workflows(
+            schedule,
+            wf_map,
+            audit_store,
+            all_logs=all_logs,
+            all_delivered_logs=all_delivered_logs,
+            committed_before_finish=committed_before_finish_all,
+        )
+    return corrupted, lost_transitions, stale_commits, accepted_cyclic, completed_wfs, expected_total
+
+
 def run_blackbox_workload(
     orchestrator_cls: Callable[[WorkflowStore, ActivityExecutor], Any],
     schedule: WorkloadSchedule,
@@ -1635,14 +1892,17 @@ def run_blackbox_workload(
         committed_before_finish_all = set(p1.committed_before_finish)
         observed_commit_ms_all = dict(p1.observed_commit_ms)
         delivered_ms_all = dict(p1.delivered_ms_by_log_id)
+        late_commit_steps_all = set(p1.late_commit_steps)
+        crash_running_log_ids: set[int] = set()
         p2_logs: list[ActivityAttemptLog] = []
 
         if schedule.is_crash_restart:
             if not p1.crashed:
                 lost_transitions += max(1, schedule.crash_after_phase1_completed_steps - len(p1.done_steps))
             else:
-                b_lost, p1_surviving_outputs = _audit_crash_boundary(db_path, p1, expected_defs)
+                b_lost, p1_surviving_outputs, p1_running_at_crash = _audit_crash_boundary(db_path, p1, expected_defs)
                 lost_transitions += b_lost
+                crash_running_log_ids = _crash_running_log_ids(p1, p1_running_at_crash)
                 resume_ms = p1.end_ms + schedule.crash_resume_gap_ms
                 p2 = _drive_phase(
                     orchestrator_cls,
@@ -1667,30 +1927,26 @@ def run_blackbox_workload(
                 max_leaked = max(max_leaked, p2.leaked_slots)
                 persisted_during_run_all.update(p2.persisted_during_run)
                 committed_before_finish_all.update(p2.committed_before_finish)
+                late_commit_steps_all.update(p2.late_commit_steps)
                 for skey, ts in p2.observed_commit_ms.items():
                     observed_commit_ms_all.setdefault(skey, ts)
                 delivered_ms_all.update(p2.delivered_ms_by_log_id)
 
-        with WorkflowStore(db_path) as audit_store:
-            corrupted = max(corrupted, audit_store.count_corrupted_rows())
-            wf_map = {wf.workflow_id: wf for wf in audit_store.list_workflows()}
-            if schedule.is_crash_restart and p1.crashed:
-                lost_transitions += _audit_p2_retention(audit_store, p1_surviving_outputs, p2_logs)
-            stale_commits = _audit_stale_lease_steps(
-                audit_store,
-                all_logs,
-                delivered_ms_by_log_id=delivered_ms_all,
-                observed_commit_ms=observed_commit_ms_all,
-            )
-            accepted_cyclic = _detect_accepted_cycles(schedule, p1.accepted_cyclic_ids, audit_store, all_logs)
-            completed_wfs, expected_total = _audit_completed_workflows(
-                schedule,
-                wf_map,
-                audit_store,
-                all_logs=all_logs,
-                all_delivered_logs=all_delivered_logs,
-                committed_before_finish=committed_before_finish_all,
-            )
+        corrupted, lost_transitions, stale_commits, accepted_cyclic, completed_wfs, expected_total = _audit_final_db(
+            db_path,
+            schedule,
+            p1,
+            corrupted=corrupted,
+            lost_transitions=lost_transitions,
+            p1_surviving_outputs=p1_surviving_outputs,
+            p2_logs=p2_logs,
+            all_logs=all_logs,
+            all_delivered_logs=all_delivered_logs,
+            delivered_ms_all=delivered_ms_all,
+            observed_commit_ms_all=observed_commit_ms_all,
+            late_commit_steps_all=late_commit_steps_all,
+            committed_before_finish_all=committed_before_finish_all,
+        )
 
         post_cancel = sum(
             1 for log in all_logs if log.workflow_id in cancel_times and log.started_ms >= cancel_times[log.workflow_id]
@@ -1708,7 +1964,11 @@ def run_blackbox_workload(
                 concurrent_step_lease_overlaps=sum(1 for log in all_logs if log.lease_overlapped),
                 post_cancel_step_dispatches=post_cancel,
                 stalled_workflows=expected_total - completed_wfs,
-                max_step_recovery_ms=_audit_max_recovery_ms(all_logs, delivered_ms_by_log_id=delivered_ms_all),
+                max_step_recovery_ms=_audit_max_recovery_ms(
+                    all_logs,
+                    delivered_ms_by_log_id=delivered_ms_all,
+                    crash_running_log_ids=crash_running_log_ids,
+                ),
                 lost_committed_transitions=lost_transitions,
                 corrupted_state_rows=corrupted,
                 unbounded_step_retries=_audit_unbounded_retries(schedule.workflows, all_logs),

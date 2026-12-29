@@ -688,6 +688,55 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                     if leftover.exists():
                         real_rmtree(leftover)
 
+    def test_run_suite_in_offline_oci_colon_tmpdir_falls_back_to_tmp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-col-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            colon_dir = base / "a:b"
+            colon_dir.mkdir()
+            ws = base / "ws"
+            ws.mkdir()
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+            real_mkdtemp = tempfile.mkdtemp
+            recorded: list[tuple[str | None, str | None, str]] = []
+            seen_cmds: list[list[str]] = []
+
+            def _record_mkdtemp(
+                suffix: str | None = None,
+                prefix: str | None = None,
+                dir: str | None = None,
+            ) -> str:
+                created = real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+                recorded.append((prefix, dir, created))
+                return created
+
+            def _fake_exec(cmd: list[str], **_kwargs: object) -> _ContainerRunCapture:
+                seen_cmds.append(list(cmd))
+                return _capture_from_bytes(b"TAP version 13\n1..1\nok 1\n")
+
+            with (
+                mock.patch("tempfile.gettempdir", return_value=str(colon_dir)),
+                mock.patch("tempfile.mkdtemp", side_effect=_record_mkdtemp),
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(
+                    ml, "resolve_image_digest", return_value="docker.io/library/python@sha256:" + "a" * 64
+                ),
+                mock.patch.object(ml, "is_selinux_enforcing", return_value=True),
+                mock.patch.object(ml, "_execute_multilingual_container", side_effect=_fake_exec),
+            ):
+                res = run_suite_in_offline_oci(cfg, ws)
+
+            assert res.ok is True
+            assert res.passed is True
+            matches = [(d, c) for pfx, d, c in recorded if pfx == "proofrig-ml-stage-"]
+            assert matches
+            for chosen_dir, created in matches:
+                assert chosen_dir == "/tmp", (chosen_dir, created)
+                assert ":" not in created, created
+            assert len(seen_cmds) == 1
+            for idx, tok in enumerate(seen_cmds[0]):
+                if tok == "-v":
+                    assert len(seen_cmds[0][idx + 1].split(":")) == 3, seen_cmds[0][idx + 1]
+
 
 class MultilingualSandboxContainerE2ETests(unittest.TestCase):
     """Live offline OCI container E2E tests using ONLY preloaded `python:3.14-slim` and ZERO Python guest code."""

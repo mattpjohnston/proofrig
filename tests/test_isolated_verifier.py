@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib
 import inspect
 import json
@@ -27,7 +28,10 @@ from typing import Any, cast
 from unittest import mock
 
 import engine as engine_pkg
+from engine import coding_sandbox as cs
+from engine import eval_runner
 from engine.coding_sandbox import ApiEgressProxy, LoopbackToUnixBridge, _build_coding_container_args, _split_runtime_env
+from engine.pack import export_open_pack
 from engine.pr01_checkout import db as pr01_db
 from engine.pr01_checkout import implementations as pr01_impl
 from engine.pr01_checkout import starter as pr01_starter
@@ -2907,6 +2911,503 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                     shutil.rmtree(created_leftover[0])
             finally:
                 tempfile.tempdir = prev_tempdir
+
+    def test_oci_mount_tempdir_colon_fallback_across_real_callers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pf-col-e2e-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            colon_dir = base / "a:b"
+            colon_dir.mkdir()
+            ws = base / "ws"
+            ws.mkdir()
+            meta = base / "meta"
+            meta.mkdir()
+            open_pack = base / "pr02-open-pack"
+            export_open_pack("pr02", open_pack)
+
+            real_mkdtemp = tempfile.mkdtemp
+            recorded: list[tuple[str | None, str | None, str]] = []
+
+            def _record_mkdtemp(
+                suffix: str | None = None,
+                prefix: str | None = None,
+                dir: str | None = None,
+            ) -> str:
+                created = real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+                recorded.append((prefix, dir, created))
+                return created
+
+            ok_coding_res = cs.CodingSandboxResult(
+                launched=True,
+                exit_code=0,
+                timed_out=False,
+                wall_time_ms=1.0,
+                stdout_tail="",
+                stderr_tail="",
+                launch_error=None,
+                egress_blocked_count=0,
+                egress_blocked_events=(),
+                egress_allowed_count=0,
+                coding_egress_endpoints=(),
+            )
+
+            @contextlib.contextmanager
+            def _fake_egress_proxy(**_kwargs: Any) -> Any:
+                yield lambda: (0, 0, ())
+
+            early_outcome = mock.Mock(
+                timed_out=False,
+                cancelled=False,
+                error="early-stop",
+                image_missing=False,
+                protocol_error=False,
+                telemetry=None,
+                stderr_tail="",
+                stderr_truncated=False,
+                cleanup_failed=False,
+                exit_code=1,
+                implementation="s",
+                invariants={},
+                passed=False,
+                containers=(),
+            )
+            fake_manifest = pr03_fabric.CheckpointManifest(
+                checkpoint_id="ckpt-test",
+                chunk_size_bytes=1,
+                chunks=(),
+                total_bytes=0,
+                whole_sha256="0" * 64,
+            )
+
+            with (
+                mock.patch("tempfile.gettempdir", return_value=str(colon_dir)),
+                mock.patch("tempfile.mkdtemp", side_effect=_record_mkdtemp),
+            ):
+                # 1. coding_sandbox.probe_oci_uds_connect
+                with mock.patch.object(cs, "run_agent_in_coding_oci", return_value=ok_coding_res):
+                    probe_ok, probe_err = cs.probe_oci_uds_connect()
+                assert probe_ok is True
+                assert probe_err is None
+
+                # 2. coding_sandbox.run_agent_in_coding_oci (both OCI mount and short UDS tempdirs)
+                with (
+                    mock.patch.object(cs, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(cs, "is_selinux_enforcing", return_value=False),
+                    mock.patch.object(cs, "_managed_uds_egress_proxy", side_effect=_fake_egress_proxy),
+                    mock.patch.object(cs, "_execute_container", return_value=(False, False, 0, "", "", False, False)),
+                ):
+                    code_res = cs.run_agent_in_coding_oci(
+                        argv=("python3", "-c", "pass"),
+                        workspace=ws,
+                        meta_dir=meta,
+                        env={},
+                        allowed_endpoints=("https://api.example.invalid:443",),
+                        timeout_sec=5.0,
+                    )
+                assert code_res.launched is True
+                assert code_res.exit_code == 0
+
+                # 3. isolated_verifier staging (spec, pr01, pr02, pr03)
+                with (
+                    mock.patch("engine.sandbox.isolated_verifier.detect_runtime", return_value=("podman", "pm")),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._resolve_pinned_image_or_error",
+                        return_value=("sha256:" + "a" * 64, None),
+                    ),
+                    mock.patch("engine.sandbox.isolated_verifier.is_selinux_enforcing", return_value=False),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier.collect_spec_observations",
+                        return_value=(
+                            SpecObservation(
+                                impl_name="stub",
+                                expected_safe=True,
+                                telemetry_dict={"total_orders": 1},
+                            ),
+                        ),
+                    ),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._execute_container_with_stdin",
+                        return_value=(False, False, 1, b"", "early-stop", False, False),
+                    ),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._run_pr01_single_phase_isolated",
+                        return_value=early_outcome,
+                    ),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._run_pr02_schedule_isolated",
+                        return_value=early_outcome,
+                    ),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier.pr03_fabric.create_checkpoint_on_disk",
+                        return_value=fake_manifest,
+                    ),
+                    mock.patch(
+                        "engine.sandbox.isolated_verifier._run_pr03_single_phase_isolated",
+                        return_value=early_outcome,
+                    ),
+                ):
+                    grade_spec_isolated(scenario="pr01", submission_source="def check(t):\n    return True\n")
+                    Pr01OutOfContainerFixVerifier().grade_fix("class CheckoutApp:\n    pass\n")
+                    Pr02OutOfContainerFixVerifier().grade_fix("class BatchScheduler:\n    pass\n")
+                    Pr03OutOfContainerFixVerifier().grade_fix("class CheckpointFanout:\n    pass\n")
+
+                # 4. eval_runner staging (early-exit before spawning any agent or container)
+                with mock.patch.object(eval_runner, "_launch_coding_agent", side_effect=SandboxError("early-stop")):
+                    recs = eval_runner.run_eval(
+                        eval_runner.EvalConfig(
+                            pack_dir=open_pack,
+                            track="spec",
+                            agent_argv=(sys.executable, "-c", "pass"),
+                            grader_mode="local",
+                            output_path=base / "eval.jsonl",
+                        )
+                    )
+                assert len(recs) == 1
+                assert "early-stop" in str(recs[0]["incomplete_reason"]), recs[0]
+
+            expected_prefixes = (
+                "pr-uds-probe-",
+                "pr-egress-",
+                "pf-u-",
+                "proofrig-iso-spec-",
+                "pr-iso-",
+                "pr2-iso-",
+                "pr3-iso-",
+                "proofrig-eval-pr02-t1-",
+            )
+            for prefix in expected_prefixes:
+                matches = [(chosen_dir, created) for pfx, chosen_dir, created in recorded if pfx == prefix]
+                assert matches, f"Expected mkdtemp call for prefix {prefix!r}, got {recorded!r}"
+                for chosen_dir, created in matches:
+                    assert chosen_dir == "/tmp", (prefix, chosen_dir, created)
+                    assert ":" not in created, (prefix, created)
+
+    @staticmethod
+    def _make_ok_coding_result() -> cs.CodingSandboxResult:
+        return cs.CodingSandboxResult(
+            launched=True,
+            exit_code=0,
+            timed_out=False,
+            wall_time_ms=1.0,
+            stdout_tail="",
+            stderr_tail="",
+            launch_error=None,
+            egress_blocked_count=0,
+            egress_blocked_events=(),
+            egress_allowed_count=0,
+            coding_egress_endpoints=(),
+        )
+
+    @staticmethod
+    def _lock_workspace_with_symlink(workspace: Path, outside: Path) -> None:
+        locked = workspace / "locked"
+        nested = locked / "nested"
+        nested.mkdir(parents=True, mode=0o755)
+        (locked / "top.txt").write_text("x", encoding="utf-8")
+        (nested / "inner.txt").write_text("y", encoding="utf-8")
+        (locked / "ext_link").symlink_to(outside)
+        nested.chmod(0o555)
+        locked.chmod(0o555)
+
+    @staticmethod
+    def _force_cleanup_roots(roots: list[Path]) -> None:
+        for root in roots:
+            if root.exists():
+                for cur, dirnames, _ in os.walk(root):
+                    with contextlib.suppress(OSError):
+                        Path(cur).chmod(0o755)
+                    for name in dirnames:
+                        sub = Path(cur) / name
+                        if not sub.is_symlink():
+                            with contextlib.suppress(OSError):
+                                sub.chmod(0o755)
+                shutil.rmtree(root, ignore_errors=True)
+
+    def test_probe_oci_uds_connect_cleans_up_locked_subdir(self) -> None:
+        real_mkdtemp = tempfile.mkdtemp
+        created_roots: list[Path] = []
+
+        def _track_mkdtemp(
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | None = None,
+        ) -> str:
+            created = real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+            if prefix == "pr-uds-probe-":
+                created_roots.append(Path(created))
+            return created
+
+        ok_res = self._make_ok_coding_result()
+        with tempfile.TemporaryDirectory(prefix="pf-ext-", dir="/tmp") as ext_raw:
+            outside = Path(ext_raw) / "outside"
+            outside.mkdir(mode=0o755)
+            (outside / "keep.txt").write_text("keep", encoding="utf-8")
+            outside.chmod(0o555)
+            try:
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                    mock.patch.object(
+                        cs,
+                        "run_agent_in_coding_oci",
+                        side_effect=lambda **kw: (self._lock_workspace_with_symlink(kw["workspace"], outside), ok_res)[
+                            1
+                        ],
+                    ),
+                ):
+                    assert cs.probe_oci_uds_connect() == (True, None)
+                assert len(created_roots) == 1
+                assert not created_roots[0].exists()
+                assert (outside.stat().st_mode & 0o777) == 0o555
+                assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+                def _lock_then_raise(**kw: Any) -> cs.CodingSandboxResult:
+                    self._lock_workspace_with_symlink(kw["workspace"], outside)
+                    raise RuntimeError("probe-boom")
+
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                    mock.patch.object(cs, "run_agent_in_coding_oci", side_effect=_lock_then_raise),
+                ):
+                    _expect_raises(RuntimeError, cs.probe_oci_uds_connect)
+                assert len(created_roots) == 2
+                assert not created_roots[1].exists()
+                assert (outside.stat().st_mode & 0o777) == 0o555
+                assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+            finally:
+                outside.chmod(0o755)
+                self._force_cleanup_roots(created_roots)
+
+    def test_probe_oci_uds_connect_cleanup_retry_and_note_preservation(self) -> None:
+        real_mkdtemp = tempfile.mkdtemp
+        real_rmtree = shutil.rmtree
+        created_roots: list[Path] = []
+        rmtree_calls = 0
+
+        def _track_mkdtemp(
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | None = None,
+        ) -> str:
+            created = real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+            if prefix == "pr-uds-probe-":
+                created_roots.append(Path(created))
+            return created
+
+        def _fail_first_rmtree(path: Any) -> None:
+            nonlocal rmtree_calls
+            rmtree_calls += 1
+            if rmtree_calls == 1:
+                raise PermissionError("simulated eacces")
+            real_rmtree(path)
+
+        ok_res = self._make_ok_coding_result()
+        with tempfile.TemporaryDirectory(prefix="pf-ext-retry-", dir="/tmp") as ext_raw:
+            outside = Path(ext_raw) / "outside"
+            outside.mkdir(mode=0o755)
+            (outside / "keep.txt").write_text("keep", encoding="utf-8")
+            outside.chmod(0o555)
+            try:
+                # Force the unlock-and-retry path even when running as a privileged UID.
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                    mock.patch.object(cs.shutil, "rmtree", side_effect=_fail_first_rmtree),
+                    mock.patch.object(
+                        cs,
+                        "run_agent_in_coding_oci",
+                        side_effect=lambda **kw: (self._lock_workspace_with_symlink(kw["workspace"], outside), ok_res)[
+                            1
+                        ],
+                    ),
+                ):
+                    assert cs.probe_oci_uds_connect() == (True, None)
+                assert rmtree_calls == 2
+                assert not created_roots[0].exists()
+                assert (outside.stat().st_mode & 0o777) == 0o555
+                assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+                # Persistent cleanup OSError must attach as a note instead of masking primary exception.
+                raised: RuntimeError | None = None
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                    mock.patch.object(cs, "_safe_rmtree", side_effect=PermissionError("persistent cleanup failure")),
+                    mock.patch.object(cs, "run_agent_in_coding_oci", side_effect=RuntimeError("probe-boom")),
+                ):
+                    try:
+                        cs.probe_oci_uds_connect()
+                    except RuntimeError as exc:
+                        raised = exc
+                assert raised is not None
+                assert str(raised) == "probe-boom"
+                notes = getattr(raised, "__notes__", ())
+                assert any("Probe tempdir cleanup failed:" in n and "persistent cleanup failure" in n for n in notes), (
+                    notes
+                )
+
+                # When the probe body succeeds, a persistent cleanup OSError must propagate.
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                    mock.patch.object(cs, "_safe_rmtree", side_effect=PermissionError("persistent cleanup failure")),
+                    mock.patch.object(cs, "run_agent_in_coding_oci", return_value=ok_res),
+                ):
+                    _expect_raises(PermissionError, cs.probe_oci_uds_connect)
+            finally:
+                outside.chmod(0o755)
+                self._force_cleanup_roots(created_roots)
+
+    def test_safe_rmtree_ignores_exists_false_avoids_fwalk_and_uses_nofollow(self) -> None:
+        real_open = os.open
+        real_rmtree = shutil.rmtree
+        real_unlock = cs._unlock_dir_tree
+        recording = False
+        seen_opens: list[tuple[Any, int, int | None]] = []
+
+        def _checked_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if recording:
+                seen_opens.append((path, flags, dir_fd))
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def _record_unlock(path: Path) -> None:
+            nonlocal recording
+            recording = True
+            try:
+                real_unlock(path)
+            finally:
+                recording = False
+
+        rmtree_calls = 0
+
+        def _fail_first_rmtree(path: Any) -> None:
+            nonlocal rmtree_calls
+            rmtree_calls += 1
+            if rmtree_calls == 1:
+                raise PermissionError("simulated eacces")
+            real_rmtree(path)
+
+        with tempfile.TemporaryDirectory(prefix="pf-sr-", dir="/tmp") as base_raw:
+            base = Path(base_raw)
+            outside = base / "outside"
+            outside.mkdir(mode=0o755)
+            (outside / "keep.txt").write_text("keep", encoding="utf-8")
+            outside.chmod(0o555)
+            target = base / "target"
+            target.mkdir(mode=0o755)
+            self._lock_workspace_with_symlink(target, outside)
+            try:
+                # Path.exists() returning False on PermissionError must not cause silent early return.
+                with (
+                    mock.patch.object(Path, "exists", return_value=False),
+                    mock.patch.object(cs.os, "fwalk", side_effect=AssertionError("os.fwalk must not be called")),
+                    mock.patch.object(cs.os, "open", side_effect=_checked_open),
+                    mock.patch.object(cs, "_unlock_dir_tree", side_effect=_record_unlock),
+                    mock.patch.object(cs.shutil, "rmtree", side_effect=_fail_first_rmtree),
+                ):
+                    cs._safe_rmtree(target)
+
+                assert rmtree_calls == 2
+                assert not target.exists()
+                assert seen_opens, "Expected O_NOFOLLOW directory opens during unlock"
+                assert all(
+                    (flags & (os.O_NOFOLLOW | os.O_DIRECTORY)) == (os.O_NOFOLLOW | os.O_DIRECTORY)
+                    for _p, flags, _d in seen_opens
+                ), seen_opens
+                assert not any("ext_link" in str(p) or str(outside) in str(p) for p, _f, _d in seen_opens), seen_opens
+                assert (outside.stat().st_mode & 0o777) == 0o555
+                assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+                # Missing path still returns cleanly via FileNotFoundError.
+                cs._safe_rmtree(base / "does-not-exist")
+
+                # Persistent PermissionError raises even when Path.exists() returns False.
+                with (
+                    mock.patch.object(Path, "exists", return_value=False),
+                    mock.patch.object(cs.shutil, "rmtree", side_effect=PermissionError("still blocked")),
+                ):
+                    _expect_raises(PermissionError, lambda: cs._safe_rmtree(base / "persistent"))
+            finally:
+                outside.chmod(0o755)
+                self._force_cleanup_roots([target])
+
+    def test_unlock_dir_tree_closes_fds_and_handles_open_errors_and_retry_enoent(self) -> None:
+        real_open = os.open
+        real_close = os.close
+
+        def _run_case(tree: Path, fail_on_name: str | None, exc_to_raise: BaseException | None) -> set[int]:
+            open_fds: set[int] = set()
+
+            def _tracked_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                if fail_on_name is not None and path == fail_on_name and exc_to_raise is not None:
+                    raise exc_to_raise
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                open_fds.add(fd)
+                return fd
+
+            def _tracked_close(fd: int) -> None:
+                open_fds.discard(fd)
+                real_close(fd)
+
+            with (
+                mock.patch.object(cs.os, "open", side_effect=_tracked_open),
+                mock.patch.object(cs.os, "close", side_effect=_tracked_close),
+            ):
+                cs._unlock_dir_tree(tree)
+            return open_fds
+
+        with tempfile.TemporaryDirectory(prefix="pf-fd-", dir="/tmp") as base_raw:
+            tree = Path(base_raw) / "tree"
+            for name in ("a_first", "b_second", "c_third"):
+                (tree / name / "nested").mkdir(parents=True, mode=0o755)
+            # 1. Normal walk closes every opened descriptor.
+            assert _run_case(tree, None, None) == set()
+            # 2. Swapped-symlink/missing child errnos are skipped with zero leaked fds.
+            for skip_errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                assert _run_case(tree, "b_second", OSError(skip_errno, "skip")) == set()
+            # 3. Fatal EIO and KeyboardInterrupt mid-walk propagate with zero leaked fds.
+            for fatal in (OSError(errno.EIO, "io fail"), KeyboardInterrupt("stop")):
+                open_fds: set[int] = set()
+
+                def _fatal_open(
+                    path: Any,
+                    flags: int,
+                    mode: int = 0o777,
+                    *,
+                    dir_fd: int | None = None,
+                    _f: BaseException = fatal,
+                    _fds: set[int] = open_fds,
+                ) -> int:
+                    if len(_fds) >= 2:
+                        raise _f
+                    fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                    _fds.add(fd)
+                    return fd
+
+                def _fatal_close(fd: int, _fds: set[int] = open_fds) -> None:
+                    _fds.discard(fd)
+                    real_close(fd)
+
+                with (
+                    mock.patch.object(cs.os, "open", side_effect=_fatal_open),
+                    mock.patch.object(cs.os, "close", side_effect=_fatal_close),
+                ):
+                    raised: BaseException | None = None
+                    try:
+                        cs._unlock_dir_tree(tree)
+                    except BaseException as exc:
+                        raised = exc
+                assert type(raised) is type(fatal)
+                if isinstance(fatal, OSError):
+                    assert isinstance(raised, OSError)
+                    assert raised.errno == errno.EIO
+                assert open_fds == set()
+            # 4. FileNotFoundError on retry rmtree returns cleanly.
+            with (
+                mock.patch.object(cs, "_unlock_dir_tree") as mock_unlock,
+                mock.patch.object(
+                    cs.shutil,
+                    "rmtree",
+                    side_effect=[PermissionError("eacces"), FileNotFoundError("vanished")],
+                ),
+            ):
+                cs._safe_rmtree(tree)
+            assert mock_unlock.call_count == 1
 
     @staticmethod
     def _make_mock_private_provider(sid: str) -> PrivateIsolatedScenarioProvider:

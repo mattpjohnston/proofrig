@@ -311,6 +311,17 @@ class VerifyProofrigContractTests(unittest.TestCase):
                 return 200, "application/gzip", archive_bytes
             return 200, "text/html", b"<html><body>ProofRig Would you ship this patch?</body></html>"
 
+        real_spawn = mod._spawn_service
+
+        def _spawn_checking_restore(*args: Any, **kwargs: Any) -> Any:
+            before_int = signal.getsignal(signal.SIGINT)
+            before_term = signal.getsignal(signal.SIGTERM)
+            try:
+                return real_spawn(*args, **kwargs)
+            finally:
+                assert signal.getsignal(signal.SIGINT) is before_int
+                assert signal.getsignal(signal.SIGTERM) is before_term
+
         prev_int = signal.getsignal(signal.SIGINT)
         prev_term = signal.getsignal(signal.SIGTERM)
         try:
@@ -328,6 +339,7 @@ class VerifyProofrigContractTests(unittest.TestCase):
                 mock.patch.object(mod, "is_port_free", return_value=port_free),
                 mock.patch.object(mod, "port_owner_pids", return_value=[os.getpid()]),
                 mock.patch.object(mod, "http_request", side_effect=_fake_http),
+                mock.patch.object(mod, "_spawn_service", side_effect=_spawn_checking_restore),
                 mock.patch.object(mod.subprocess, "Popen", side_effect=_fake_popen),
             ):
                 code, payload = _invoke_helper_fn(
@@ -1085,9 +1097,14 @@ class VerifyProofrigContractTests(unittest.TestCase):
                 assert bridge_slow_err is not None
                 assert "web=True, bridge=False" in bridge_slow_err
 
-            # Delayed log-file open crossing deadline fails before calling Popen.
+    def test_spawn_service_deadline_and_signal_restore(self) -> None:
+        mod = _load_helper_module()
+        with tempfile.TemporaryDirectory(prefix="proofrig-vp-spawn-sig-") as tmp:
+            root = Path(tmp)
+            log_file = root / "slow.log"
+            log_file.write_text("ok\n")
             real_open = Path.open
-            clock["now"] = 10.0
+            clock = {"now": 10.0}
             spawn_calls: list[list[str]] = []
 
             def _slow_open(self_path: Path, *args: Any, **kwargs: Any) -> Any:
@@ -1095,29 +1112,37 @@ class VerifyProofrigContractTests(unittest.TestCase):
                     clock["now"] = 20.0
                 return real_open(self_path, *args, **kwargs)
 
-            with (
-                mock.patch.object(mod.time, "monotonic", side_effect=lambda: clock["now"]),
-                mock.patch.object(Path, "open", new=_slow_open),
-                mock.patch.object(
-                    mod.subprocess, "Popen", side_effect=lambda cmd, **_kw: spawn_calls.append(list(cmd))
-                ),
-            ):
-                sc, sp = _invoke_helper_fn(
-                    lambda _a: mod._spawn_service(
-                        "web",
-                        ["vite", "preview"],
-                        root,
-                        {},
-                        run_dir=root,
-                        state={"processes": {}},
-                        procs={},
-                        logs={"api": log_file, "web": root / "web.log"},
-                        stop_all=lambda _s: None,
-                        on_signal=lambda _s, _f: None,
-                        deadline=15.0,
+            prev_int = signal.getsignal(signal.SIGINT)
+            prev_term = signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.object(mod.time, "monotonic", side_effect=lambda: clock["now"]),
+                    mock.patch.object(Path, "open", new=_slow_open),
+                    mock.patch.object(
+                        mod.subprocess, "Popen", side_effect=lambda cmd, **_kw: spawn_calls.append(list(cmd))
                     ),
-                    argparse.Namespace(),
-                )
+                ):
+                    sc, sp = _invoke_helper_fn(
+                        lambda _a: mod._spawn_service(
+                            "web",
+                            ["vite", "preview"],
+                            root,
+                            {},
+                            run_dir=root,
+                            state={"processes": {}},
+                            procs={},
+                            logs={"api": log_file, "web": root / "web.log"},
+                            stop_all=lambda _s: None,
+                            on_signal=lambda _s, _f: None,
+                            deadline=15.0,
+                        ),
+                        argparse.Namespace(),
+                    )
+                assert signal.getsignal(signal.SIGINT) is prev_int
+                assert signal.getsignal(signal.SIGTERM) is prev_term
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
             assert sc == 1
             assert "timed out before starting web" in sp["error"]
             assert spawn_calls == []
@@ -1127,8 +1152,20 @@ class VerifyProofrigContractTests(unittest.TestCase):
         fake_build = {"fresh": True, "missing": [], "stale_web": [], "bundle_sha256": "b" * 64}
         with tempfile.TemporaryDirectory(prefix="proofrig-vp-badurl-") as tmp:
             root = Path(tmp)
+            # Place control and DEL chars in path position so urlparse alone accepts them.
             for idx, bad_url in enumerate(
-                ("http://[", "http://127.0.0.1:bad", "http://a b:80", "http://127.0.0.1:80\n")
+                (
+                    "http://[",
+                    "http://127.0.0.1:bad",
+                    "http://a b:80",
+                    "http://127.0.0.1:80\n",
+                    "http://127.0.0.1:80/a\x7fb",
+                    "http://127.0.0.1:80/a\x00b",
+                    "http://127.0.0.1:80/a\x07b",
+                    "http://127.0.0.1:80/a\x1bb",
+                    "http://127.0.0.1:80/a\tb",
+                    "http://127.0.0.1:80/a\rb",
+                )
             ):
                 run_bad = root / f"bad-url-{idx}"
                 run_bad.mkdir()
@@ -1153,15 +1190,19 @@ class VerifyProofrigContractTests(unittest.TestCase):
                         "compute_engine_hashes",
                         return_value={"file_count": 0, "files": {}, "tree_sha256": "0" * 64},
                     ),
+                    mock.patch.object(
+                        mod, "http_request", side_effect=AssertionError(f"http_request called for {bad_url!r}")
+                    ),
                 ):
                     dc, dp = _invoke_helper_fn(mod.cmd_doctor, argparse.Namespace(run_dir=str(run_bad)))
+                    ac, ap = _invoke_helper_fn(
+                        mod.cmd_api,
+                        argparse.Namespace(run_dir=str(run_bad), target="api", path="/api/health"),
+                    )
                 assert dc == 1
                 assert dp["ok"] is False
                 assert dp["checks"]["api_health_ok"] is False
-                ac, ap = _invoke_helper_fn(
-                    mod.cmd_api,
-                    argparse.Namespace(run_dir=str(run_bad), target="api", path="/api/health"),
-                )
+                assert dp["api_health"]["error"] == "missing or invalid api_url"
                 assert ac == 1
                 assert ap["ok"] is False
                 assert "invalid api_url" in ap["error"]

@@ -37,10 +37,10 @@ from engine.pack import get_scenario_pack_spec, validate_open_pack
 from engine.run_record import RUN_RECORD_SCHEMA_VERSION, validate_run_record
 from engine.sandbox.runtime import (
     DEFAULT_IMAGE,
+    IsolatedScenarioId,
     RuntimeKind,
     SandboxError,
     SandboxValidationError,
-    ScenarioId,
     SubmissionKind,
     _validate_image,
 )
@@ -73,7 +73,7 @@ OapVerdict = Literal["PASS", "AMBIGUOUS", "FAIL"]
 class OapScorerConfig:
     """Configuration for the ProofRig `oap.plugin.v1` held-out verification scorer."""
 
-    scenario: ScenarioId | None = None
+    scenario: IsolatedScenarioId | None = None
     pack_dir: Path | None = None
     track: SubmissionKind = "fix"
     grader_mode: GraderMode = "sandbox"
@@ -94,7 +94,7 @@ def _sanitize_metadata(raw: Mapping[str, str]) -> dict[str, str]:
     return sanitized
 
 
-def _scenario_display_id(scenario: ScenarioId | None) -> str:
+def _scenario_display_id(scenario: IsolatedScenarioId | None) -> str:
     if scenario is None:
         return ""
     return f"PR-{scenario[2:]}"
@@ -305,7 +305,7 @@ def _step_hunk_state(line: str, old_rem: int, new_rem: int) -> tuple[bool, int, 
     return False, 0, 0
 
 
-def validate_diff_for_tamper(diff_text: str, *, scenario: ScenarioId | None = None) -> str | None:
+def validate_diff_for_tamper(diff_text: str, *, scenario: IsolatedScenarioId | None = None) -> str | None:
     """Inspect a candidate unified diff fail-closed for forbidden paths, symlinks, or test tampering."""
     if "\x00" in diff_text:
         return "diff contains NUL bytes"
@@ -314,7 +314,9 @@ def validate_diff_for_tamper(diff_text: str, *, scenario: ScenarioId | None = No
 
     protected_harness_files: frozenset[str] = frozenset()
     if scenario is not None:
-        protected_harness_files = frozenset(p.lower() for p in get_scenario_pack_spec(scenario).protected_harness_files)
+        protected_harness_files = frozenset(
+            p.lower() for p in get_scenario_pack_spec(scenario, allow_private=True).protected_harness_files
+        )
 
     old_rem = 0
     new_rem = 0
@@ -397,7 +399,7 @@ def _copy_workdir_target_to_workspace(workspace: Path, *, work_dir_raw: str, tar
 def _apply_handoff_cli(handoff_path: Path) -> int:
     """Apply a validated candidate diff or single target file into `proofrig eval`'s clean starter workspace."""
     try:
-        scenario, target_file, diff_raw, work_dir_raw = load_handoff_payload(handoff_path)
+        scenario, target_file, diff_raw, work_dir_raw = load_handoff_payload(handoff_path, allow_private=True)
         workspace = Path(os.environ.get("PROOFRIG_WORKSPACE", ".")).resolve(strict=True)
         if workspace.is_symlink() or not workspace.is_dir():
             sys.stderr.write("Error: PROOFRIG_WORKSPACE is not a valid directory.\n")
@@ -480,7 +482,7 @@ def _format_record_summary(
 def _map_run_record_to_oap(record: Mapping[str, Any], *, scorer_name: str) -> dict[str, Any]:
     """Map a validated `run-record/v1` object deterministically onto an `oap.plugin.v1` response."""
     validate_run_record(record)
-    scenario = cast(ScenarioId, record["scenario"])
+    scenario = cast(IsolatedScenarioId, record["scenario"])
     scenario_id = _scenario_display_id(scenario)
     grader_mode = cast(GraderMode, record["grader_mode"])
     primary_code = str(record["primary_code"])
@@ -594,7 +596,7 @@ def _validate_request_envelope(
     return raw_exit, diff_text, work_dir_raw.strip(), agent_name, model_id
 
 
-def _validate_and_resolve_config(config: OapScorerConfig) -> ScenarioId:
+def _validate_and_resolve_config(config: OapScorerConfig) -> IsolatedScenarioId:
     if config.track not in _VALID_TRACKS:
         raise SandboxValidationError(f"Unsupported track: {config.track!r}")
     if config.grader_mode not in _VALID_GRADER_MODES:
@@ -607,20 +609,20 @@ def _validate_and_resolve_config(config: OapScorerConfig) -> ScenarioId:
         _validate_image(config.image)
 
     if config.pack_dir is not None:
-        manifest = validate_open_pack(config.pack_dir)
-        pack_scenario = normalize_scenario_id(str(manifest["scenario"]))
-        if config.scenario is not None and normalize_scenario_id(config.scenario) != pack_scenario:
+        manifest = validate_open_pack(config.pack_dir, allow_private=True)
+        pack_scenario = normalize_scenario_id(str(manifest["scenario"]), allow_private=True)
+        if config.scenario is not None and normalize_scenario_id(config.scenario, allow_private=True) != pack_scenario:
             raise SandboxValidationError(f"scenario {config.scenario!r} conflicts with pack scenario {pack_scenario!r}")
         return pack_scenario
 
     if config.scenario is None:
         raise SandboxValidationError("Either --scenario / PROOFRIG_SCENARIO_ID or --pack / PROOFRIG_PACK is required.")
-    return normalize_scenario_id(config.scenario)
+    return normalize_scenario_id(config.scenario, allow_private=True)
 
 
 def _precheck_metadata(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     config: OapScorerConfig,
     primary_code: str,
     extra: Mapping[str, str] | None = None,
@@ -647,7 +649,7 @@ def _precheck_metadata(
 
 def _run_fail_closed_prechecks(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     config: OapScorerConfig,
     target_file: str,
     exit_code: int,
@@ -698,7 +700,7 @@ def _run_fail_closed_prechecks(
     return None
 
 
-def _make_infra_ambiguous(scenario: ScenarioId, config: OapScorerConfig, summary: str) -> dict[str, Any]:
+def _make_infra_ambiguous(scenario: IsolatedScenarioId, config: OapScorerConfig, summary: str) -> dict[str, Any]:
     return _make_verdict_response(
         scorer_name=config.scorer_name,
         verdict="AMBIGUOUS",
@@ -716,7 +718,7 @@ def _make_infra_ambiguous(scenario: ScenarioId, config: OapScorerConfig, summary
 
 def _execute_eval_and_map(
     *,
-    scenario: ScenarioId,
+    scenario: IsolatedScenarioId,
     config: OapScorerConfig,
     target_file: str,
     diff_text: str,
@@ -804,7 +806,7 @@ def score_oap_request(request: Mapping[str, Any], config: OapScorerConfig) -> di
     except (SandboxValidationError, OSError, ValueError) as exc:
         return _make_error_response(str(exc))
 
-    spec = get_scenario_pack_spec(scenario)
+    spec = get_scenario_pack_spec(scenario, allow_private=True)
     target_file = spec.fix_target_file if config.track == "fix" else spec.spec_target_file
     precheck_failure = _run_fail_closed_prechecks(
         scenario=scenario,
@@ -832,7 +834,7 @@ def _add_oap_score_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--scenario",
         default=None,
-        help="Scenario ID (pr01, pr02, pr03, PR-01..PR-03; env: PROOFRIG_SCENARIO_ID).",
+        help="Scenario ID (pr01, pr02, pr03, PR-01..PR-03, or installed private scenario; env: PROOFRIG_SCENARIO_ID).",
     )
     parser.add_argument(
         "--pack",
@@ -958,7 +960,7 @@ def resolve_scorer_config(
     environ = os.environ if env is None else env
 
     raw_scenario = _pick_cli_or_env(args, "scenario", environ, "PROOFRIG_SCENARIO_ID")
-    scenario = normalize_scenario_id(raw_scenario) if raw_scenario is not None else None
+    scenario = normalize_scenario_id(raw_scenario, allow_private=True) if raw_scenario is not None else None
     pack_dir = _pick_path_option(args, "pack", environ, "PROOFRIG_PACK")
 
     raw_track = _pick_cli_or_env(args, "track", environ, "PROOFRIG_TRACK", "fix") or "fix"

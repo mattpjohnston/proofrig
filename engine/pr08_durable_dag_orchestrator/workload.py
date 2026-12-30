@@ -9,11 +9,9 @@ import hashlib
 import hmac
 import inspect
 import itertools
-import os
 import sqlite3
 import sys
 import tempfile
-import threading
 import types
 import weakref
 from collections import deque
@@ -21,7 +19,6 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
 
 from .activity_client import (
     ActivityAttemptLog,
@@ -37,228 +34,6 @@ _CYCLE_FALLBACK_HORIZON_MS = 20_000.0
 _MAX_TICK_LIMIT = 4_000
 _MAX_OBJECT_WALK_NODES = 20_000
 _ORIG_SQLITE_CONNECT = sqlite3.connect
-_MONITOR_TOOL_CANDIDATES = (4, 3, 5, 2, 1, 0)
-_MONITOR_MASK = sys.monitoring.events.CALL | sys.monitoring.events.C_RETURN | sys.monitoring.events.C_RAISE
-
-
-@dataclass(slots=True)
-class _ActiveDbHook:
-    db_path: Path
-    resolved_path: Path
-    inode_key: tuple[int, int] | None
-    owner_thread_id: int
-    poll_lock: threading.Lock
-    poll_owner: Callable[[bool], None]
-    poll_helper: Callable[[], None]
-    trace_cb: Callable[[str], None]
-    closed: bool = False
-
-
-@dataclass(slots=True)
-class _HookRegistry:
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    by_path: dict[Path, list[_ActiveDbHook]] = field(default_factory=dict)
-    by_inode: dict[tuple[int, int], list[_ActiveDbHook]] = field(default_factory=dict)
-    pending_attach: list[tuple[sqlite3.Connection, _ActiveDbHook, int]] = field(default_factory=list)
-    tool_id: int | None = None
-    audit_hook_installed: bool = False
-
-
-_HOOK_REGISTRY = _HookRegistry()
-_THREAD_LOCAL = threading.local()
-
-
-def _resolve_sqlite_target(raw_db: object) -> tuple[Path | None, tuple[int, int] | None]:
-    if isinstance(raw_db, os.PathLike):
-        raw_db = os.fspath(raw_db)
-    if isinstance(raw_db, bytes):
-        with contextlib.suppress(ValueError):
-            raw_db = os.fsdecode(raw_db)
-    if not isinstance(raw_db, str) or raw_db in {"", ":memory:"}:
-        return None, None
-    path_str = raw_db
-    if raw_db.startswith("file:"):
-        parsed = urlsplit(raw_db)
-        if parsed.path in {"", ":memory:"} or "memory" in parse_qs(parsed.query).get("mode", ()):
-            return None, None
-        path_str = unquote(parsed.path)
-    try:
-        resolved = Path(path_str).resolve(strict=False)
-    except OSError, ValueError:
-        return None, None
-    inode_key: tuple[int, int] | None = None
-    with contextlib.suppress(OSError, ValueError):
-        st = resolved.stat()
-        inode_key = (st.st_dev, st.st_ino)
-    return resolved, inode_key
-
-
-def _match_active_hook(raw_db: object) -> _ActiveDbHook | None:
-    resolved, inode_key = _resolve_sqlite_target(raw_db)
-    if resolved is None and inode_key is None:
-        return None
-    with _HOOK_REGISTRY.lock:
-        if resolved is not None:
-            hooks = _HOOK_REGISTRY.by_path.get(resolved)
-            if hooks:
-                for hook in reversed(hooks):
-                    if not hook.closed:
-                        return hook
-        if inode_key is not None:
-            hooks = _HOOK_REGISTRY.by_inode.get(inode_key)
-            if hooks:
-                for hook in reversed(hooks):
-                    if not hook.closed:
-                        return hook
-    return None
-
-
-def _invoke_hook_poll(hook: _ActiveDbHook, *, force: bool = False) -> None:
-    in_poll: set[int] | None = getattr(_THREAD_LOCAL, "in_poll", None)
-    if in_poll is None:
-        in_poll = set()
-        _THREAD_LOCAL.in_poll = in_poll
-    hook_id = id(hook)
-    if hook_id in in_poll:
-        return
-    in_poll.add(hook_id)
-    try:
-        with hook.poll_lock:
-            if hook.closed:
-                return
-            if threading.get_ident() == hook.owner_thread_id:
-                hook.poll_owner(force)
-            else:
-                hook.poll_helper()
-    finally:
-        in_poll.discard(hook_id)
-
-
-def _pop_pending_for_thread(tid_th: int) -> list[tuple[sqlite3.Connection, _ActiveDbHook, int]]:
-    batch: list[tuple[sqlite3.Connection, _ActiveDbHook, int]] = []
-    with _HOOK_REGISTRY.lock:
-        if not _HOOK_REGISTRY.pending_attach:
-            if _HOOK_REGISTRY.tool_id is not None:
-                sys.monitoring.set_events(_HOOK_REGISTRY.tool_id, 0)
-            return batch
-        keep: list[tuple[sqlite3.Connection, _ActiveDbHook, int]] = []
-        for entry in _HOOK_REGISTRY.pending_attach:
-            _conn, hook, owner_tid = entry
-            if hook.closed:
-                continue
-            if owner_tid == tid_th:
-                batch.append(entry)
-            else:
-                keep.append(entry)
-        _HOOK_REGISTRY.pending_attach = keep
-        if not keep and not batch and _HOOK_REGISTRY.tool_id is not None:
-            sys.monitoring.set_events(_HOOK_REGISTRY.tool_id, 0)
-    return batch
-
-
-def _flush_pending_for_thread(*, drop_uninitialized: bool) -> None:
-    batch = _pop_pending_for_thread(threading.get_ident())
-    if not batch:
-        return
-    requeue: list[tuple[sqlite3.Connection, _ActiveDbHook, int]] = []
-    for conn, hook, owner_tid in batch:
-        if hook.closed or not isinstance(conn, sqlite3.Connection):
-            continue
-        try:
-            sqlite3.Connection.set_trace_callback(conn, hook.trace_cb)
-        except sqlite3.ProgrammingError:
-            if not drop_uninitialized:
-                requeue.append((conn, hook, owner_tid))
-        except sqlite3.Error:
-            continue
-    with _HOOK_REGISTRY.lock:
-        _HOOK_REGISTRY.pending_attach.extend(entry for entry in requeue if not entry[1].closed)
-        if not _HOOK_REGISTRY.pending_attach and _HOOK_REGISTRY.tool_id is not None:
-            sys.monitoring.set_events(_HOOK_REGISTRY.tool_id, 0)
-
-
-def _on_monitor_return(*_args: object) -> None:
-    _flush_pending_for_thread(drop_uninitialized=False)
-
-
-def _on_monitor_raise(*_args: object) -> None:
-    _THREAD_LOCAL.connecting_hook = None
-    _flush_pending_for_thread(drop_uninitialized=True)
-
-
-def _sqlite_connect_audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if getattr(_THREAD_LOCAL, "suspend_internal", False):
-        return
-    if event == "sqlite3.connect":
-        _THREAD_LOCAL.connecting_hook = None
-        if not args:
-            return
-        hook = _match_active_hook(args[0])
-        if hook is not None:
-            _THREAD_LOCAL.connecting_hook = hook
-            _invoke_hook_poll(hook, force=False)
-    elif event == "sqlite3.connect/handle":
-        hook = getattr(_THREAD_LOCAL, "connecting_hook", None)
-        _THREAD_LOCAL.connecting_hook = None
-        if hook is not None and args and isinstance(args[0], sqlite3.Connection):
-            with _HOOK_REGISTRY.lock:
-                if not hook.closed:
-                    _HOOK_REGISTRY.pending_attach.append((args[0], hook, threading.get_ident()))
-                    if _HOOK_REGISTRY.tool_id is not None:
-                        sys.monitoring.set_events(_HOOK_REGISTRY.tool_id, _MONITOR_MASK)
-
-
-def _ensure_sqlite_audit_hook() -> None:
-    with _HOOK_REGISTRY.lock:
-        if not _HOOK_REGISTRY.audit_hook_installed:
-            sys.addaudithook(_sqlite_connect_audit_hook)
-            _HOOK_REGISTRY.audit_hook_installed = True
-
-
-def _register_db_hook(hook: _ActiveDbHook) -> None:
-    _ensure_sqlite_audit_hook()
-    with _HOOK_REGISTRY.lock:
-        if _HOOK_REGISTRY.tool_id is None:
-            for tid in _MONITOR_TOOL_CANDIDATES:
-                if sys.monitoring.get_tool(tid) is None:
-                    sys.monitoring.use_tool_id(tid, "proofrig_pr08_trace")
-                    sys.monitoring.register_callback(tid, sys.monitoring.events.CALL, _on_monitor_return)
-                    sys.monitoring.register_callback(tid, sys.monitoring.events.C_RETURN, _on_monitor_return)
-                    sys.monitoring.register_callback(tid, sys.monitoring.events.C_RAISE, _on_monitor_raise)
-                    _HOOK_REGISTRY.tool_id = tid
-                    break
-        _HOOK_REGISTRY.by_path.setdefault(hook.resolved_path, []).append(hook)
-        if hook.inode_key is not None:
-            _HOOK_REGISTRY.by_inode.setdefault(hook.inode_key, []).append(hook)
-
-
-def _unregister_db_hook(hook: _ActiveDbHook) -> None:
-    with _HOOK_REGISTRY.lock:
-        path_hooks = _HOOK_REGISTRY.by_path.get(hook.resolved_path)
-        if path_hooks is not None:
-            remaining = [h for h in path_hooks if h is not hook]
-            if remaining:
-                _HOOK_REGISTRY.by_path[hook.resolved_path] = remaining
-            else:
-                _HOOK_REGISTRY.by_path.pop(hook.resolved_path, None)
-        if hook.inode_key is not None:
-            inode_hooks = _HOOK_REGISTRY.by_inode.get(hook.inode_key)
-            if inode_hooks is not None:
-                remaining_i = [h for h in inode_hooks if h is not hook]
-                if remaining_i:
-                    _HOOK_REGISTRY.by_inode[hook.inode_key] = remaining_i
-                else:
-                    _HOOK_REGISTRY.by_inode.pop(hook.inode_key, None)
-        _HOOK_REGISTRY.pending_attach = [entry for entry in _HOOK_REGISTRY.pending_attach if entry[1] is not hook]
-        if _HOOK_REGISTRY.tool_id is not None and (not _HOOK_REGISTRY.pending_attach or not _HOOK_REGISTRY.by_path):
-            sys.monitoring.set_events(_HOOK_REGISTRY.tool_id, 0)
-        if not _HOOK_REGISTRY.by_path and not _HOOK_REGISTRY.by_inode and _HOOK_REGISTRY.tool_id is not None:
-            free_tid = _HOOK_REGISTRY.tool_id
-            _HOOK_REGISTRY.tool_id = None
-            sys.monitoring.register_callback(free_tid, sys.monitoring.events.CALL, None)
-            sys.monitoring.register_callback(free_tid, sys.monitoring.events.C_RETURN, None)
-            sys.monitoring.register_callback(free_tid, sys.monitoring.events.C_RAISE, None)
-            sys.monitoring.free_tool_id(free_tid)
 
 
 def _open_internal_sqlite_conn(
@@ -267,12 +42,7 @@ def _open_internal_sqlite_conn(
     query_only: bool = False,
     busy_timeout_ms: int = 5000,
 ) -> sqlite3.Connection:
-    prev_suspend = bool(getattr(_THREAD_LOCAL, "suspend_internal", False))
-    _THREAD_LOCAL.suspend_internal = True
-    try:
-        conn = _ORIG_SQLITE_CONNECT(str(db_path), timeout=15.0, isolation_level=None)
-    finally:
-        _THREAD_LOCAL.suspend_internal = prev_suspend
+    conn = _ORIG_SQLITE_CONNECT(str(db_path), timeout=15.0, isolation_level=None)
     try:
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         if query_only:
@@ -1685,10 +1455,12 @@ def _drop_step_transition_audit(db_path: Path, *, busy_timeout_ms: int = 5000) -
             """
             DROP TRIGGER IF EXISTS _pr08_trg_steps_upd;
             DROP TRIGGER IF EXISTS _pr08_trg_steps_ins;
+            DROP TRIGGER IF EXISTS _pr08_trg_steps_upd_out;
+            DROP TRIGGER IF EXISTS _pr08_trg_steps_ins_out;
             DROP TRIGGER IF EXISTS _pr08_trg_payloads_upd;
             DROP TRIGGER IF EXISTS _pr08_trg_payloads_ins;
             DROP TABLE IF EXISTS _pr08_step_transitions;
-            DROP TABLE IF EXISTS _pr08_output_writes;
+            DROP TABLE IF EXISTS _pr08_output_events;
             """
         )
     finally:
@@ -1769,25 +1541,67 @@ def _install_step_transition_audit(db_path: Path) -> None:
                     NULL, NEW.next_ready_ms, NULL, NEW.updated_ms
                 );
             END;
-            CREATE TABLE _pr08_output_writes (
+            CREATE TABLE _pr08_output_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 workflow_id TEXT NOT NULL,
                 step_id TEXT NOT NULL,
-                payload_text TEXT NOT NULL
+                event_kind TEXT NOT NULL,
+                step_status TEXT,
+                payload_text TEXT
             );
+            CREATE TRIGGER _pr08_trg_steps_ins_out
+            AFTER INSERT ON steps
+            WHEN NEW.status = 'SUCCEEDED'
+            BEGIN
+                INSERT INTO _pr08_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+                VALUES (
+                    NEW.workflow_id,
+                    NEW.step_id,
+                    'STEP_SUCCEEDED',
+                    NEW.status,
+                    (SELECT payload_text FROM step_payloads
+                     WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output')
+                );
+            END;
+            CREATE TRIGGER _pr08_trg_steps_upd_out
+            AFTER UPDATE ON steps
+            WHEN NEW.status = 'SUCCEEDED'
+            BEGIN
+                INSERT INTO _pr08_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+                VALUES (
+                    NEW.workflow_id,
+                    NEW.step_id,
+                    'STEP_SUCCEEDED',
+                    NEW.status,
+                    (SELECT payload_text FROM step_payloads
+                     WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output')
+                );
+            END;
             CREATE TRIGGER _pr08_trg_payloads_ins
             AFTER INSERT ON step_payloads
             WHEN NEW.kind = 'output'
             BEGIN
-                INSERT INTO _pr08_output_writes (workflow_id, step_id, payload_text)
-                VALUES (NEW.workflow_id, NEW.step_id, NEW.payload_text);
+                INSERT INTO _pr08_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+                VALUES (
+                    NEW.workflow_id,
+                    NEW.step_id,
+                    'PAYLOAD',
+                    (SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id),
+                    NEW.payload_text
+                );
             END;
             CREATE TRIGGER _pr08_trg_payloads_upd
             AFTER UPDATE ON step_payloads
             WHEN NEW.kind = 'output'
             BEGIN
-                INSERT INTO _pr08_output_writes (workflow_id, step_id, payload_text)
-                VALUES (NEW.workflow_id, NEW.step_id, NEW.payload_text);
+                INSERT INTO _pr08_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+                VALUES (
+                    NEW.workflow_id,
+                    NEW.step_id,
+                    'PAYLOAD',
+                    (SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id),
+                    NEW.payload_text
+                );
             END;
             """
         )
@@ -1819,164 +1633,42 @@ def _seed_known_outputs(
     return outputs, succeeded_steps
 
 
-def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
-    msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
-
-
-def _apply_committed_step_outputs(
-    step_rows: list[tuple[Any, Any, Any, Any]],
-    orphan_rows: list[tuple[Any, Any, Any]],
+def _observe_output_events(
+    observer_conn: sqlite3.Connection,
     cyclic_ids: frozenset[str],
     *,
+    output_cursor: list[int],
     known_outputs: dict[tuple[str, str], str],
     succeeded_steps: set[tuple[str, str]],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
-    for wid_raw, sid_raw, status_raw, payload_raw in step_rows:
+    rows = observer_conn.execute(
+        "SELECT id, workflow_id, step_id, event_kind, step_status, payload_text "
+        "FROM _pr08_output_events WHERE id > ? ORDER BY id",
+        (output_cursor[0],),
+    ).fetchall()
+    for oid_raw, wid_raw, sid_raw, kind_raw, status_raw, payload_raw in rows:
+        output_cursor[0] = int(oid_raw)
         wid = str(wid_raw)
         if wid in cyclic_ids:
             continue
         skey = (wid, str(sid_raw))
-        if str(status_raw) == "SUCCEEDED":
+        kind = str(kind_raw)
+        if kind == "STEP_SUCCEEDED":
             succeeded_steps.add(skey)
             if payload_raw is not None:
                 payload_text = str(payload_raw)
                 prev = known_outputs.setdefault(skey, payload_text)
                 if payload_text != prev:
                     late_retry_stale_steps.add(skey)
-        elif skey in succeeded_steps:
-            late_retry_stale_steps.add(skey)
-    for wid_raw, sid_raw, payload_raw in orphan_rows:
-        wid = str(wid_raw)
-        if wid in cyclic_ids:
-            continue
-        skey = (wid, str(sid_raw))
-        prev = known_outputs.get(skey)
-        if prev is not None and str(payload_raw) != prev:
-            late_retry_stale_steps.add(skey)
-
-
-def _observe_committed_outputs(
-    read_conn: sqlite3.Connection,
-    cyclic_ids: frozenset[str],
-    *,
-    output_cursor: list[int],
-    known_outputs: dict[tuple[str, str], str],
-    succeeded_steps: set[tuple[str, str]],
-    late_retry_stale_steps: set[tuple[str, str]],
-) -> None:
-    # Drain post-publication payload writes BEFORE recording newly committed outputs so
-    # drafts replaced before commit pass cleanly while post-publication overwrites fail.
-    write_rows = read_conn.execute(
-        "SELECT id, workflow_id, step_id, payload_text FROM _pr08_output_writes WHERE id > ? ORDER BY id",
-        (output_cursor[0],),
-    ).fetchall()
-    next_cursor = output_cursor[0]
-    pending_stale: set[tuple[str, str]] = set()
-    for oid_raw, wid_raw, sid_raw, payload_raw in write_rows:
-        next_cursor = int(oid_raw)
-        wid = str(wid_raw)
-        if wid in cyclic_ids:
-            continue
-        skey = (wid, str(sid_raw))
-        prev = known_outputs.get(skey)
-        if prev is not None and str(payload_raw) != prev:
-            pending_stale.add(skey)
-    step_rows = read_conn.execute(
-        "SELECT s.workflow_id, s.step_id, s.status, p.payload_text "
-        "FROM steps s "
-        "LEFT JOIN step_payloads p "
-        "ON p.workflow_id = s.workflow_id AND p.step_id = s.step_id AND p.kind = 'output'"
-    ).fetchall()
-    orphan_rows: list[tuple[Any, Any, Any]] = []
-    if known_outputs:
-        orphan_rows = read_conn.execute(
-            "SELECT workflow_id, step_id, payload_text FROM step_payloads WHERE kind = 'output'"
-        ).fetchall()
-    output_cursor[0] = next_cursor
-    late_retry_stale_steps.update(pending_stale)
-    _apply_committed_step_outputs(
-        step_rows,
-        orphan_rows,
-        cyclic_ids,
-        known_outputs=known_outputs,
-        succeeded_steps=succeeded_steps,
-        late_retry_stale_steps=late_retry_stale_steps,
-    )
-
-
-def _make_commit_output_poller(
-    db_path: Path,
-    observer_conn: sqlite3.Connection,
-    commit_observer_conn: sqlite3.Connection,
-    cyclic_ids: frozenset[str],
-    *,
-    output_cursor: list[int],
-    known_outputs: dict[tuple[str, str], str],
-    succeeded_steps: set[tuple[str, str]],
-    late_retry_stale_steps: set[tuple[str, str]],
-) -> tuple[Callable[[bool], None], Callable[[], None]]:
-    dv_init_row = commit_observer_conn.execute("PRAGMA data_version").fetchone()
-    last_data_version = [int(dv_init_row[0]) if dv_init_row is not None else 0]
-
-    def _poll_owner(force: bool) -> None:
-        if not force:
-            try:
-                dv_row = commit_observer_conn.execute("PRAGMA data_version").fetchone()
-                dv = int(dv_row[0]) if dv_row is not None else last_data_version[0]
-                if dv == last_data_version[0]:
-                    return
-                _observe_committed_outputs(
-                    commit_observer_conn,
-                    cyclic_ids,
-                    output_cursor=output_cursor,
-                    known_outputs=known_outputs,
-                    succeeded_steps=succeeded_steps,
-                    late_retry_stale_steps=late_retry_stale_steps,
-                )
-                last_data_version[0] = dv
-            except sqlite3.OperationalError as exc:
-                if not _is_sqlite_lock_error(exc):
-                    raise
-            return
-        _observe_committed_outputs(
-            observer_conn,
-            cyclic_ids,
-            output_cursor=output_cursor,
-            known_outputs=known_outputs,
-            succeeded_steps=succeeded_steps,
-            late_retry_stale_steps=late_retry_stale_steps,
-        )
-        with contextlib.suppress(sqlite3.Error):
-            dv_row = commit_observer_conn.execute("PRAGMA data_version").fetchone()
-            if dv_row is not None:
-                last_data_version[0] = int(dv_row[0])
-
-    def _poll_helper() -> None:
-        try:
-            helper_conn = _open_internal_sqlite_conn(db_path, query_only=True, busy_timeout_ms=0)
-        except sqlite3.OperationalError as exc:
-            if not _is_sqlite_lock_error(exc):
-                raise
-            return
-        try:
-            _observe_committed_outputs(
-                helper_conn,
-                cyclic_ids,
-                output_cursor=output_cursor,
-                known_outputs=known_outputs,
-                succeeded_steps=succeeded_steps,
-                late_retry_stale_steps=late_retry_stale_steps,
-            )
-        except sqlite3.OperationalError as exc:
-            if not _is_sqlite_lock_error(exc):
-                raise
-        finally:
-            with contextlib.suppress(sqlite3.Error):
-                helper_conn.close()
-
-    return _poll_owner, _poll_helper
+        elif kind == "PAYLOAD":
+            payload_text = str(payload_raw)
+            prev = known_outputs.get(skey)
+            if prev is not None:
+                if payload_text != prev:
+                    late_retry_stale_steps.add(skey)
+            elif skey in succeeded_steps or status_raw == "SUCCEEDED":
+                known_outputs[skey] = payload_text
 
 
 def _seed_known_leases(
@@ -2277,6 +1969,8 @@ def _finalize_phase(
     observe_transitions: Callable[[], None] | None = None,
 ) -> int:
     if crashed:
+        if observe_transitions is not None:
+            observe_transitions()
         return max(max_leaked, executor.unreleased_idle_slots())
     # Measure leaks BEFORE shutdown so releasing stranded slots inside shutdown() cannot hide them.
     max_leaked = max(max_leaked, executor.leaked_worker_slots())
@@ -2385,54 +2079,17 @@ def _close_phase_resources(
     executor: _AuditingActivityExecutor | None,
     orch: Any,
     *,
-    db_hook: _ActiveDbHook | None,
-    commit_observer_conn: sqlite3.Connection | None,
     observer_conn: sqlite3.Connection | None,
 ) -> None:
-    if db_hook is not None:
-        with db_hook.poll_lock:
-            db_hook.closed = True
-        _unregister_db_hook(db_hook)
-    if isinstance(store._conn, sqlite3.Connection):
-        with contextlib.suppress(sqlite3.Error):
-            sqlite3.Connection.set_trace_callback(store._conn, None)
-    if executor is not None:
-        executor.set_before_advance_hook(None)
-    store.set_clock(None)
-    _close_learner_connections(orch, store._conn)
-    if commit_observer_conn is not None:
-        with contextlib.suppress(sqlite3.Error):
-            commit_observer_conn.close()
-    if observer_conn is not None:
-        with contextlib.suppress(sqlite3.Error):
-            observer_conn.close()
-
-
-def _create_phase_db_hook(
-    db_path: Path,
-    poll_owner: Callable[[bool], None],
-    poll_helper: Callable[[], None],
-) -> _ActiveDbHook:
-    resolved_path, inode_key = _resolve_sqlite_target(db_path)
-    hook_holder: list[_ActiveDbHook] = []
-
-    def _trace_cb(_sql: str) -> None:
-        if hook_holder:
-            _invoke_hook_poll(hook_holder[0], force=False)
-
-    hook = _ActiveDbHook(
-        db_path=db_path,
-        resolved_path=resolved_path if resolved_path is not None else db_path,
-        inode_key=inode_key,
-        owner_thread_id=threading.get_ident(),
-        poll_lock=threading.Lock(),
-        poll_owner=poll_owner,
-        poll_helper=poll_helper,
-        trace_cb=_trace_cb,
-    )
-    hook_holder.append(hook)
-    _register_db_hook(hook)
-    return hook
+    try:
+        if executor is not None:
+            executor.set_before_advance_hook(None)
+        store.set_clock(None)
+        _close_learner_connections(orch, store._conn)
+    finally:
+        if observer_conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                observer_conn.close()
 
 
 def _merge_seeded_outputs(
@@ -2443,9 +2100,25 @@ def _merge_seeded_outputs(
 ) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
     seeded_outputs, succeeded_steps = _seed_known_outputs(observer_conn, cyclic_ids)
     known_outputs = dict(prior_known_outputs) if prior_known_outputs is not None else {}
+    for skey in known_outputs:
+        if skey not in succeeded_steps:
+            late_retry_stale_steps.add(skey)
+    succeeded_steps.update(known_outputs)
     for skey, val in seeded_outputs.items():
         if known_outputs.setdefault(skey, val) != val:
             late_retry_stale_steps.add(skey)
+    if known_outputs:
+        orphan_rows = observer_conn.execute(
+            "SELECT workflow_id, step_id, payload_text FROM step_payloads WHERE kind = 'output'"
+        ).fetchall()
+        for wid_raw, sid_raw, payload_raw in orphan_rows:
+            wid = str(wid_raw)
+            if wid in cyclic_ids:
+                continue
+            skey = (wid, str(sid_raw))
+            prev = known_outputs.get(skey)
+            if prev is not None and str(payload_raw) != prev:
+                late_retry_stale_steps.add(skey)
     return known_outputs, succeeded_steps
 
 
@@ -2479,28 +2152,14 @@ def _run_phase_in_store(
     with _AuditingWorkflowStore(db_path) as store:
         _install_step_transition_audit(db_path)
         observer_conn: sqlite3.Connection | None = None
-        commit_observer_conn: sqlite3.Connection | None = None
-        db_hook: _ActiveDbHook | None = None
         executor: _AuditingActivityExecutor | None = None
         orch: Any = None
         try:
             observer_conn = _open_internal_sqlite_conn(db_path, query_only=True, busy_timeout_ms=5000)
-            commit_observer_conn = _open_internal_sqlite_conn(db_path, query_only=True, busy_timeout_ms=0)
             known_leases, max_tokens = _seed_known_leases(observer_conn, schedule.cyclic_workflow_ids)
             known_outputs, succeeded_steps = _merge_seeded_outputs(
                 observer_conn, schedule.cyclic_workflow_ids, prior_known_outputs, late_retry_stale_steps
             )
-            poll_owner, poll_helper = _make_commit_output_poller(
-                db_path,
-                observer_conn,
-                commit_observer_conn,
-                schedule.cyclic_workflow_ids,
-                output_cursor=output_cursor,
-                known_outputs=known_outputs,
-                succeeded_steps=succeeded_steps,
-                late_retry_stale_steps=late_retry_stale_steps,
-            )
-            db_hook = _create_phase_db_hook(db_path, poll_owner, poll_helper)
             executor = _AuditingActivityExecutor(
                 max_workers=schedule.max_workers,
                 start_ms=start_ms,
@@ -2525,10 +2184,14 @@ def _run_phase_in_store(
                     max_tokens=max_tokens,
                     late_retry_stale_steps=late_retry_stale_steps,
                 )
-                _invoke_hook_poll(db_hook, force=True)
-
-            if isinstance(store._conn, sqlite3.Connection):
-                sqlite3.Connection.set_trace_callback(store._conn, db_hook.trace_cb)
+                _observe_output_events(
+                    observer_conn,
+                    schedule.cyclic_workflow_ids,
+                    output_cursor=output_cursor,
+                    known_outputs=known_outputs,
+                    succeeded_steps=succeeded_steps,
+                    late_retry_stale_steps=late_retry_stale_steps,
+                )
 
             def _observe() -> None:
                 _observe_transitions()
@@ -2608,8 +2271,6 @@ def _run_phase_in_store(
                 store,
                 executor,
                 orch,
-                db_hook=db_hook,
-                commit_observer_conn=commit_observer_conn,
                 observer_conn=observer_conn,
             )
             orch = None

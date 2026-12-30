@@ -928,15 +928,7 @@ class WorkflowStore:
                     (workflow_id, step_id, attempt_token, active_token, status, now_val),
                 )
             preserved_token = max(active_token, attempt_token) if not enforce_fence else active_token
-            self._update_step_row_tx(
-                row,
-                status=status,
-                attempt_token=preserved_token,
-                lease_expires_ms=None,
-                next_ready_ms=next_ready_ms,
-                last_error=error,
-                updated_ms=now_val,
-            )
+            # Write the output payload before flipping status so triggers see the committed value on SUCCEEDED.
             if output_payload is not None:
                 p_chk = _payload_checksum(workflow_id, step_id, "output", output_payload)
                 self._conn.execute(
@@ -949,6 +941,15 @@ class WorkflowStore:
                     """,
                     (workflow_id, step_id, output_payload, p_chk),
                 )
+            self._update_step_row_tx(
+                row,
+                status=status,
+                attempt_token=preserved_token,
+                lease_expires_ms=None,
+                next_ready_ms=next_ready_ms,
+                last_error=error,
+                updated_ms=now_val,
+            )
             if record_event:
                 ev_type = {
                     "SUCCEEDED": "StepSucceeded",

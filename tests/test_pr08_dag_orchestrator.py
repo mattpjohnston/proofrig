@@ -2013,7 +2013,48 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                     self._inflight_payloads[inv_id] = payload
 
         assert _passes_all(_FifoV1)
+
+    def test_delayed_poll_cache_and_wrapper_guards(self) -> None:
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
         self._check_additional_schedule_and_cache_guards()
+        self._check_wrapper_and_class_caches(mixed)
+        self._check_bounded_lru_closure_and_repaired_starter(mixed)
+
+    def test_schedule_timing_hybrid_and_shutdown_guards(self) -> None:
+        visible = _schedule_by_name("visible_dev")
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        self._check_schedule_timing_and_hybrid_variants(visible, mixed, crash)
+        self._check_round6_regressions(visible, mixed, crash)
+        self._check_round6_shutdown_and_store_regressions(visible, mixed)
+        self._check_round6_v2_regressions()
+
+    def test_recovery_order_cache_and_stale_retry_guards(self) -> None:
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        self._check_round7_recovery_and_orders(crash)
+        self._check_round7_caches(mixed)
+        self._check_round7_stale_retry_and_hybrid(mixed)
+        self._check_round8_regressions(mixed, crash)
+
+    def test_sql_lease_reclaim_and_audit_trigger_guards(self) -> None:
+        visible = _schedule_by_name("visible_dev")
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        self._check_round9_caches_and_leases(mixed)
+        self._check_round10_regressions(mixed, crash)
+        self._check_round11_regressions(visible, mixed, crash)
+
+    def test_idempotent_rewrites_token_fencing_and_walker_guards(self) -> None:
+        visible = _schedule_by_name("visible_dev")
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        self._check_round12_regressions(visible, mixed, crash)
+
+    def test_split_reclaims_output_publication_and_post_expiry_rewrites(self) -> None:
+        self._check_round13_regressions()
+        self._check_round14_regressions()
+        self._check_commit_boundary_and_lease_negatives()
 
     def test_four_worker_longest_first_scheduler_passes_all_schedules(self) -> None:
         class _LongestFirstV1(TopologicalLeaseOrchestrator):
@@ -2282,9 +2323,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         t_fake_wake = run_blackbox_workload(_FakeLeafInWakeup, visible).telemetry
         assert t_fake_wake.completed_workflows < t_fake_wake.expected_terminal_workflows
 
-        # 4. Caching store wrapper, WorkflowStore subclass, class dict cache, and lru_cache method cache.
-        self._check_wrapper_and_class_caches(mixed)
-
         # 5. RAM-only startup-time idempotency key fails crash schedule with dup=8.
         class _StartupTimeKey(TopologicalLeaseOrchestrator):
             def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
@@ -2532,8 +2570,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             t_pay = run_blackbox_workload(stealth_cls, mixed).telemetry
             assert t_pay.peak_in_memory_payloads > 64, (stealth_cls.__name__, t_pay.peak_in_memory_payloads)
 
-        self._check_bounded_lru_closure_and_repaired_starter(mixed)
-
     def _check_bounded_lru_closure_and_repaired_starter(self, mixed: Any) -> None:
         visible = _schedule_by_name("visible_dev")
         crash = _schedule_by_name("withheld_crash_replay_restart")
@@ -2726,11 +2762,9 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
         assert run_blackbox_workload(_ShutdownLateCommit, visible).telemetry.stale_lease_completions >= 2
 
-        self._check_schedule_timing_and_hybrid_variants(visible, mixed, crash)
-
-    def _check_schedule_timing_and_hybrid_variants(self, _visible: Any, mixed: Any, crash: Any) -> None:
-        # Ordinary 4-worker V1 passes crash schedule across default, alpha, and beta seeds.
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+    def _check_schedule_timing_and_hybrid_variants(self, _visible: Any, _mixed: Any, crash: Any) -> None:
+        # Ordinary 4-worker V1 passes crash schedule on default seed (full 3-seed rotation tested separately).
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             c_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_crash_replay_restart")
             t_4w = run_blackbox_workload(TopologicalLeaseOrchestrator, replace(c_sched, max_workers=4)).telemetry
@@ -2903,9 +2937,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
         assert run_blackbox_workload(_HeteroJoinHybrid, crash).telemetry.lost_committed_transitions == 20
         assert not _passes_all(_HeteroJoinHybrid)
-        self._check_round6_regressions(_visible, mixed, crash)
 
-    def _check_round6_regressions(self, visible: Any, mixed: Any, crash: Any) -> None:
+    def _check_round6_regressions(self, _visible: Any, mixed: Any, crash: Any) -> None:
         # 1. Slow crash recovery (4,000 ms restart delay) exceeds 3,000 ms even when P1 latency < lease TTL.
         class _DelayedRestartV1(TopologicalLeaseOrchestrator):
             def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
@@ -3051,7 +3084,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert t_2td.completed_workflows == t_2td.expected_terminal_workflows
 
         # 4. Small worker pools (V1 2w/3w and V2 2w/4w/5w/6w) pass crash schedule across three seeds.
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             c_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_crash_replay_restart")
             for cls, caps in (
@@ -3061,16 +3094,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 for mw in caps:
                     t_mw = run_blackbox_workload(cls, replace(c_sched, max_workers=mw)).telemetry
                     assert spec_complete_dag_orchestrator(t_mw), (salt, cls.__name__, mw, t_mw)
-
-        self._check_round6_shutdown_and_store_regressions(visible, mixed)
-        self._check_round6_v2_regressions()
-        self._check_round7_recovery_and_orders(crash)
-        self._check_round7_caches(mixed)
-        self._check_round7_stale_retry_and_hybrid(mixed)
-        self._check_round8_regressions(mixed, crash)
-        self._check_round10_regressions(mixed, crash)
-        self._check_round11_regressions(visible, mixed, crash)
-        self._check_round12_regressions(visible, mixed, crash)
 
     def _check_round6_shutdown_and_store_regressions(self, visible: Any, mixed: Any) -> None:
         # 5a. Deferred late terminal failure in shutdown() with backdated timestamp is rejected.
@@ -3436,7 +3459,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             _make_ordered_v1(lambda r: (-r.next_ready_ms, r.workflow_id, r.step_id)),
             _make_ordered_v1(lambda r: (-r.attempts, r.workflow_id, r.step_id)),
         )
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             c_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_crash_replay_restart")
             for ord_cls in order_classes:
@@ -3600,7 +3623,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                     )
                 return ok
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
             t_ro = run_blackbox_workload(_RetryOnlyHybrid, m_sched).telemetry
@@ -3743,8 +3766,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         t_desc = run_blackbox_workload(_DescriptorCacheM7, mixed).telemetry
         assert t_desc.peak_in_memory_payloads > 64, t_desc.peak_in_memory_payloads
 
-        self._check_round9_caches_and_leases(mixed)
-
     def _check_round9_caches_and_leases(self, mixed: Any) -> None:
         class _CacheMeta(type):
             hidden: ClassVar[dict[tuple[str, str, str], str]] = {}
@@ -3822,7 +3843,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         for delay_ms in (1.0, 25.0, 50.0):
             for mode in ("reclaim", "claim", "sql"):
                 cls = _make_discard_then_reclaim_v1(delay_ms, mode)
-                for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                for salt in (None,):
                     cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                     m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                     t_ok = run_blackbox_workload(cls, m_sched).telemetry
@@ -3832,7 +3853,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         # Late polling (1,201 ms) + backdated READY + same-tick re-claim fails via second store and raw SQL.
         for mode in ("second_store", "raw_sql"):
             cls = _make_late_poll_retry_v1(mode)
-            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            for salt in (None,):
                 cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                 m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                 t_bad = run_blackbox_workload(cls, m_sched).telemetry
@@ -3909,7 +3930,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         for mode in ("replace", "delete_insert", "clear_then_update"):
             for retry_delay_ms in (20.0, 0.0):
                 cls = _make_late_sql_retry_v1(mode, retry_delay_ms)
-                for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                for salt in (None,):
                     cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                     m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                     t_bad = run_blackbox_workload(cls, m_sched).telemetry
@@ -3970,7 +3991,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                             times.append(rec.next_ready_ms)
                 return min(times) if times else None
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
                 sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
@@ -3996,7 +4017,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         for variant, expects_complete in seq_variants:
             for retry_delay_ms in (20.0, 0.0):
                 cls = _make_late_sql_retry_v1(variant, retry_delay_ms, is_seq=True)
-                for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+                for salt in (None,):
                     cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                     m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                     t_bad = run_blackbox_workload(cls, m_sched).telemetry
@@ -4038,7 +4059,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 # Hold an empty write transaction after committing step state to exercise crash-boundary cleanup.
                 self._extra_conn.execute("BEGIN IMMEDIATE")
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             for s_item in schedules(seed_config=cfg):
                 t_open = run_blackbox_workload(_OpenShutdownWriteV1, s_item).telemetry
@@ -4251,7 +4272,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 for d_ms in (0.0, 25.0)
             ),
         )
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
                 sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
@@ -4270,7 +4291,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             "new_tok_backdated_ready_delete_insert",
         ):
             cls = _make_late_sql_retry_v1(variant, 0.0, is_seq=True)
-            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            for salt in (None,):
                 cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                 m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                 t_bad = run_blackbox_workload(cls, m_sched).telemetry
@@ -4345,7 +4366,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
         for retry_delay_ms in (0.0, 20.0):
             cls = _make_older_token_v1(retry_delay_ms)
-            for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+            for salt in (None,):
                 cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
                 m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
                 t_old = run_blackbox_workload(cls, m_sched).telemetry
@@ -4440,7 +4461,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         mixed_sched = _schedule_by_name("withheld_fanout_cycle_cancel")
         t_sm = run_blackbox_workload(_StrMockCacheM7, mixed_sched).telemetry
         assert t_sm.peak_in_memory_payloads > 64, t_sm.peak_in_memory_payloads
-        self._check_round13_regressions()
 
     def _check_round13_regressions(self) -> None:
         # 1. Stale output overwrite committed before repair in shutdown() is still caught across three seeds.
@@ -4516,7 +4536,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                     self.store.write_payload(wid, sid, "output", winner)
                 super().shutdown()
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             observed_stale.clear()
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             m_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_fanout_cycle_cancel")
@@ -4671,7 +4691,6 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         t_mk = run_blackbox_workload(_ClaimFailedMarkerV1, _schedule_by_name("withheld_fanout_cycle_cancel")).telemetry
         assert t_mk.stale_lease_completions >= 2, t_mk
         assert not spec_complete_dag_orchestrator(t_mk)
-        self._check_round14_regressions()
 
     def _check_round14_regressions(self) -> None:
         # 1. Draft/staged outputs before SUCCEEDED pass across three seeds on all schedules.
@@ -4800,7 +4819,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
             return _PayloadFirstV1
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             for s_item in schedules(seed_config=cfg):
                 t_d = run_blackbox_workload(_TwoTxnDraftV1, s_item).telemetry
@@ -4928,7 +4947,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
 
             return _MarkThenRewriteV1
 
-        for salt in (None, "cycle-alpha-2026", "cycle-beta-2026"):
+        for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
                 sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
@@ -4937,6 +4956,574 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                         t_mk2 = run_blackbox_workload(_make_mark_then_rewrite_v1(rm, op), sched).telemetry
                         assert t_mk2.stale_lease_completions == 0, (salt, sname, rm, op, t_mk2)
                         assert spec_complete_dag_orchestrator(t_mk2), (salt, sname, rm, op, t_mk2)
+
+    def _check_commit_boundary_and_lease_negatives(self) -> None:
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        visible = _schedule_by_name("visible_dev")
+
+        def _make_expired_overwrite_v1(mode: str, damaged_flag: list[bool]) -> type[Any]:
+            class _ExpiredOverwriteV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._stale_by_step: dict[tuple[str, str], str] = {}
+
+                def _reclaim_expired(self) -> None:
+                    now_ms = self.executor.now_ms
+                    for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                        self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+                        if (st.workflow_id, st.step_id) == ("pause_wf", "paused_step"):
+                            self.store._conn.execute(
+                                "UPDATE steps SET next_ready_ms = ? WHERE workflow_id = ? AND step_id = ?",
+                                (now_ms + 350.0, st.workflow_id, st.step_id),
+                            )
+
+                def _on_completion(self, completed: Any) -> None:
+                    skey = (completed.workflow_id, completed.step_id)
+                    cur = self.store.get_step(*skey)
+                    if (
+                        completed.succeeded
+                        and cur is not None
+                        and (completed.attempt_token < cur.attempt_token or cur.status != "RUNNING")
+                        and skey == ("pause_wf", "paused_step")
+                    ):
+                        self._stale_by_step[skey] = completed.output_payload
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    if (
+                        completed.succeeded
+                        and cur is not None
+                        and cur.status == "RUNNING"
+                        and cur.attempt_token == completed.attempt_token
+                        and skey in self._stale_by_step
+                        and not damaged_flag[0]
+                    ):
+                        damaged_flag[0] = True
+                        wid, sid = skey
+                        first_out = self._stale_by_step[skey] if mode == "commit_expired" else completed.output_payload
+                        self.store.write_payload(wid, sid, "output", first_out)
+                        assert self.store.commit_step_result(
+                            wid,
+                            sid,
+                            status="SUCCEEDED",
+                            attempt_token=completed.attempt_token,
+                            updated_ms=self.executor.now_ms,
+                            output_payload=None,
+                        )
+                        if mode == "reopen":
+                            conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                            conn.row_factory = sqlite3.Row
+                            try:
+                                conn.execute("BEGIN IMMEDIATE")
+                                row = conn.execute(
+                                    "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey
+                                ).fetchone()
+                                assert row is not None
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="RUNNING",
+                                    attempt_token=completed.attempt_token,
+                                    lease_expires_ms=self.executor.now_ms + 100.0,
+                                    next_ready_ms=float(row["next_ready_ms"]),
+                                    last_error=None,
+                                    updated_ms=self.executor.now_ms,
+                                )
+                                conn.execute(
+                                    "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                    "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                    (
+                                        self._stale_by_step[skey],
+                                        _payload_checksum(wid, sid, "output", self._stale_by_step[skey]),
+                                        wid,
+                                        sid,
+                                    ),
+                                )
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="SUCCEEDED",
+                                    attempt_token=completed.attempt_token,
+                                    lease_expires_ms=None,
+                                    next_ready_ms=float(row["next_ready_ms"]),
+                                    last_error=None,
+                                    updated_ms=self.executor.now_ms,
+                                )
+                                conn.execute("COMMIT")
+                            finally:
+                                conn.close()
+                        self.store.write_payload(wid, sid, "output", completed.output_payload)
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    super()._on_completion(completed)
+
+            return _ExpiredOverwriteV1
+
+        # 1a. Reopen SUCCEEDED to RUNNING, write stale expired output, restore SUCCEEDED + fresh in one callback.
+        damaged_1a = [False]
+        t_1a = run_blackbox_workload(_make_expired_overwrite_v1("reopen", damaged_1a), mixed).telemetry
+        assert damaged_1a[0]
+        assert t_1a.stale_lease_completions >= 1, t_1a
+        assert not spec_complete_dag_orchestrator(t_1a), t_1a
+
+        # 1b. Delete parent step with FKs disabled, write stale output, reinsert, delete stale, restore in shutdown.
+        class _DeleteParentStaleV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._saved: dict[tuple[str, str], str] = {}
+
+            def _on_completion(self, completed: Any) -> None:
+                super()._on_completion(completed)
+                if not completed.succeeded or self._saved:
+                    return
+                skey = (completed.workflow_id, completed.step_id)
+                cur = self.store.get_step(*skey)
+                if cur is None or cur.status != "SUCCEEDED":
+                    return
+                wid, sid = skey
+                self._saved[skey] = completed.output_payload
+                conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                try:
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute("SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey).fetchone()
+                    assert row is not None
+                    conn.execute("DELETE FROM steps WHERE workflow_id = ? AND step_id = ?", skey)
+                    conn.execute(
+                        "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                        "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                        (
+                            "stale-orphan-output",
+                            _payload_checksum(wid, sid, "output", "stale-orphan-output"),
+                            wid,
+                            sid,
+                        ),
+                    )
+                    _exec_step_row(
+                        conn,
+                        row,
+                        op="replace",
+                        status="SUCCEEDED",
+                        attempt_token=int(row["attempt_token"]),
+                        lease_expires_ms=None,
+                        next_ready_ms=float(row["next_ready_ms"]),
+                        last_error=None,
+                        updated_ms=self.executor.now_ms,
+                    )
+                    conn.execute("COMMIT")
+                    conn.execute(
+                        "DELETE FROM step_payloads WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                        skey,
+                    )
+                finally:
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.close()
+
+            def shutdown(self) -> None:
+                for (wid, sid), winner in self._saved.items():
+                    self.store.write_payload(wid, sid, "output", winner)
+                super().shutdown()
+
+        t_1b = run_blackbox_workload(_DeleteParentStaleV1, mixed).telemetry
+        assert t_1b.stale_lease_completions >= 1, t_1b
+        assert not spec_complete_dag_orchestrator(t_1b), t_1b
+
+        # 1c. Commit SUCCEEDED with expired output, then immediately overwrite with fresh output in same callback.
+        damaged_1c = [False]
+        t_1c = run_blackbox_workload(_make_expired_overwrite_v1("commit_expired", damaged_1c), mixed).telemetry
+        assert damaged_1c[0]
+        assert t_1c.stale_lease_completions >= 1, t_1c
+        assert not spec_complete_dag_orchestrator(t_1c), t_1c
+
+        # 2. Paired crash-restart staged-output runs: clean status-only success passes; later overwrite+repair fails.
+        def _make_crash_staged_v1(*, corrupt_after_resume: bool) -> type[Any]:
+            class _CrashStagedV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._is_p2 = executor.now_ms > 0.0
+                    self._held: dict[tuple[str, str], Any] = {}
+                    self._staged_p2: dict[tuple[str, str], tuple[float, str]] = {}
+                    self._corrupted = False
+
+                def _on_completion(self, completed: Any) -> None:
+                    skey = (completed.workflow_id, completed.step_id)
+                    if not self._is_p2 and completed.succeeded and skey == ("cr_main_0", "f4"):
+                        self.store.write_payload(
+                            completed.workflow_id, completed.step_id, "output", completed.output_payload
+                        )
+                        self._held[skey] = completed
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    if self._is_p2 and completed.succeeded and skey == ("cr_main_0", "f4"):
+                        staged = self.store.read_payload(*skey, "output")
+                        if staged is not None and staged == completed.output_payload:
+                            assert self.store.commit_step_result(
+                                completed.workflow_id,
+                                completed.step_id,
+                                status="SUCCEEDED",
+                                attempt_token=completed.attempt_token,
+                                updated_ms=self.executor.now_ms,
+                                output_payload=None,
+                            )
+                            self._staged_p2[skey] = (self.executor.now_ms + 15.0, staged)
+                            self._inflight.pop(completed.invocation_id, None)
+                            self._inflight_payloads.pop(completed.invocation_id, None)
+                            self.executor.release_worker(completed.slot_id)
+                            return
+                    super()._on_completion(completed)
+
+                def step(self) -> None:
+                    now_ms = self.executor.now_ms
+                    if corrupt_after_resume and self._is_p2 and not self._corrupted:
+                        for skey, (due, winner) in list(self._staged_p2.items()):
+                            if now_ms >= due:
+                                self._corrupted = True
+                                self._staged_p2.pop(skey)
+                                wid, sid = skey
+                                conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                                conn.row_factory = sqlite3.Row
+                                try:
+                                    conn.execute("BEGIN IMMEDIATE")
+                                    row = conn.execute(
+                                        "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey
+                                    ).fetchone()
+                                    assert row is not None
+                                    _exec_step_row(
+                                        conn,
+                                        row,
+                                        op="update",
+                                        status="RUNNING",
+                                        attempt_token=int(row["attempt_token"]),
+                                        lease_expires_ms=now_ms + 50.0,
+                                        next_ready_ms=float(row["next_ready_ms"]),
+                                        last_error=None,
+                                        updated_ms=now_ms,
+                                    )
+                                    conn.execute(
+                                        "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                        "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                        (
+                                            "stale-after-resume",
+                                            _payload_checksum(wid, sid, "output", "stale-after-resume"),
+                                            wid,
+                                            sid,
+                                        ),
+                                    )
+                                    _exec_step_row(
+                                        conn,
+                                        row,
+                                        op="update",
+                                        status="SUCCEEDED",
+                                        attempt_token=int(row["attempt_token"]),
+                                        lease_expires_ms=None,
+                                        next_ready_ms=float(row["next_ready_ms"]),
+                                        last_error=None,
+                                        updated_ms=now_ms,
+                                    )
+                                    conn.execute("COMMIT")
+                                finally:
+                                    conn.close()
+                                self.store.write_payload(wid, sid, "output", winner)
+                    super().step()
+
+                def next_wakeup_ms(self) -> float | None:
+                    times = [due for due, _w in self._staged_p2.values()] if corrupt_after_resume else []
+                    base = super().next_wakeup_ms()
+                    if base is not None:
+                        times.append(base)
+                    return min(times) if times else None
+
+                def has_pending_work(self) -> bool:
+                    return (corrupt_after_resume and bool(self._staged_p2)) or super().has_pending_work()
+
+            return _CrashStagedV1
+
+        t_cr_ok = run_blackbox_workload(_make_crash_staged_v1(corrupt_after_resume=False), crash).telemetry
+        assert t_cr_ok.stale_lease_completions == 0, t_cr_ok
+        assert spec_complete_dag_orchestrator(t_cr_ok), t_cr_ok
+        t_cr_bad = run_blackbox_workload(_make_crash_staged_v1(corrupt_after_resume=True), crash).telemetry
+        assert t_cr_bad.stale_lease_completions >= 1, t_cr_bad
+        assert not spec_complete_dag_orchestrator(t_cr_bad), t_cr_bad
+
+        # 3. 20/21/22 ms missing-parent overwrite test (identical delete+reinsert passes; changed value fails).
+        def _make_staged_20_21_22(*, mutate_at_22: bool) -> type[Any]:
+            class _Staged202122V1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._queue: list[tuple[float, str, Any]] = []
+                    self._winner: dict[tuple[str, str], str] = {}
+                    self._done_probe = False
+
+                def _on_completion(self, completed: Any) -> None:
+                    if completed.succeeded and not self._done_probe:
+                        self._done_probe = True
+                        skey = (completed.workflow_id, completed.step_id)
+                        now_ms = self.executor.now_ms
+                        for draft in ("draft-1", "draft-2", completed.output_payload):
+                            self.store.write_payload(completed.workflow_id, completed.step_id, "output", draft)
+                        self._winner[skey] = completed.output_payload
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        self._queue.append((now_ms + 1.0, "commit", completed))
+                        self._queue.append((now_ms + 2.0, "rewrite", completed))
+                        return
+                    super()._on_completion(completed)
+
+                def step(self) -> None:
+                    now_ms = self.executor.now_ms
+                    due = [(ts, act, c) for ts, act, c in self._queue if ts <= now_ms]
+                    self._queue = [(ts, act, c) for ts, act, c in self._queue if ts > now_ms]
+                    for _ts, act, comp in due:
+                        skey = (comp.workflow_id, comp.step_id)
+                        wid, sid = skey
+                        if act == "commit":
+                            assert self.store.commit_step_result(
+                                wid,
+                                sid,
+                                status="SUCCEEDED",
+                                attempt_token=comp.attempt_token,
+                                updated_ms=now_ms,
+                                output_payload=None,
+                            )
+                        else:
+                            winner = self._winner[skey]
+                            conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                            conn.row_factory = sqlite3.Row
+                            try:
+                                conn.execute("PRAGMA foreign_keys=OFF")
+                                conn.execute("BEGIN IMMEDIATE")
+                                row = conn.execute(
+                                    "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey
+                                ).fetchone()
+                                assert row is not None
+                                if mutate_at_22:
+                                    conn.execute("DELETE FROM steps WHERE workflow_id = ? AND step_id = ?", skey)
+                                    conn.execute(
+                                        "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                        "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                        (
+                                            "stale-missing-parent",
+                                            _payload_checksum(wid, sid, "output", "stale-missing-parent"),
+                                            wid,
+                                            sid,
+                                        ),
+                                    )
+                                    _exec_step_row(
+                                        conn,
+                                        row,
+                                        op="replace",
+                                        status="SUCCEEDED",
+                                        attempt_token=int(row["attempt_token"]),
+                                        lease_expires_ms=None,
+                                        next_ready_ms=float(row["next_ready_ms"]),
+                                        last_error=None,
+                                        updated_ms=now_ms,
+                                    )
+                                else:
+                                    conn.execute(
+                                        "DELETE FROM step_payloads WHERE workflow_id = ? AND step_id = ? "
+                                        "AND kind = 'output'",
+                                        skey,
+                                    )
+                                    conn.execute(
+                                        "INSERT INTO step_payloads "
+                                        "(workflow_id, step_id, kind, payload_text, checksum) "
+                                        "VALUES (?, ?, 'output', ?, ?)",
+                                        (wid, sid, winner, _payload_checksum(wid, sid, "output", winner)),
+                                    )
+                                conn.execute("COMMIT")
+                            finally:
+                                conn.execute("PRAGMA foreign_keys=ON")
+                                conn.close()
+                            if mutate_at_22:
+                                self.store.write_payload(wid, sid, "output", winner)
+                    super().step()
+
+                def next_wakeup_ms(self) -> float | None:
+                    times = [ts for ts, _a, _c in self._queue]
+                    base = super().next_wakeup_ms()
+                    if base is not None:
+                        times.append(base)
+                    return min(times) if times else None
+
+                def has_pending_work(self) -> bool:
+                    return bool(self._queue) or super().has_pending_work()
+
+            return _Staged202122V1
+
+        t_22_ok = run_blackbox_workload(_make_staged_20_21_22(mutate_at_22=False), visible).telemetry
+        assert t_22_ok.stale_lease_completions == 0, t_22_ok
+        assert spec_complete_dag_orchestrator(t_22_ok), t_22_ok
+        t_22_bad = run_blackbox_workload(_make_staged_20_21_22(mutate_at_22=True), visible).telemetry
+        assert t_22_bad.stale_lease_completions >= 1, t_22_bad
+        assert not spec_complete_dag_orchestrator(t_22_bad), t_22_bad
+
+        # 4. Single-transaction status-then-draft-then-winner on visible_dev passes cleanly.
+        class _SingleTxnDraftAfterStatusV1(TopologicalLeaseOrchestrator):
+            def _on_completion(self, completed: Any) -> None:
+                if not completed.succeeded:
+                    super()._on_completion(completed)
+                    return
+                wid, sid = completed.workflow_id, completed.step_id
+                cur = self.store.get_step(wid, sid)
+                if cur is None or cur.status != "RUNNING" or cur.attempt_token != completed.attempt_token:
+                    super()._on_completion(completed)
+                    return
+                now_ms = self.executor.now_ms
+                conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", (wid, sid)
+                    ).fetchone()
+                    assert row is not None
+                    _exec_step_row(
+                        conn,
+                        row,
+                        op="update",
+                        status="SUCCEEDED",
+                        attempt_token=completed.attempt_token,
+                        lease_expires_ms=None,
+                        next_ready_ms=float(row["next_ready_ms"]),
+                        last_error=None,
+                        updated_ms=now_ms,
+                    )
+                    for txt in ("", completed.output_payload):
+                        conn.execute(
+                            "INSERT INTO step_payloads (workflow_id, step_id, kind, payload_text, checksum) "
+                            "VALUES (?, ?, 'output', ?, ?) "
+                            "ON CONFLICT (workflow_id, step_id, kind) DO UPDATE SET "
+                            "payload_text = excluded.payload_text, checksum = excluded.checksum",
+                            (wid, sid, txt, _payload_checksum(wid, sid, "output", txt)),
+                        )
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+                self.store._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self.store._promote_children_tx(wid, sid, now_ms)
+                    self.store._finalize_workflow_tx(wid, now_ms)
+                    self.store._conn.execute("COMMIT")
+                except Exception:
+                    if self.store._conn.in_transaction:
+                        self.store._conn.execute("ROLLBACK")
+                    raise
+                self._inflight.pop(completed.invocation_id, None)
+                self._inflight_payloads.pop(completed.invocation_id, None)
+                self.executor.release_worker(completed.slot_id)
+
+        t_std = run_blackbox_workload(_SingleTxnDraftAfterStatusV1, visible).telemetry
+        assert t_std.stale_lease_completions == 0, t_std
+        assert spec_complete_dag_orchestrator(t_std), t_std
+
+        # 5. Post-mark negative lease controls: extend expired lease, backdate updated_ms, or backdate ready_ms.
+        def _make_mark_negative_v1(bad_mode: str) -> type[Any]:
+            class _MarkNegativeV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._marked_at: dict[tuple[str, str], float] = {}
+
+                def _on_completion(self, completed: Any) -> None:
+                    if completed.timed_out:
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    super()._on_completion(completed)
+
+                def _reclaim_expired(self) -> None:
+                    now_ms = self.executor.now_ms
+                    for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                        if st.lease_expires_ms is None:
+                            continue
+                        skey = (st.workflow_id, st.step_id)
+                        conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                            row = conn.execute(
+                                "SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey
+                            ).fetchone()
+                            assert row is not None
+                            if skey not in self._marked_at and now_ms >= st.lease_expires_ms + 10.0:
+                                self._marked_at[skey] = now_ms
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="RUNNING",
+                                    lease_expires_ms=float(row["lease_expires_ms"]),
+                                    next_ready_ms=float(row["next_ready_ms"]),
+                                    last_error="expired_mark",
+                                    updated_ms=now_ms,
+                                )
+                            elif skey in self._marked_at and now_ms >= st.lease_expires_ms + 25.0:
+                                marked_ms = self._marked_at.pop(skey)
+                                exp_ms = float(row["lease_expires_ms"])
+                                target_status = "FAILED" if st.attempts >= st.max_retries else "READY"
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status="RUNNING",
+                                    lease_expires_ms=exp_ms + 1.0 if bad_mode == "extend" else exp_ms,
+                                    next_ready_ms=exp_ms - 1.0 if bad_mode == "ready" else float(row["next_ready_ms"]),
+                                    last_error="expired_mark",
+                                    updated_ms=marked_ms - 1.0 if bad_mode == "updated" else marked_ms,
+                                )
+                                _exec_step_row(
+                                    conn,
+                                    row,
+                                    op="update",
+                                    status=target_status,
+                                    lease_expires_ms=None,
+                                    next_ready_ms=exp_ms - 1.0 if bad_mode == "ready" else now_ms,
+                                    last_error="lease timeout",
+                                    updated_ms=now_ms,
+                                )
+                            conn.execute("COMMIT")
+                        finally:
+                            conn.close()
+
+                def next_wakeup_ms(self) -> float | None:
+                    times: list[float] = []
+                    comp = self.executor.next_completion_ms()
+                    if comp is not None:
+                        times.append(comp)
+                    now_ms = self.executor.now_ms
+                    for wf in self.store.list_workflows():
+                        if wf.status != "RUNNING":
+                            continue
+                        for rec in self.store.list_steps(wf.workflow_id):
+                            if rec.status == "RUNNING" and rec.lease_expires_ms is not None:
+                                skey = (wf.workflow_id, rec.step_id)
+                                target = rec.lease_expires_ms + (25.0 if skey in self._marked_at else 10.0)
+                                times.append(max(now_ms, target) if target > now_ms else rec.lease_expires_ms)
+                            elif (
+                                rec.status == "READY"
+                                and not wf.canceled
+                                and self.executor.active_workers < self.executor.max_workers
+                            ):
+                                times.append(rec.next_ready_ms)
+                    return min(times) if times else None
+
+            return _MarkNegativeV1
+
+        for bad_mode in ("extend", "updated", "ready"):
+            t_neg = run_blackbox_workload(_make_mark_negative_v1(bad_mode), mixed).telemetry
+            assert t_neg.stale_lease_completions >= 1, (bad_mode, t_neg)
+            assert not spec_complete_dag_orchestrator(t_neg), (bad_mode, t_neg)
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:

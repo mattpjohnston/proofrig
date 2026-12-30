@@ -299,7 +299,6 @@ PY
     tests.test_pr05_webhook_dispatcher \
     tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests \
     tests.test_pr06_wal_compaction \
-    tests.test_pr08_dag_orchestrator \
     tests.test_oap_scorer.OapScorerContractTests \
     tests.test_release1_preflight.Release1PreflightFastTests \
     tests.test_distribution.DistributionContractTests \
@@ -565,6 +564,7 @@ if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
   spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
   spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
+  spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
 fi
 
 if [[ "$MODE" == "all" || "$MODE" == "web" ]]; then

@@ -11,8 +11,8 @@ ProofRig tests whether software built by engineers and AI agents survives produc
 
 - **Verifier integrity.** Each scenario tests real failure modes with calibrated defective mutants, at least two valid reference architectures, three schedules with process-restart recovery in `PR-01` and `PR-03`, client timeout recording in `PR-01`, per-schedule `invariants` maps across all three scenarios, and single-invariant ablations.
 - **CPU-only deterministic fault simulation with real durable state.** Crashes, restarts, clock skew, stale leases, duplicate deliveries, and SQLite or WAL faults run offline on CPU inside `--network=none`, `--pull=never`, `--read-only`, and `--cap-drop=ALL` containers with no Kubernetes cluster.
-- **Deterministic CLI-first receipts with exit `3`.** Grading emits plain inspectable receipts with no LLM-as-judge shortcuts and reserves strict exit `3` (`UNDETERMINED`) for runner faults alongside a canary crash check (planned in Spike 1).
-- **Honest empirical lift over mechanical mutation baselines.** Claims are measured directly against `cargo-mutants --in-diff` and `Stryker --incremental` in Days 36 to 60.
+- **Deterministic CLI-first receipts with exit `3`.** Grading emits plain inspectable receipts with no LLM-as-judge shortcuts. Strict exit `3` (`UNDETERMINED`) for runner faults and a canary crash check are planned in Spike 1.
+- **Honest empirical lift over mechanical mutation baselines.** Claims are planned to be measured directly against `cargo-mutants --in-diff` and `Stryker --incremental` in Spike 2 and Days 36 to 60.
 - Starter exports (`starter.py`), web BYOP bundle exports (`apps/web/src/lib/bundle.ts`), and public open release exports (`engine/public_release.py`) pass fail-closed leakage checks and expose no grader logic or solution hints.
 - The TanStack Start browser app, the local CLI, and the OAP, Harbor, and Inspect AI adapters call the same scenario pack and grader contracts.
 

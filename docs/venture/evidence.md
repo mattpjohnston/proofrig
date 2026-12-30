@@ -67,11 +67,11 @@ Each high-craft fault-injected scenario requires a runnable brownfield service, 
 
 ---
 
-## 4. Reconciled empirical evidence in this repository (`origin/main` `54e5122`)
+## 4. Historical empirical evidence (`origin/main` `54e5122` baseline)
 
 Every scenario runs CPU-only inside an offline `--network=none` Podman container (`tests/test_sandbox_runner.py` and `tests/test_api_and_starters.py`, orchestrated in parallel by `./scripts/test-sandbox`). **Timing note:** `PR-02` uses a virtual clock and `PR-03` uses a fabric clock, producing repeatable timing verdicts. `PR-01` uses real wall-clock HTTP sockets (`M7_slow_serial_safe` sleeps 50 ms per request, taking at least `1.2 s` for 24 requests), so fault inputs are repeatable while latency verdicts are host-timing sensitive.
 
-**Grading and isolation status:** Historical Section 3 grading gaps (`PR-02` `verify_zero_leakage()`, fail-closed `engine/api.py`, `PR-01..03` shuffled duplicate-replay `consistent` with strict boolean spec validation, `worker.py` serialization, and `--pull=never` digest pinning) are resolved on `main` (`23cae5c`). Default trusted out-of-container verification (`isolation_mode="out-of-container"`) is wired across `PR-01` through `PR-06` Track A and Track B (`#23`, `#33`, `#44`, `#55` through `#59`), and `PR-08` Part 1 merged in `#71` with Part 2 (`guest_pr08_runner.py`, `isolated_verifier.py`, `pack_provider.py`) next. Research Release #1 and Environment Factory paid runs remain paused pending founder spend approval.
+**Grading and isolation status:** Historical Section 3 grading gaps (`PR-02` `verify_zero_leakage()`, fail-closed `engine/api.py`, `PR-01..03` shuffled duplicate-replay `consistent` with strict boolean spec validation, `worker.py` serialization, and `--pull=never` digest pinning) are resolved on `main` (`23cae5c`). Out-of-container verification (`isolation_mode="out-of-container"`) shipped across `PR-01` through `PR-06` Track A and Track B (`#23`, `#33`, `#44`, `#55` through `#59`) and became the default in `#45`. `PR-08` Part 1 merged in `#71` with Part 2 (`guest_pr08_runner.py`, `isolated_verifier.py`, `pack_provider.py`) next. Research Release #1 and Environment Factory paid runs remain paused pending founder spend approval.
 
 | Scenario | Package | Mutants / Valid | Easy checks (`n=1` spot checks) | Hard withheld fault | Blind `gpt-6.3-astra` | Blind `gemini-helium` | Valid refs (`V1` / `V2`) |
 |---|---|---|---|---|---|---|---|
@@ -136,10 +136,10 @@ All primary URLs below returned HTTP 200 when verified on 22 December 2026. Thes
 
 ### Four concrete pillars (all require execution proof)
 
-1. **Verifier integrity:** Every Tier-1 flagship pack ships `>= 2` valid architectures, calibrated mutants (`6 to 11` each), single-invariant ablations (zero dead assertions), rotating seeds, and authenticated out-of-container sealing. Tier-2 Environment Factory tasks follow [environment-factory-validation.md](environment-factory-validation.md).
+1. **Verifier integrity:** Every Tier-1 flagship pack ships `>= 2` valid architectures, calibrated mutants (`6 to 11` each), and single-invariant ablations (zero dead assertions). `PR-04` onward adds rotating parametric seeds (`ScheduleSeedConfig`), and out-of-container sealing covers `PR-01` through `PR-06` (`PR-08` in Part 2). Tier-2 Environment Factory tasks follow [environment-factory-validation.md](environment-factory-validation.md).
 2. **CPU-only deterministic fault simulation with real durable state:** Crashes, restarts, clock skew, stale leases, duplicate deliveries, and SQLite or WAL faults run on ordinary CPU containers without live Kubernetes clusters.
-3. **Deterministic CLI-first receipts with exit `3`:** Plain inspectable JSON and diffable receipts, a canary crash check, and strict exit `3` (`UNDETERMINED`) on runner faults rather than LLM-as-judge shortcuts. Zero telemetry and no trajectory brokerage.
-4. **Honest empirical lift over mechanical mutation baselines:** Measure incremental detection directly against `cargo-mutants --in-diff` and `Stryker --incremental` in Days 36 to 60 and drop claims that do not beat those baselines.
+3. **Deterministic CLI-first receipts with exit `3`:** Plain inspectable JSON and diffable receipts, plus a canary crash check and strict exit `3` (`UNDETERMINED`) on runner faults (planned in Spike 1) rather than LLM-as-judge shortcuts. Zero telemetry and no trajectory brokerage.
+4. **Honest empirical lift over mechanical mutation baselines:** Measure incremental detection directly against `cargo-mutants --in-diff` and `Stryker --incremental` (planned in Spike 2 and Days 36 to 60) and drop claims that do not beat those baselines.
 
 Once these four pillars earn traction, adjacent runner, corpus, optional review-layer, cluster-chaos, and bespoke environment production spaces remain open on the post-traction horizon in [roadmap.md](roadmap.md) Section 7 and [brief.md](brief.md).
 

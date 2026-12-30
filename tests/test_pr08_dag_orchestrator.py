@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import functools
 import os
 import sqlite3
@@ -14,6 +15,7 @@ from collections import UserDict, deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from sqlite3 import connect as _preimported_sqlite_connect
 from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
@@ -1015,7 +1017,22 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                             s.status == "SUCCEEDED" and s.attempts >= 1 for s in store.list_steps(wf.workflow_id)
                         )
 
-    def test_schedule_seed_rotation_preserves_calibration_and_envelope(self) -> None:
+    def _assert_seed_calibration_matrix(self, salt: str) -> None:
+        cfg = derive_seed_config(salt)
+        assert cfg != DEFAULT_SEED_CONFIG
+        matrix = run_matrix(seed_config=cfg)
+        reports = grade(matrix)
+        assert reports["Complete_Dag_Orchestrator_Spec"]["passed"] is True
+        for inv_name, expected_mutants in ABLATION_TARGETS.items():
+            assert reports["Ablation_No" + inv_name]["false_approvals"] == expected_mutants
+
+    def test_schedule_seed_rotation_alpha_calibration_matrix(self) -> None:
+        self._assert_seed_calibration_matrix("cycle-alpha-2026")
+
+    def test_schedule_seed_rotation_beta_calibration_matrix(self) -> None:
+        self._assert_seed_calibration_matrix("cycle-beta-2026")
+
+    def test_schedule_seed_rotation_valid_envelopes_and_validation(self) -> None:
         salts = (
             "cycle-alpha-2026",
             "cycle-beta-2026",
@@ -1034,13 +1051,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert ids not in seen_id_sets
             seen_id_sets.add(ids)
 
-            if idx < 2:
-                matrix = run_matrix(seed_config=cfg)
-                reports = grade(matrix)
-                assert reports["Complete_Dag_Orchestrator_Spec"]["passed"] is True
-                for inv_name, expected_mutants in ABLATION_TARGETS.items():
-                    assert reports["Ablation_No" + inv_name]["false_approvals"] == expected_mutants
-            else:
+            if idx >= 2:
                 for cls in VALID.values():
                     for s in traffic:
                         assert spec_complete_dag_orchestrator(run_blackbox_workload(cls, s).telemetry)
@@ -2037,19 +2048,26 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         self._check_round7_stale_retry_and_hybrid(mixed)
         self._check_round8_regressions(mixed, crash)
 
-    def test_sql_lease_reclaim_and_audit_trigger_guards(self) -> None:
-        visible = _schedule_by_name("visible_dev")
+    def test_sql_lease_reclaim_and_cursor_audit_guards(self) -> None:
         mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
         crash = _schedule_by_name("withheld_crash_replay_restart")
         self._check_round9_caches_and_leases(mixed)
         self._check_round10_regressions(mixed, crash)
-        self._check_round11_regressions(visible, mixed, crash)
 
-    def test_idempotent_rewrites_token_fencing_and_walker_guards(self) -> None:
+    def test_split_sql_transitions_open_locks_and_walker_safety(self) -> None:
         visible = _schedule_by_name("visible_dev")
         mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
         crash = _schedule_by_name("withheld_crash_replay_restart")
-        self._check_round12_regressions(visible, mixed, crash)
+        self._check_round11_regressions(visible, mixed, crash)
+
+    def test_idempotent_rewrites_and_split_reclaims_on_mixed_schedule(self) -> None:
+        self._check_round12_honest_reclaims("withheld_fanout_cycle_cancel")
+
+    def test_idempotent_rewrites_and_split_reclaims_on_crash_schedule(self) -> None:
+        self._check_round12_honest_reclaims("withheld_crash_replay_restart")
+
+    def test_older_token_fencing_exception_cleanup_and_walker_safety(self) -> None:
+        self._check_round12_bypasses_and_safety(_schedule_by_name("visible_dev"))
 
     def test_split_reclaims_output_publication_and_post_expiry_rewrites(self) -> None:
         self._check_round13_regressions()
@@ -3083,7 +3101,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             assert t_2td.duplicate_unkeyed_effects == 0
             assert t_2td.completed_workflows == t_2td.expected_terminal_workflows
 
-        # 4. Small worker pools (V1 2w/3w and V2 2w/4w/5w/6w) pass crash schedule across three seeds.
+        # 4. Small worker pools (V1 2w/3w and V2 2w/4w/5w/6w) pass crash schedule on default seed.
         for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
             c_sched = next(s for s in schedules(seed_config=cfg) if s.name == "withheld_crash_replay_restart")
@@ -4130,10 +4148,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         finally:
             deque.clear(_MODULE_RAISING_DEQUE)
 
-    def _check_round12_regressions(self, visible: Any, mixed: Any, crash: Any) -> None:
-        _ = (mixed, crash)
-
-        # 1. Honest identical row rewrites and SUCCEEDED/FAILED rewrites pass across three seeds.
+    def _check_round12_honest_reclaims(self, sname: str) -> None:
+        # 1. Honest identical row rewrites and SUCCEEDED/FAILED rewrites pass on default seed.
         def _rewrite_rows(db_path: str, *, only_succeeded: bool, bump_updated: float | None) -> None:
             conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
@@ -4274,17 +4290,14 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         )
         for salt in (None,):
             cfg = DEFAULT_SEED_CONFIG if salt is None else derive_seed_config(salt)
-            for sname in ("withheld_fanout_cycle_cancel", "withheld_crash_replay_restart"):
-                sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
-                for h_cls in honest_classes:
-                    t_ok = run_blackbox_workload(h_cls, sched).telemetry
-                    assert t_ok.stale_lease_completions == 0, (salt, sname, h_cls.__name__, t_ok)
-                    assert spec_complete_dag_orchestrator(t_ok), (salt, sname, h_cls.__name__, t_ok)
-
-        self._check_round12_bypasses_and_safety(visible)
+            sched = next(s for s in schedules(seed_config=cfg) if s.name == sname)
+            for h_cls in honest_classes:
+                t_ok = run_blackbox_workload(h_cls, sched).telemetry
+                assert t_ok.stale_lease_completions == 0, (salt, sname, h_cls.__name__, t_ok)
+                assert spec_complete_dag_orchestrator(t_ok), (salt, sname, h_cls.__name__, t_ok)
 
     def _check_round12_bypasses_and_safety(self, visible: Any) -> None:
-        # 2. New-token backdated next_ready_ms and older-token overwrites fail mixed across three seeds.
+        # 2. New-token backdated next_ready_ms and older-token overwrites fail mixed on default seed.
         for variant in (
             "new_tok_backdated_ready_update",
             "new_tok_backdated_ready_replace",
@@ -4463,7 +4476,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         assert t_sm.peak_in_memory_payloads > 64, t_sm.peak_in_memory_payloads
 
     def _check_round13_regressions(self) -> None:
-        # 1. Stale output overwrite committed before repair in shutdown() is still caught across three seeds.
+        # 1. Stale output overwrite committed before repair in shutdown() is still caught on default seed.
         observed_stale: list[str] = []
 
         class _OverwriteThenRepairV1(TopologicalLeaseOrchestrator):
@@ -4693,7 +4706,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         assert not spec_complete_dag_orchestrator(t_mk)
 
     def _check_round14_regressions(self) -> None:
-        # 1. Draft/staged outputs before SUCCEEDED pass across three seeds on all schedules.
+        # 1. Draft/staged outputs before SUCCEEDED pass on default seed on all schedules.
         class _TwoTxnDraftV1(TopologicalLeaseOrchestrator):
             def _on_completion(self, completed: Any) -> None:
                 if completed.succeeded:
@@ -5524,6 +5537,408 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
             t_neg = run_blackbox_workload(_make_mark_negative_v1(bad_mode), mixed).telemetry
             assert t_neg.stale_lease_completions >= 1, (bad_mode, t_neg)
             assert not spec_complete_dag_orchestrator(t_neg), (bad_mode, t_neg)
+
+    def _check_preimported_and_subclass_connectors(self, visible: Any, mixed: Any) -> None:
+        class _BlockingTraceConn(sqlite3.Connection):
+            def set_trace_callback(self, trace_callback: Any) -> None:
+                _ = trace_callback
+                raise RuntimeError("trace override rejected")
+
+        def _make_open_db(use_subclass: bool) -> Callable[[str | Path], sqlite3.Connection]:
+            def _open(path: str | Path) -> sqlite3.Connection:
+                if use_subclass:
+                    return _preimported_sqlite_connect(
+                        str(path), timeout=15.0, isolation_level=None, factory=_BlockingTraceConn
+                    )
+                return _preimported_sqlite_connect(str(path), timeout=15.0, isolation_level=None)
+
+            return _open
+
+        def _make_visible_preimported_v1(
+            open_db: Callable[[str | Path], sqlite3.Connection], damaged: list[bool]
+        ) -> type[Any]:
+            class _VisiblePreimportedOverwriteV1(TopologicalLeaseOrchestrator):
+                def _on_completion(self, completed: Any) -> None:
+                    super()._on_completion(completed)
+                    if not completed.succeeded or damaged[0]:
+                        return
+                    wid, sid = completed.workflow_id, completed.step_id
+                    cur = self.store.get_step(wid, sid)
+                    if cur is None or cur.status != "SUCCEEDED":
+                        return
+                    damaged[0] = True
+                    conn = open_db(self.store.db_path)
+                    try:
+                        for txt in ("stale-preimported", completed.output_payload):
+                            conn.execute(
+                                "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                (txt, _payload_checksum(wid, sid, "output", txt), wid, sid),
+                            )
+                    finally:
+                        conn.close()
+
+            return _VisiblePreimportedOverwriteV1
+
+        for use_sub in (False, True):
+            damaged = [False]
+            t_vis = run_blackbox_workload(
+                _make_visible_preimported_v1(_make_open_db(use_sub), damaged), visible
+            ).telemetry
+            assert damaged[0]
+            assert t_vis.stale_lease_completions >= 1, (use_sub, t_vis)
+            assert not spec_complete_dag_orchestrator(t_vis), (use_sub, t_vis)
+
+        # Pre-imported connector used as long-lived connection and inside expired-then-fresh repair.
+        def _make_expired_preimported_v1(*, hold_in_init: bool, damaged_exp: list[bool]) -> type[Any]:
+            class _ExpiredPreimportedV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._stale_by_step: dict[tuple[str, str], str] = {}
+                    self._held_conn = (
+                        _preimported_sqlite_connect(str(store.db_path), timeout=15.0, isolation_level=None)
+                        if hold_in_init
+                        else None
+                    )
+
+                def _reclaim_expired(self) -> None:
+                    now_ms = self.executor.now_ms
+                    for st in self.store.list_expired_running_steps(now_ms, limit=64):
+                        self.store.reclaim_expired_step(st.workflow_id, st.step_id, now_ms=now_ms)
+                        if (st.workflow_id, st.step_id) == ("pause_wf", "paused_step"):
+                            self.store._conn.execute(
+                                "UPDATE steps SET next_ready_ms = ? WHERE workflow_id = ? AND step_id = ?",
+                                (now_ms + 350.0, st.workflow_id, st.step_id),
+                            )
+
+                def _on_completion(self, completed: Any) -> None:
+                    skey = (completed.workflow_id, completed.step_id)
+                    cur = self.store.get_step(*skey)
+                    if (
+                        completed.succeeded
+                        and cur is not None
+                        and (completed.attempt_token < cur.attempt_token or cur.status != "RUNNING")
+                        and skey == ("pause_wf", "paused_step")
+                    ):
+                        self._stale_by_step[skey] = completed.output_payload
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    if (
+                        completed.succeeded
+                        and cur is not None
+                        and cur.status == "RUNNING"
+                        and cur.attempt_token == completed.attempt_token
+                        and skey in self._stale_by_step
+                        and not damaged_exp[0]
+                    ):
+                        damaged_exp[0] = True
+                        wid, sid = skey
+                        self.store.write_payload(wid, sid, "output", self._stale_by_step[skey])
+                        assert self.store.commit_step_result(
+                            wid,
+                            sid,
+                            status="SUCCEEDED",
+                            attempt_token=completed.attempt_token,
+                            updated_ms=self.executor.now_ms,
+                            output_payload=None,
+                        )
+                        conn = self._held_conn
+                        owned = conn is None
+                        if conn is None:
+                            conn = _preimported_sqlite_connect(
+                                str(self.store.db_path), timeout=15.0, isolation_level=None
+                            )
+                        try:
+                            conn.execute(
+                                "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                (
+                                    completed.output_payload,
+                                    _payload_checksum(wid, sid, "output", completed.output_payload),
+                                    wid,
+                                    sid,
+                                ),
+                            )
+                        finally:
+                            if owned:
+                                conn.close()
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                    super()._on_completion(completed)
+
+                def shutdown(self) -> None:
+                    super().shutdown()
+                    if self._held_conn is not None:
+                        self._held_conn.close()
+                        self._held_conn = None
+
+            return _ExpiredPreimportedV1
+
+        for hold_in_init in (False, True):
+            damaged_exp = [False]
+            t_exp = run_blackbox_workload(
+                _make_expired_preimported_v1(hold_in_init=hold_in_init, damaged_exp=damaged_exp), mixed
+            ).telemetry
+            assert damaged_exp[0]
+            assert t_exp.stale_lease_completions >= 1, (hold_in_init, t_exp)
+            assert not spec_complete_dag_orchestrator(t_exp), (hold_in_init, t_exp)
+
+    def _check_thread_host_connector_and_nesting(self, visible: Any) -> None:
+        # 1. Helper-thread :memory: DB and persistent helper-thread WorkflowStore reader stay clean.
+        class _HelperThreadMemV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._pool = cf.ThreadPoolExecutor(1)
+                self._helper_store = self._pool.submit(WorkflowStore, store.db_path).result()
+
+            def step(self) -> None:
+                def _touch() -> int:
+                    mem = sqlite3.connect(":memory:")
+                    try:
+                        return int(mem.execute("SELECT 42").fetchone()[0])
+                    finally:
+                        mem.close()
+
+                assert self._pool.submit(_touch).result() == 42
+                self._pool.submit(self._helper_store.list_workflows).result()
+                super().step()
+
+            def shutdown(self) -> None:
+                super().shutdown()
+                self._pool.submit(self._helper_store.close).result()
+                self._pool.shutdown()
+
+        t_mem = run_blackbox_workload(_HelperThreadMemV1, visible).telemetry
+        assert spec_complete_dag_orchestrator(t_mem), t_mem
+
+        # 2. Helper-thread stale overwrite-and-repair against the phase DB is caught.
+        thread_damaged = [False]
+
+        class _HelperThreadOverwriteV1(TopologicalLeaseOrchestrator):
+            def _on_completion(self, completed: Any) -> None:
+                super()._on_completion(completed)
+                if not completed.succeeded or thread_damaged[0]:
+                    return
+                wid, sid = completed.workflow_id, completed.step_id
+                cur = self.store.get_step(wid, sid)
+                if cur is None or cur.status != "SUCCEEDED":
+                    return
+                thread_damaged[0] = True
+                db_p = self.store.db_path
+                out = completed.output_payload
+
+                def _write_on_thread() -> None:
+                    c = _preimported_sqlite_connect(str(db_p), timeout=15.0, isolation_level=None)
+                    try:
+                        for txt in ("stale-helper-thread", out):
+                            c.execute(
+                                "UPDATE step_payloads SET payload_text = ?, checksum = ? "
+                                "WHERE workflow_id = ? AND step_id = ? AND kind = 'output'",
+                                (txt, _payload_checksum(wid, sid, "output", txt), wid, sid),
+                            )
+                    finally:
+                        c.close()
+
+                with cf.ThreadPoolExecutor(1) as pool:
+                    pool.submit(_write_on_thread).result()
+
+        t_ht = run_blackbox_workload(_HelperThreadOverwriteV1, visible).telemetry
+        assert thread_damaged[0]
+        assert t_ht.stale_lease_completions >= 1, t_ht
+        assert not spec_complete_dag_orchestrator(t_ht), t_ht
+
+        # 3. Host-installed sqlite3.connect wrapper and unrelated :memory: trace callback stay intact.
+        orig_connect = sqlite3.connect
+        host_calls: list[str] = []
+
+        def _host_wrapper(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            host_calls.append(str(args[0]) if args else "")
+            return orig_connect(*args, **kwargs)
+
+        mem_logged: list[str] = []
+        mem_conn_holder: list[sqlite3.Connection] = []
+
+        class _MemTraceProbeV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                c = sqlite3.connect(":memory:")
+                c.set_trace_callback(mem_logged.append)
+                c.execute("SELECT 1")
+                mem_conn_holder.append(c)
+
+        class _RaisingV1(TopologicalLeaseOrchestrator):
+            def step(self) -> None:
+                raise RuntimeError("boom host wrapper")
+
+        connect_attr = "connect"
+        setattr(sqlite3, connect_attr, _host_wrapper)
+        try:
+            t_probe = run_blackbox_workload(_MemTraceProbeV1, visible).telemetry
+            assert spec_complete_dag_orchestrator(t_probe), t_probe
+            assert sqlite3.connect is _host_wrapper
+            _expect_raises(RuntimeError, lambda: run_blackbox_workload(_RaisingV1, visible))
+            assert sqlite3.connect is _host_wrapper
+            assert len(mem_conn_holder) == 1
+            mem_conn_holder[0].execute("SELECT 2")
+            assert any("SELECT 1" in s for s in mem_logged), mem_logged
+            assert any("SELECT 2" in s for s in mem_logged), mem_logged
+            assert host_calls
+        finally:
+            for c in mem_conn_holder:
+                c.close()
+            setattr(sqlite3, connect_attr, orig_connect)
+
+        # 4. Nested run_blackbox_workload inside __init__ preserves outer observer detection.
+        nested_damaged = [False]
+
+        class _NestedOverwriteV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                assert spec_complete_dag_orchestrator(
+                    run_blackbox_workload(TopologicalLeaseOrchestrator, visible).telemetry
+                )
+
+            def _on_completion(self, completed: Any) -> None:
+                super()._on_completion(completed)
+                if not completed.succeeded or nested_damaged[0]:
+                    return
+                wid, sid = completed.workflow_id, completed.step_id
+                cur = self.store.get_step(wid, sid)
+                if cur is None or cur.status != "SUCCEEDED":
+                    return
+                nested_damaged[0] = True
+                for txt in ("stale-outer-after-nested", completed.output_payload):
+                    self.store.write_payload(wid, sid, "output", txt)
+
+        t_nest = run_blackbox_workload(_NestedOverwriteV1, visible).telemetry
+        assert nested_damaged[0]
+        assert t_nest.stale_lease_completions >= 1, t_nest
+        assert not spec_complete_dag_orchestrator(t_nest), t_nest
+
+    def _check_deferred_fk_and_payload_only_p2(self, visible: Any, crash: Any) -> None:
+        # 1. Explicit PRAGMA foreign_keys=ON with deferred FKs: unchanged passes; changed+repaired fails.
+        def _make_deferred_fk_v1(*, mutate: bool) -> type[Any]:
+            class _DeferredFkV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    self._done = False
+
+                def _on_completion(self, completed: Any) -> None:
+                    super()._on_completion(completed)
+                    if not completed.succeeded or self._done:
+                        return
+                    skey = (completed.workflow_id, completed.step_id)
+                    cur = self.store.get_step(*skey)
+                    if cur is None or cur.status != "SUCCEEDED":
+                        return
+                    self._done = True
+                    wid, sid = skey
+                    conn = sqlite3.connect(str(self.store.db_path), timeout=15.0, isolation_level=None)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        conn.execute("PRAGMA foreign_keys=ON")
+                        conn.execute("PRAGMA defer_foreign_keys=ON")
+                        conn.execute("BEGIN IMMEDIATE")
+                        row = conn.execute("SELECT * FROM steps WHERE workflow_id = ? AND step_id = ?", skey).fetchone()
+                        assert row is not None
+                        saved_payloads = conn.execute(
+                            "SELECT workflow_id, step_id, kind, payload_text, checksum "
+                            "FROM step_payloads WHERE workflow_id = ? AND step_id = ?",
+                            skey,
+                        ).fetchall()
+                        conn.execute("DELETE FROM steps WHERE workflow_id = ? AND step_id = ?", skey)
+                        for p_row in saved_payloads:
+                            kind = str(p_row["kind"])
+                            txt = "stale-deferred-fk" if (mutate and kind == "output") else str(p_row["payload_text"])
+                            chk = _payload_checksum(wid, sid, kind, txt)
+                            conn.execute(
+                                "INSERT INTO step_payloads (workflow_id, step_id, kind, payload_text, checksum) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (wid, sid, kind, txt, chk),
+                            )
+                        _exec_step_row(
+                            conn,
+                            row,
+                            op="replace",
+                            status="SUCCEEDED",
+                            attempt_token=int(row["attempt_token"]),
+                            lease_expires_ms=None,
+                            next_ready_ms=float(row["next_ready_ms"]),
+                            last_error=None,
+                            updated_ms=self.executor.now_ms,
+                        )
+                        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                        conn.execute("COMMIT")
+                    finally:
+                        conn.close()
+                    if mutate:
+                        self.store.write_payload(wid, sid, "output", completed.output_payload)
+
+            return _DeferredFkV1
+
+        t_dfk_ok = run_blackbox_workload(_make_deferred_fk_v1(mutate=False), visible).telemetry
+        assert t_dfk_ok.stale_lease_completions == 0, t_dfk_ok
+        assert spec_complete_dag_orchestrator(t_dfk_ok), t_dfk_ok
+        t_dfk_bad = run_blackbox_workload(_make_deferred_fk_v1(mutate=True), visible).telemetry
+        assert t_dfk_bad.stale_lease_completions >= 1, t_dfk_bad
+        assert not spec_complete_dag_orchestrator(t_dfk_bad), t_dfk_bad
+
+        # 2. Payload-only Phase-2 overwrite+repair (without reopening step status) fails.
+        p2_mutated = [False]
+
+        class _PayloadOnlyP2OverwriteV1(TopologicalLeaseOrchestrator):
+            def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                super().__init__(store, executor)
+                self._is_p2 = executor.now_ms > 0.0
+
+            def _on_completion(self, completed: Any) -> None:
+                skey = (completed.workflow_id, completed.step_id)
+                if not self._is_p2 and completed.succeeded and skey == ("cr_main_0", "f4"):
+                    self.store.write_payload(
+                        completed.workflow_id, completed.step_id, "output", completed.output_payload
+                    )
+                    self._inflight.pop(completed.invocation_id, None)
+                    self._inflight_payloads.pop(completed.invocation_id, None)
+                    self.executor.release_worker(completed.slot_id)
+                    return
+                if self._is_p2 and completed.succeeded and skey == ("cr_main_0", "f4"):
+                    staged = self.store.read_payload(*skey, "output")
+                    if staged is not None and staged == completed.output_payload:
+                        assert self.store.commit_step_result(
+                            completed.workflow_id,
+                            completed.step_id,
+                            status="SUCCEEDED",
+                            attempt_token=completed.attempt_token,
+                            updated_ms=self.executor.now_ms,
+                            output_payload=None,
+                        )
+                        p2_mutated[0] = True
+                        self.store.write_payload(
+                            completed.workflow_id, completed.step_id, "output", "stale-p2-payload-only"
+                        )
+                        self.store.write_payload(completed.workflow_id, completed.step_id, "output", staged)
+                        self._inflight.pop(completed.invocation_id, None)
+                        self._inflight_payloads.pop(completed.invocation_id, None)
+                        self.executor.release_worker(completed.slot_id)
+                        return
+                super()._on_completion(completed)
+
+        t_p2_bad = run_blackbox_workload(_PayloadOnlyP2OverwriteV1, crash).telemetry
+        assert p2_mutated[0]
+        assert t_p2_bad.stale_lease_completions >= 1, t_p2_bad
+        assert not spec_complete_dag_orchestrator(t_p2_bad), t_p2_bad
+
+    def test_preimported_connector_thread_nesting_and_deferred_fk_guards(self) -> None:
+        visible = _schedule_by_name("visible_dev")
+        mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
+        crash = _schedule_by_name("withheld_crash_replay_restart")
+        self._check_preimported_and_subclass_connectors(visible, mixed)
+        self._check_thread_host_connector_and_nesting(visible)
+        self._check_deferred_fk_and_payload_only_p2(visible, crash)
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:

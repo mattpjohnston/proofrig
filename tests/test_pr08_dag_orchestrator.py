@@ -65,6 +65,7 @@ from engine.pr08_durable_dag_orchestrator.workload import (
     ScheduleSeedConfig,
     _audit_max_recovery_ms,
     _drive_phase,
+    _merge_seeded_outputs,
     derive_seed_config,
     run_blackbox_workload,
     schedules,
@@ -6297,6 +6298,83 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         assert t_handoff.stale_lease_completions >= 1, t_handoff
         assert not spec_complete_dag_orchestrator(t_handoff), t_handoff
 
+    def _check_phase2_reopen_and_handoff_seed(self, crash: Any) -> None:
+        key = ("cr_main_0", "f0")
+
+        def _make_p2_reopen_v1(op: str, target_status: str) -> type[Any]:
+            class _Phase2ReopenV1(TopologicalLeaseOrchestrator):
+                def __init__(self, store: WorkflowStore, executor: ActivityExecutor) -> None:
+                    super().__init__(store, executor)
+                    if executor.now_ms <= 0.0:
+                        return
+                    db = store._conn
+                    pred = " WHERE workflow_id = ? AND step_id = ?"
+                    row = db.execute("SELECT * FROM steps" + pred, key).fetchone()
+                    assert row is not None
+                    assert str(row["status"]) == "SUCCEEDED"
+                    saved = db.execute("SELECT * FROM step_payloads" + pred, key).fetchall()
+                    db.execute("BEGIN IMMEDIATE")
+                    _exec_step_row(
+                        db,
+                        row,
+                        op=op,
+                        status=target_status,
+                        lease_expires_ms=None,
+                        next_ready_ms=float(row["next_ready_ms"]),
+                        last_error=str(row["last_error"]) if row["last_error"] is not None else None,
+                        updated_ms=float(row["updated_ms"]),
+                    )
+                    if op != "update":
+                        db.executemany("INSERT INTO step_payloads VALUES (?, ?, ?, ?, ?)", saved)
+                    db.execute("COMMIT")
+                    if target_status != "SUCCEEDED":
+                        with WorkflowStore(store.db_path) as reader:
+                            ready = {(r.workflow_id, r.step_id) for r in reader.list_ready_steps(executor.now_ms)}
+                            assert key in ready
+                        _exec_step_row(
+                            db,
+                            row,
+                            op="update",
+                            status="SUCCEEDED",
+                            lease_expires_ms=None,
+                            next_ready_ms=float(row["next_ready_ms"]),
+                            last_error=str(row["last_error"]) if row["last_error"] is not None else None,
+                            updated_ms=float(row["updated_ms"]),
+                        )
+
+            return _Phase2ReopenV1
+
+        for op in ("update", "replace", "delete_insert"):
+            t_bad = run_blackbox_workload(_make_p2_reopen_v1(op, "READY"), crash).telemetry
+            assert t_bad.stale_lease_completions >= 1, (op, t_bad)
+            assert not spec_complete_dag_orchestrator(t_bad), (op, t_bad)
+
+        t_ok = run_blackbox_workload(_make_p2_reopen_v1("replace", "SUCCEEDED"), crash).telemetry
+        assert t_ok.stale_lease_completions == 0, t_ok
+        assert spec_complete_dag_orchestrator(t_ok), t_ok
+
+        # Direct handoff seed check covering matching, changed, reopened, and orphan outputs.
+        skey = ("wf1", "s1")
+        for case in ("same", "changed", "reopened", "orphan"):
+            with WorkflowStore(":memory:") as seed_store:
+                conn = seed_store._conn
+                seed_store.create_workflow(WorkflowDefinition("wf1", (StepDefinition("s1", "act"),)))
+                conn.execute("UPDATE steps SET status = 'SUCCEEDED' WHERE workflow_id = 'wf1' AND step_id = 's1'")
+                seed_store.write_payload("wf1", "s1", "output", "changed" if case == "changed" else "orig")
+                if case == "reopened":
+                    conn.execute("UPDATE steps SET status = 'READY' WHERE workflow_id = 'wf1' AND step_id = 's1'")
+                elif case == "orphan":
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    conn.execute("DELETE FROM steps WHERE workflow_id = 'wf1' AND step_id = 's1'")
+                    seed_store.write_payload("wf1", "s1", "output", "orphan-val")
+                stale: set[tuple[str, str]] = set()
+                known, _succ = _merge_seeded_outputs(conn, frozenset(), {skey: "orig"}, stale)
+                assert known[skey] == "orig", (case, known)
+                if case == "same":
+                    assert stale == set(), (case, stale)
+                else:
+                    assert skey in stale, (case, stale)
+
     def test_direct_sql_attach_uri_concurrency_and_host_isolation_guards(self) -> None:
         visible = _schedule_by_name("visible_dev")
         mixed = _schedule_by_name("withheld_fanout_cycle_cancel")
@@ -6305,6 +6383,7 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
         self._check_logging_subclass_cached_conn_and_attach(mixed, crash)
         self._check_uri_and_tool_exhaustion(visible, mixed)
         self._check_wrapper_isolation_and_handoff(visible, crash)
+        self._check_phase2_reopen_and_handoff_seed(crash)
 
     def test_starter_export_zero_leakage_and_standalone_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr08_starter_") as tmp:

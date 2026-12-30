@@ -1793,6 +1793,7 @@ def _observe_step_transitions(
     transition_cursor: list[int],
     known_leases: dict[tuple[str, str], _TrackedLease],
     max_tokens: dict[tuple[str, str], int],
+    transition_succeeded_steps: set[tuple[str, str]],
     late_retry_stale_steps: set[tuple[str, str]],
 ) -> None:
     rows = observer_conn.execute(
@@ -1855,9 +1856,13 @@ def _observe_step_transitions(
             )
             if identical_row or terminal_rewrite:
                 eff.last_updated_ms = max(eff.last_updated_ms, new_updated)
+                if new_status == "SUCCEEDED":
+                    transition_succeeded_steps.add(skey)
                 continue
         reopened_succeeded = (
-            old_status == "SUCCEEDED" or (eff is not None and eff.last_status == "SUCCEEDED")
+            old_status == "SUCCEEDED"
+            or skey in transition_succeeded_steps
+            or (eff is not None and eff.last_status == "SUCCEEDED")
         ) and new_status != "SUCCEEDED"
         flagged = (
             older_token
@@ -1878,6 +1883,8 @@ def _observe_step_transitions(
         if flagged:
             late_retry_stale_steps.add(skey)
         max_tokens[skey] = max(max_tokens.get(skey, 0), new_token)
+        if new_status == "SUCCEEDED":
+            transition_succeeded_steps.add(skey)
         _update_tracked_lease(
             known_leases,
             skey,
@@ -2160,6 +2167,9 @@ def _run_phase_in_store(
             known_outputs, succeeded_steps = _merge_seeded_outputs(
                 observer_conn, schedule.cyclic_workflow_ids, prior_known_outputs, late_retry_stale_steps
             )
+            # Keep transition status tracking disjoint from output event tracking so same-batch
+            # transitions cannot mark a step SUCCEEDED before its pre-SUCCEEDED drafts are read.
+            transition_succeeded_steps = set(succeeded_steps)
             executor = _AuditingActivityExecutor(
                 max_workers=schedule.max_workers,
                 start_ms=start_ms,
@@ -2182,6 +2192,7 @@ def _run_phase_in_store(
                     transition_cursor=transition_cursor,
                     known_leases=known_leases,
                     max_tokens=max_tokens,
+                    transition_succeeded_steps=transition_succeeded_steps,
                     late_retry_stale_steps=late_retry_stale_steps,
                 )
                 _observe_output_events(

@@ -60,6 +60,7 @@ ALL_TEST_MODULES: tuple[str, ...] = (
     "tests.test_verify_proofrig",
     "tests.test_pr04_isolated_verifier",
     "tests.test_pr06_isolated_verifier",
+    "tests.test_pr08_isolated_verifier",
 )
 FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_adapter_common.AdapterCommonTests",
@@ -84,6 +85,7 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_verify_proofrig.VerifyProofrigContractTests",
     "tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests",
     "tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests",
+    "tests.test_pr08_isolated_verifier.Pr08IsolatedVerifierContractTests",
 )
 CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_sandbox_runner.SandboxRunnerContractTests",
@@ -98,6 +100,7 @@ CONTAINER_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_multilingual_sandbox.MultilingualSandboxContainerE2ETests",
     "tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContainerE2ETests",
     "tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContainerE2ETests",
+    "tests.test_pr08_isolated_verifier.Pr08IsolatedVerifierContainerE2ETests",
 )
 # OapBenchLiveE2ETests lives in tests/test_oap_live_cli.py (outside ALL_TEST_MODULES)
 # because CI runners lack the optional `oap` CLI. Run explicitly when `oap` is installed:
@@ -124,6 +127,15 @@ _LPT_PRIORITY: dict[str, int] = {
     "test_pr01_custom_outbox_schema_does_not_collide_with_reference_tables": 2,
     "test_pr02_spec_and_fix_in_offline_container": 3,
     "test_pr03_spec_and_fix_in_offline_container": 3,
+    "test_pr08_track_b_complete_spec_uncached": 2,
+    "test_pr08_track_b_ablation_and_adversarial_specs": 2,
+    "test_pr08_track_a_v1_and_v2_pass_all_schedules_across_real_kills": 1,
+    "test_pr08_track_a_m0_fails_all_invariant_groups": 2,
+    "test_pr08_track_a_m2_m3_fail_expected_invariants": 1,
+    "test_pr08_track_a_m5_m6_fail_expected_invariants": 1,
+    "test_pr08_track_a_m7_m8_fail_expected_invariants": 1,
+    "test_pr08_track_a_seed_salt_rotation_in_real_containers": 1,
+    "test_pr08_track_a_hostile_tamper_fails_closed_in_real_containers": 1,
     "test_worker_propagates_consistent_and_catches_alternating_spec_in_real_containers": 1,
     "test_proofrig_eval_live_podman_sandbox_p0_a3_a6_and_spec_a5c": 2,
     "test_pull_never_fails_with_clear_missing_image_error_in_real_container_runtime": 4,

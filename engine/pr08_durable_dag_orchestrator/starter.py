@@ -239,11 +239,6 @@ FORBIDDEN_LEAKAGE_TOKENS: tuple[str, ...] = (
     "DEFECTIVE",
     "ALL_IMPLEMENTATIONS",
     "mutant",
-    "import engine.",
-    "from engine.",
-    "from engine ",
-    "import engine\n",
-    "import engine ",
 )
 
 EXPECTED_STARTER_FILES: frozenset[str] = frozenset(

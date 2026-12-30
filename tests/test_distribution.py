@@ -138,7 +138,7 @@ class DistributionContractTests(unittest.TestCase):
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
 
-            for pkg_name in ("pr04_dummy", "pr05_dummy", "pr06_dummy", "pr07_dummy", "pr10_dummy"):
+            for pkg_name in ("pr04_dummy", "pr05_dummy", "pr06_dummy", "pr07_dummy", "pr08_dummy", "pr10_dummy"):
                 pkg_dir = stage_src / "engine" / pkg_name
                 pkg_dir.mkdir(parents=True, exist_ok=True)
                 (pkg_dir / "__init__.py").write_text('"""Dummy private scenario."""\n', encoding="utf-8")
@@ -149,7 +149,7 @@ class DistributionContractTests(unittest.TestCase):
 
             sandbox_dir = stage_src / "engine" / "sandbox"
             sandbox_dir.mkdir(parents=True, exist_ok=True)
-            for guest_name in ("guest_pr04_runner.py", "guest_pr10_runner.py"):
+            for guest_name in ("guest_pr04_runner.py", "guest_pr08_runner.py", "guest_pr10_runner.py"):
                 (sandbox_dir / guest_name).write_text("PRIVATE_RUNNER = 'withheld'\n", encoding="utf-8")
 
             sdist_out = tmp_path / "dist-sdist"
@@ -177,13 +177,13 @@ class DistributionContractTests(unittest.TestCase):
                 wheel_names = zf.namelist()
                 assert "engine/pr02_llm_batcher/starter.py" in wheel_names
                 assert "engine/pr03_checkpoint_fanout/starter.py" in wheel_names
-                assert not [n for n in wheel_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_"))]
+                assert not [n for n in wheel_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_", "pr08_"))]
 
             with tarfile.open(sdist_path, "r:gz") as tf:
                 sdist_names = tf.getnames()
                 assert "proofrig-0.1.0/engine/pr02_llm_batcher/starter.py" in sdist_names
                 assert "proofrig-0.1.0/engine/pr03_checkpoint_fanout/starter.py" in sdist_names
-                assert not [n for n in sdist_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_"))]
+                assert not [n for n in sdist_names if any(tok in n for tok in ("pr04_", "pr05_", "pr06_", "pr08_"))]
 
     def test_distribution_scripts_executable_and_valid_bash(self) -> None:
         scripts = (

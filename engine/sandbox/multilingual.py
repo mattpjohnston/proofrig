@@ -81,6 +81,8 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _SKIPPED_STAGE_NAMES: frozenset[str] = frozenset({"__pycache__", ".git", ".venv", ".mypy_cache", ".ruff_cache"})
 _RESERVED_MOUNT_TARGETS: frozenset[str] = frozenset({"/", "/work", "/tmp", "/etc", "/proc", "/sys", "/dev"})
 _MAX_TAP_LINE_BYTES = 65_536
+_MIN_SIGNAL_EXIT_CODE = 129
+_MAX_SIGNAL_EXIT_CODE = 192
 
 # Never clobber host Podman/Docker session environment variables when running the OCI CLI.
 _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
@@ -96,8 +98,41 @@ _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
         "XDG_RUNTIME_DIR",
+        "SHELL",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "CDPATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GCONV_PATH",
+        "LOCPATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
     }
 )
+_HOST_RUNTIME_ENV_PREFIXES: tuple[str, ...] = (
+    "PODMAN_",
+    "DOCKER_",
+    "CONTAINER_",
+    "CONTAINERS_",
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "XDG_",
+)
+
+
+def _is_host_runtime_env_key(key: str) -> bool:
+    return key in _HOST_RUNTIME_ENV_KEYS or key.startswith(_HOST_RUNTIME_ENV_PREFIXES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,7 +374,7 @@ def build_runtime_process_env(container_env: Mapping[str, str]) -> dict[str, str
     """Build host OCI CLI env while preserving host Podman/Docker HOME, TMPDIR, and XDG_*."""
     runtime_env = dict(os.environ)
     for key, val in container_env.items():
-        if key not in _HOST_RUNTIME_ENV_KEYS:
+        if not _is_host_runtime_env_key(key):
             runtime_env[key] = val
     return runtime_env
 
@@ -412,7 +447,7 @@ def build_multilingual_container_args(
         prefix.extend(["-v", f"{mount.host_path.resolve()}:{target}:{cache_ro_opts}"])
 
     for key, val in sorted(env_map.items()):
-        if key in _HOST_RUNTIME_ENV_KEYS:
+        if _is_host_runtime_env_key(key):
             prefix.extend(["-e", f"{key}={val}"])
         else:
             prefix.extend(["-e", key])
@@ -708,7 +743,7 @@ def _execute_multilingual_container(
             )
             cleanup_failed = not removed
         _join_stream_readers(started_threads, reader_errors, container_name=container_name)
-        if inspect_exit_state and not timed_out and not cancelled and (exit_code >= 128 or exit_code < 0):
+        if inspect_exit_state and not timed_out and not cancelled:
             inspected = _inspect_container_state(runtime_bin, container_name, timeout_sec=cleanup_timeout_sec)
     except Exception as exc:
         _, removed = _teardown_container_and_proc(
@@ -1247,13 +1282,13 @@ def _classify_exit_signal(
     abort_summary: ParsedTestSummary | None = None
     if container_error:
         abort_error = f"Container runtime reported error (exit code {exit_code}): {container_error}"
+    elif inspect_failed:
+        abort_error = (
+            f"Container exited with code {exit_code} and runtime state inspection failed, "
+            "so runner abort or OOM kill could not be ruled out."
+        )
     elif exit_code < 0 or exit_code in RUNNER_ABORT_SIGNAL_EXIT_CODES:
         abort_error = f"Container runner aborted with exit code {exit_code}."
-    elif exit_code >= 128 and inspect_failed:
-        abort_error = (
-            f"Container exited with signal code {exit_code} and runtime state inspection failed, "
-            "so runner abort could not be ruled out."
-        )
     elif exit_code in CANDIDATE_CRASH_SIGNALS:
         sig_name = CANDIDATE_CRASH_SIGNALS[exit_code]
         return _SuiteClassification(
@@ -1265,7 +1300,7 @@ def _classify_exit_signal(
             candidate_signal=sig_name,
             error=f"Candidate test process terminated by signal {sig_name} (exit code {exit_code}).",
         )
-    elif exit_code >= 128:
+    elif _MIN_SIGNAL_EXIT_CODE <= exit_code <= _MAX_SIGNAL_EXIT_CODE:
         abort_error = f"Container exited with unclassified signal code {exit_code}."
         abort_summary = summary
     if abort_error is None:
@@ -1319,6 +1354,15 @@ def _classify_normal_exit(
             summary=summary,
             error=f"Suite exited 0 but parser {summary.parser!r} reported {summary.failed} failing test(s).",
         )
+    if summary.total == 0:
+        return _SuiteClassification(
+            ok=True,
+            passed=False,
+            verdict="FAIL",
+            cli_exit_code=EXIT_FAIL,
+            summary=summary,
+            error=f"Suite exited 0 but parser {summary.parser!r} reported 0 tests executed (expected >= 1).",
+        )
     return _SuiteClassification(ok=True, passed=True, verdict="PASS", cli_exit_code=EXIT_PASS, summary=summary)
 
 
@@ -1327,6 +1371,7 @@ def _classify_preflight_or_infra(
     config: MultilingualSuiteConfig,
     runtime_name: str,
     image: str,
+    oci_image_digest: str | None,
     container_name: str,
     stderr_tail: str,
     exit_code: int,
@@ -1347,7 +1392,7 @@ def _classify_preflight_or_infra(
                 container_name=container_name,
             ),
         )
-    if _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
+    if oci_image_digest is None and _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
         return _SuiteClassification(
             ok=False,
             passed=False,
@@ -1385,15 +1430,6 @@ def _classify_preflight_or_infra(
             runner_fault_kind="cleanup_failed",
             error=f"Failed to confirm removal of container {container_name}.",
         )
-    if exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES:
-        return _SuiteClassification(
-            ok=False,
-            passed=False,
-            verdict="UNDETERMINED",
-            cli_exit_code=EXIT_UNDETERMINED,
-            runner_fault_kind="launch_failed",
-            error=f"Container runtime or suite launch failed with exit code {exit_code}.",
-        )
     return None
 
 
@@ -1427,6 +1463,7 @@ def _build_suite_result(
         config=config,
         runtime_name=runtime_name,
         image=image,
+        oci_image_digest=oci_image_digest,
         container_name=container_name,
         stderr_tail=stderr_tail,
         exit_code=exit_code,
@@ -1452,12 +1489,23 @@ def _build_suite_result(
             container_error=container_error,
             inspect_failed=inspect_failed,
             summary=summary,
-        ) or _classify_normal_exit(
-            exit_code=exit_code,
-            summary=summary,
-            out_truncated=out_truncated,
-            err_truncated=err_truncated,
         )
+        if cls is None and exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES and summary is None:
+            cls = _SuiteClassification(
+                ok=False,
+                passed=False,
+                verdict="UNDETERMINED",
+                cli_exit_code=EXIT_UNDETERMINED,
+                runner_fault_kind="launch_failed",
+                error=f"Container runtime or suite launch failed with exit code {exit_code}.",
+            )
+        elif cls is None:
+            cls = _classify_normal_exit(
+                exit_code=exit_code,
+                summary=summary,
+                out_truncated=out_truncated,
+                err_truncated=err_truncated,
+            )
 
     return MultilingualSuiteResult(
         ecosystem=config.ecosystem,

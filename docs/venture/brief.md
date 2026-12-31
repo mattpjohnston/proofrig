@@ -18,7 +18,7 @@ Current execution centers on four concrete pillars:
 
 1. **Verifier integrity.** Calibrated mutants, paired valid architectures, single-invariant ablations, rotating seeds, and out-of-container anti-tamper sealing.
 2. **CPU-only deterministic fault simulation with real durable state.** Crashes, restarts, clock skew, stale leases, duplicate deliveries, and SQLite or WAL faults on a laptop or CI worker with no Kubernetes cluster.
-3. **Deterministic CLI-first receipts with exit `3`.** Plain inspectable JSON and diffable receipts, plus a canary crash check and strict exit `3` (`UNDETERMINED`) on runner faults (planned in Spike 1).
+3. **Deterministic CLI-first receipts with exit `3`.** Plain inspectable JSON and diffable receipts, a canary crash check (`proofrig suite --canary-crash`), and strict exit `3` (`UNDETERMINED`) on runner faults shipped in Spike 1 Part 1. The shared grader-audit runner lands in Spike 1 Part 2.
 4. **Honest empirical lift over mechanical mutation baselines.** Direct comparison against `cargo-mutants --in-diff` and `Stryker --incremental` (planned in Spike 2 and Days 36 to 60), dropping claims that do not beat those baselines.
 
 Canonical documents: [Evidence & economics](evidence.md) | [Architecture & data rights](architecture.md) | [Roadmap & kill criteria](roadmap.md) | [Research Release #1](research-release-1.md) | [Environment Factory validation](environment-factory-validation.md) | [Models](model/README.md) | [Experiment ledger](experiments/ledger.tsv) | [PR-01 grader](../../engine/pr01_checkout/grader.py)

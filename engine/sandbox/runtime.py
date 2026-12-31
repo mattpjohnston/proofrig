@@ -225,12 +225,22 @@ def is_sandbox_runner_fault(payload: Mapping[str, Any]) -> bool:
     return False
 
 
-def write_json_receipt_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Write a pretty UTF-8 JSON receipt atomically without following target symlinks."""
+def validate_receipt_output_path(path: Path) -> None:
+    """Reject non-regular receipt targets, symlinks, and non-directory existing ancestors."""
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise SandboxValidationError(
             f"Receipt output path must be a regular file path, not a directory or symlink: {path}"
         )
+    for parent in path.parents:
+        if parent.exists() or parent.is_symlink():
+            if not parent.is_dir():
+                raise SandboxValidationError(f"Receipt output parent path is not a directory: {parent}")
+            break
+
+
+def write_json_receipt_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write a pretty UTF-8 JSON receipt atomically without following target symlinks."""
+    validate_receipt_output_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     tmp_path: Path | None = None

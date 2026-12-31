@@ -17,7 +17,15 @@ from pathlib import Path
 from unittest import mock
 
 from engine import cli as cli_mod
-from engine.sandbox import DEFAULT_IMAGE, SandboxConfig, SandboxValidationError, detect_runtime, resolve_image_digest
+from engine.sandbox import (
+    DEFAULT_IMAGE,
+    SandboxConfig,
+    SandboxValidationError,
+    detect_runtime,
+    resolve_image_digest,
+    validate_receipt_output_path,
+    write_json_receipt_atomic,
+)
 from engine.sandbox import multilingual as ml
 from engine.sandbox.multilingual import (
     CANARY_RECEIPT_SCHEMA_VERSION,
@@ -331,6 +339,12 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                     "HOME": "/tmp/custom-home",
                     "XDG_CACHE_HOME": "/cache/xdg",
                     "CARGO_TERM_COLOR": "never",
+                    "CONTAINER_HOST": "unix:///tmp/fake.sock",
+                    "DOCKER_HOST": "unix:///tmp/docker.sock",
+                    "LD_PRELOAD": "/tmp/evil.so",
+                    "LD_LIBRARY_PATH": "/tmp/evil-lib",
+                    "PODMAN_USERNS": "keep-id",
+                    "PYTHONPATH": "/tmp/evil-py",
                 },
                 cache_mounts=(CacheMount(host_path=cache, container_path="/cache/cargo"),),
             )
@@ -380,6 +394,12 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert args[args.index("-w") + 1] == "/work/crates/core"
             assert "HOME=/tmp/custom-home" in args
             assert "XDG_CACHE_HOME=/cache/xdg" in args
+            assert "CONTAINER_HOST=unix:///tmp/fake.sock" in args
+            assert "DOCKER_HOST=unix:///tmp/docker.sock" in args
+            assert "LD_PRELOAD=/tmp/evil.so" in args
+            assert "LD_LIBRARY_PATH=/tmp/evil-lib" in args
+            assert "PODMAN_USERNS=keep-id" in args
+            assert "PYTHONPATH=/tmp/evil-py" in args
             assert "CARGO_TERM_COLOR" in args
             assert args[-3:] == [cfg.image, "cargo", "test"]
 
@@ -400,26 +420,47 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert f"{stage}:/work:rw" in rw_args
             assert "--read-only" in rw_args
 
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "HOME": "/home/host-user",
-                    "TMPDIR": "/var/tmp/host-tmp",
-                    "XDG_RUNTIME_DIR": "/run/user/1000",
-                    "XDG_DATA_HOME": "/home/host-user/.local/share",
-                    "XDG_CONFIG_HOME": "/home/host-user/.config",
-                    "XDG_CACHE_HOME": "/home/host-user/.cache",
-                },
-                clear=False,
+    def test_host_runtime_env_isolation(self) -> None:
+        container_env = {
+            "HOME": "/tmp/custom-home",
+            "XDG_CACHE_HOME": "/cache/xdg",
+            "CARGO_TERM_COLOR": "never",
+            "CONTAINER_HOST": "unix:///tmp/fake.sock",
+            "DOCKER_HOST": "unix:///tmp/docker.sock",
+            "LD_PRELOAD": "/tmp/evil.so",
+            "LD_LIBRARY_PATH": "/tmp/evil-lib",
+            "PODMAN_USERNS": "keep-id",
+            "PYTHONPATH": "/tmp/evil-py",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": "/home/host-user",
+                "TMPDIR": "/var/tmp/host-tmp",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "XDG_DATA_HOME": "/home/host-user/.local/share",
+                "XDG_CONFIG_HOME": "/home/host-user/.config",
+                "XDG_CACHE_HOME": "/home/host-user/.cache",
+            },
+            clear=True,
+        ):
+            proc_env = build_runtime_process_env(container_env)
+            assert proc_env["HOME"] == "/home/host-user"
+            assert proc_env["TMPDIR"] == "/var/tmp/host-tmp"
+            assert proc_env["XDG_RUNTIME_DIR"] == "/run/user/1000"
+            assert proc_env["XDG_DATA_HOME"] == "/home/host-user/.local/share"
+            assert proc_env["XDG_CONFIG_HOME"] == "/home/host-user/.config"
+            assert proc_env["XDG_CACHE_HOME"] == "/home/host-user/.cache"
+            assert proc_env["CARGO_TERM_COLOR"] == "never"
+            for blocked in (
+                "CONTAINER_HOST",
+                "DOCKER_HOST",
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "PODMAN_USERNS",
+                "PYTHONPATH",
             ):
-                proc_env = build_runtime_process_env(cfg.env)
-                assert proc_env["HOME"] == "/home/host-user"
-                assert proc_env["TMPDIR"] == "/var/tmp/host-tmp"
-                assert proc_env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-                assert proc_env["XDG_DATA_HOME"] == "/home/host-user/.local/share"
-                assert proc_env["XDG_CONFIG_HOME"] == "/home/host-user/.config"
-                assert proc_env["XDG_CACHE_HOME"] == "/home/host-user/.cache"
-                assert proc_env["CARGO_TERM_COLOR"] == "never"
+                assert blocked not in proc_env, blocked
 
     def test_summary_failure_fails_verdict_even_when_exit_code_is_zero(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-ml-mock-") as tmp:
@@ -822,7 +863,7 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 "runner_abort",
             )
 
-            for rc in (129, 143, -9, 128, 150):
+            for rc in (129, 143, -9, 150, 192):
                 aborted = _run_case(_capture_from_bytes(b"", exit_code=rc))
                 assert (
                     aborted.ok,
@@ -931,11 +972,109 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert timeout_clean.runner_fault_kind is None
 
             timeout_dirty = _run_case(_capture_from_bytes(b"", exit_code=-1, timed_out=True, cleanup_failed=True))
-            assert (timeout_dirty.verdict, timeout_dirty.cli_exit_code, timeout_dirty.runner_fault_kind) == (
-                "UNDETERMINED",
-                3,
-                "cleanup_failed",
+            assert timeout_dirty.verdict == "UNDETERMINED"
+            assert timeout_dirty.cli_exit_code == 3
+            assert timeout_dirty.runner_fault_kind == "cleanup_failed"
+
+    def test_non_signal_child_oom_zero_test_and_launch_matrix(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-matrix-r2-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+
+            def _run_case(
+                capture: _ContainerRunCapture, *, suite_cfg: MultilingualSuiteConfig = cfg
+            ) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(suite_cfg, ws)
+
+            for rc in (128, 193, 255):
+                non_sig_empty = _run_case(_capture_from_bytes(b"", exit_code=rc))
+                assert (
+                    non_sig_empty.ok,
+                    non_sig_empty.passed,
+                    non_sig_empty.verdict,
+                    non_sig_empty.cli_exit_code,
+                    non_sig_empty.runner_fault_kind,
+                ) == (True, False, "FAIL", 1, None), (rc, non_sig_empty)
+                assert non_sig_empty.summary is None
+                non_sig_tap = _run_case(_capture_from_bytes(b"TAP version 13\n1..1\nnot ok 1\n", exit_code=rc))
+                assert (
+                    non_sig_tap.ok,
+                    non_sig_tap.passed,
+                    non_sig_tap.verdict,
+                    non_sig_tap.cli_exit_code,
+                    non_sig_tap.runner_fault_kind,
+                ) == (True, False, "FAIL", 1, None), (rc, non_sig_tap)
+                assert non_sig_tap.summary == ParsedTestSummary(passed=0, failed=1, skipped=0, total=1, parser="tap")
+
+            for rc in (0, 1):
+                child_oom = _run_case(
+                    _capture_from_bytes(b"TAP version 13\n1..1\nok 1\n", exit_code=rc, oom_killed=True)
+                )
+                assert (
+                    child_oom.ok,
+                    child_oom.passed,
+                    child_oom.verdict,
+                    child_oom.cli_exit_code,
+                    child_oom.runner_fault_kind,
+                    child_oom.oom_killed,
+                ) == (False, False, "UNDETERMINED", 3, "container_oom", True), (rc, child_oom)
+                inspect_err = _run_case(
+                    _capture_from_bytes(b"TAP version 13\n1..1\nok 1\n", exit_code=rc, inspect_failed=True)
+                )
+                assert (
+                    inspect_err.ok,
+                    inspect_err.passed,
+                    inspect_err.verdict,
+                    inspect_err.cli_exit_code,
+                    inspect_err.runner_fault_kind,
+                ) == (False, False, "UNDETERMINED", 3, "runner_abort"), (rc, inspect_err)
+
+            zero_tap = _run_case(_capture_from_bytes(b"1..0 # SKIP all disabled\n", exit_code=0))
+            assert (
+                zero_tap.ok,
+                zero_tap.passed,
+                zero_tap.verdict,
+                zero_tap.cli_exit_code,
+                zero_tap.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert zero_tap.summary == ParsedTestSummary(passed=0, failed=0, skipped=0, total=0, parser="tap")
+
+            zero_go = _run_case(
+                _capture_from_bytes(b"testing: warning: no tests to run\nPASS\n", exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v")),
             )
+            assert (
+                zero_go.ok,
+                zero_go.passed,
+                zero_go.verdict,
+                zero_go.cli_exit_code,
+                zero_go.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert zero_go.summary == ParsedTestSummary(passed=0, failed=0, skipped=0, total=0, parser="go")
+
+            spoofed_img_err = _run_case(_capture_from_bytes(b"", b"no such image\n", exit_code=125))
+            assert spoofed_img_err.image_missing is False
+            assert (
+                spoofed_img_err.verdict,
+                spoofed_img_err.cli_exit_code,
+                spoofed_img_err.runner_fault_kind,
+            ) == ("UNDETERMINED", 3, "launch_failed")
+
+            tap_exit_127 = _run_case(_capture_from_bytes(b"TAP version 13\n1..1\nnot ok 1\n", exit_code=127))
+            assert (
+                tap_exit_127.ok,
+                tap_exit_127.passed,
+                tap_exit_127.verdict,
+                tap_exit_127.cli_exit_code,
+                tap_exit_127.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert tap_exit_127.summary == ParsedTestSummary(passed=0, failed=1, skipped=0, total=1, parser="tap")
 
     def test_suite_cli_validation_receipts_and_canary_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-suite-cli-") as tmp:
@@ -944,11 +1083,23 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             ws.mkdir()
             receipt_path = root / "receipt.json"
             canary_receipt_path = root / "canary.json"
+            target_file = root / "existing.txt"
+            target_file.write_text("keep", encoding="utf-8")
+            symlink_receipt = root / "receipt-link.json"
+            symlink_receipt.symlink_to(target_file)
+            bad_parent_receipt = target_file / "nested.json"
 
             bad_argvs = (
                 ["suite", "--canary-mode", "oom"],
+                ["suite", "--canary-crash", "--ecosystem", "posix"],
                 ["suite", "--canary-crash", "--workspace", str(ws)],
                 ["suite", "--canary-crash", "--", "/bin/true"],
+                ["suite", "--canary-crash", "--workdir", "/work"],
+                ["suite", "--canary-crash", "--memory-limit", "256m"],
+                ["suite", "--canary-crash", "--memory-swap", "256m"],
+                ["suite", "--canary-crash", "--cpus", "1"],
+                ["suite", "--canary-crash", "--pids-limit", "64"],
+                ["suite", "--canary-crash", "--tmpfs-size-mb", "64"],
                 ["suite", "--canary-crash", "--writable-workspace"],
                 ["suite", "--canary-crash", "--env", "FOO=bar"],
                 ["suite", "--canary-crash", "--cache-mount", f"{ws}:/cache/x"],
@@ -960,6 +1111,28 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--env", "MISSING_EQ", "--", "/bin/true"],
                 ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--cache-mount", str(ws), "--", "/bin/true"],
                 ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--receipt-out", str(ws), "--", "/bin/true"],
+                [
+                    "suite",
+                    "--ecosystem",
+                    "posix",
+                    "--workspace",
+                    str(ws),
+                    "--receipt-out",
+                    str(symlink_receipt),
+                    "--",
+                    "/bin/true",
+                ],
+                [
+                    "suite",
+                    "--ecosystem",
+                    "posix",
+                    "--workspace",
+                    str(ws),
+                    "--receipt-out",
+                    str(bad_parent_receipt),
+                    "--",
+                    "/bin/true",
+                ],
             )
             for argv in bad_argvs:
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -1104,6 +1277,109 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 assert cli_mod.main(["suite", "--canary-crash", "--json"]) == 1
+
+    def test_suite_cli_receipt_write_failure_prints_verdict_first(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-suite-wf-") as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            receipt_path = root / "receipt.json"
+            pass_res = ml.MultilingualSuiteResult(
+                ecosystem="posix",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                oci_image_digest="docker.io/library/python@sha256:" + "a" * 64,
+                container_name="proofrig-ml-posix-wf",
+                ok=True,
+                passed=True,
+                exit_code=0,
+                timed_out=False,
+                wall_time_ms=10.0,
+                stdout_tail="TAP version 13\n1..1\nok 1\n",
+                stderr_tail="",
+                summary=ParsedTestSummary(passed=1, failed=0, skipped=0, total=1, parser="tap"),
+                verdict="PASS",
+                cli_exit_code=0,
+            )
+            out_write_fail = io.StringIO()
+            err_write_fail = io.StringIO()
+            with (
+                mock.patch.object(cli_mod, "run_suite_in_offline_oci", return_value=pass_res),
+                mock.patch.object(cli_mod, "write_json_receipt_atomic", side_effect=OSError("disk full")),
+                contextlib.redirect_stdout(out_write_fail),
+                contextlib.redirect_stderr(err_write_fail),
+            ):
+                rc_wf = cli_mod.main(
+                    [
+                        "suite",
+                        "--ecosystem",
+                        "posix",
+                        "--workspace",
+                        str(ws),
+                        "--receipt-out",
+                        str(receipt_path),
+                        "--json",
+                        "--",
+                        "/bin/sh",
+                        "/work/test.sh",
+                    ]
+                )
+            assert rc_wf == 2
+            assert json.loads(out_write_fail.getvalue())["verdict"] == "PASS"
+            assert "disk full" in err_write_fail.getvalue()
+
+    def test_inspect_container_state_failure_paths(self) -> None:
+        cases = (
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["podman", "inspect"], timeout=10.0),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="{bad json", stderr=""),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr=""),
+            ),
+        )
+        for patcher in cases:
+            with patcher:
+                assert ml._inspect_container_state("/usr/bin/podman", "c1", timeout_sec=5.0) == (False, "", False)
+
+    def test_validate_and_write_receipt_atomic_rejections_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-receipt-atomic-") as tmp:
+            root = Path(tmp)
+            target = root / "target.json"
+            target.write_text("original", encoding="utf-8")
+            link = root / "link.json"
+            link.symlink_to(target)
+            bad_parent = target / "child.json"
+            dest = root / "out.json"
+
+            for bad_path in (link, root, bad_parent):
+                _expect_validation_error(lambda p=bad_path: validate_receipt_output_path(p), str(bad_path))
+                _expect_validation_error(lambda p=bad_path: write_json_receipt_atomic(p, {"ok": True}), str(bad_path))
+            assert target.read_text(encoding="utf-8") == "original"
+
+            seen_error: OSError | None = None
+            with mock.patch.object(Path, "replace", side_effect=OSError("rename failed")):
+                try:
+                    write_json_receipt_atomic(dest, {"ok": True})
+                except OSError as exc:
+                    seen_error = exc
+            assert seen_error is not None
+            assert "rename failed" in str(seen_error)
+            assert not dest.exists()
+            assert list(root.glob("*.tmp")) == []
 
 
 class MultilingualSandboxContainerE2ETests(unittest.TestCase):
@@ -1671,6 +1947,52 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
                 sig_doc["container_name"],
                 unparse_doc["container_name"],
             ):
+                assert cname not in names, f"Container leaked: {cname}"
+
+    def test_live_child_oom_detected_on_exit_zero_and_one_with_inspect_exit_state(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-child-oom-") as tmp:
+            ws = Path(tmp)
+            container_names: list[str] = []
+            for label, tail in (
+                ("exit1", "exit 1\n"),
+                ("exit0_tap", "printf 'TAP version 13\\n1..1\\nok 1\\n'\nexit 0\n"),
+            ):
+                script = ws / f"child_oom_{label}.sh"
+                script.write_text(
+                    '#!/bin/sh\n(x=0123456789abcdef; while :; do x="$x$x"; done) >/dev/null 2>&1 || true\n' + tail,
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                res = run_suite_in_offline_oci(
+                    MultilingualSuiteConfig(
+                        ecosystem="posix",
+                        image=DEFAULT_IMAGE,
+                        command=("/bin/sh", f"/work/{script.name}"),
+                        timeout_sec=25.0,
+                        cleanup_timeout_sec=30.0,
+                        memory_limit="16m",
+                        memory_swap="16m",
+                        inspect_exit_state=True,
+                    ),
+                    ws,
+                )
+                container_names.append(res.container_name)
+                assert res.verdict == "UNDETERMINED", (label, res)
+                assert res.cli_exit_code == 3, (label, res)
+                assert res.runner_fault_kind == "container_oom", (label, res)
+                assert res.oom_killed is True, (label, res)
+                assert res.cleanup_failed is False, (label, res)
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            names = set(ps.stdout.splitlines())
+            for cname in container_names:
                 assert cname not in names, f"Container leaked: {cname}"
 
 

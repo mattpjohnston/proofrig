@@ -24,6 +24,7 @@ from .runtime import (
     is_sandbox_runner_fault,
     resolve_image_digest,
     run_starter_tests_in_sandbox,
+    validate_receipt_output_path,
     write_json_receipt_atomic,
 )
 
@@ -49,5 +50,6 @@ __all__ = [
     "is_sandbox_runner_fault",
     "resolve_image_digest",
     "run_starter_tests_in_sandbox",
+    "validate_receipt_output_path",
     "write_json_receipt_atomic",
 ]

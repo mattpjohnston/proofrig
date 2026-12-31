@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.metadata
 import json
 import os
@@ -14,7 +15,6 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import asdict
-from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import Any, TextIO, cast
@@ -46,12 +46,12 @@ from engine.pack import (
 )
 from engine.public_release import export_public_release_repo
 from engine.sandbox.multilingual import (
-    CANARY_RECEIPT_SCHEMA_VERSION,
-    SUITE_RECEIPT_SCHEMA_VERSION,
     CacheMount,
+    CanaryCrashCheckResult,
     CanaryCrashMode,
     EcosystemKind,
     MultilingualSuiteConfig,
+    MultilingualSuiteResult,
     ParserKind,
     canary_result_to_receipt,
     run_canary_crash_check,
@@ -75,12 +75,14 @@ from engine.sandbox.runtime import (
     SubmissionKind,
     grade_submission_in_sandbox,
     is_sandbox_runner_fault,
+    validate_receipt_output_path,
     validate_seed_salt,
     write_json_receipt_atomic,
 )
 
 _HUMAN_STDERR_TAIL_MAX_CHARS = 800
 _HUMAN_STDERR_TAIL_MAX_LINES = 15
+_SERVER_HTTP_GRACE_SEC = 15.0
 
 
 def _proofrig_version() -> str:
@@ -119,6 +121,29 @@ def _cmd_init(scenario_raw: str, dest: Path, *, force: bool) -> int:
     return 0
 
 
+def _http_error_payload(
+    fallback_meta: dict[str, Any],
+    url: str,
+    exc: urllib.error.HTTPError,
+) -> dict[str, Any]:
+    try:
+        body = exc.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError) as read_exc:
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} failed while sending HTTP {exc.code} response body: {read_exc}",
+        }
+    runner_fault = exc.code >= 500
+    try:
+        err_parsed = json.loads(body)
+        if isinstance(err_parsed, dict):
+            return {**fallback_meta, "runner_fault": runner_fault, **err_parsed}
+    except json.JSONDecodeError:
+        pass
+    return {**fallback_meta, "runner_fault": runner_fault, "error": f"HTTP {exc.code}: {body}"}
+
+
 def _submit_over_http(
     server_url: str,
     *,
@@ -148,18 +173,11 @@ def _submit_over_http(
         "wall_time_ms": 0.0,
     }
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec + 15.0) as resp:
-            return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
+        with urllib.request.urlopen(req, timeout=timeout_sec + _SERVER_HTTP_GRACE_SEC) as resp:
+            raw_body = resp.read()
+        parsed = json.loads(raw_body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        runner_fault = exc.code >= 500
-        try:
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
-                return {**fallback_meta, "runner_fault": runner_fault, **parsed}
-        except json.JSONDecodeError:
-            pass
-        return {**fallback_meta, "runner_fault": runner_fault, "error": f"HTTP {exc.code}: {body}"}
+        return _http_error_payload(fallback_meta, url, exc)
     except urllib.error.URLError as exc:
         return {
             **fallback_meta,
@@ -169,6 +187,19 @@ def _submit_over_http(
                 "Start the local server with `uv run python -m engine.cli serve`."
             ),
         }
+    except (http.client.HTTPException, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} returned an invalid or truncated response: {exc}",
+        }
+    if not isinstance(parsed, dict):
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} returned non-object JSON payload ({type(parsed).__name__}).",
+        }
+    return cast(dict[str, Any], parsed)
 
 
 def _format_schedule_telemetry(scenario: str, telemetry: dict[str, Any]) -> str:
@@ -491,6 +522,33 @@ def _parse_suite_cache_mounts(raw_entries: list[str]) -> tuple[CacheMount, ...]:
     return tuple(mounts)
 
 
+def _transport_fault_suite_result(
+    *,
+    ecosystem: EcosystemKind,
+    runtime: str | None,
+    image: str,
+    error: str,
+) -> MultilingualSuiteResult:
+    return MultilingualSuiteResult(
+        ecosystem=ecosystem,
+        runtime=runtime or "auto",
+        image=image,
+        oci_image_digest=None,
+        container_name="",
+        ok=False,
+        passed=False,
+        exit_code=-1,
+        timed_out=False,
+        wall_time_ms=0.0,
+        stdout_tail="",
+        stderr_tail="",
+        error=error,
+        verdict="UNDETERMINED",
+        cli_exit_code=EXIT_UNDETERMINED,
+        runner_fault_kind="transport_fault",
+    )
+
+
 def _run_suite_canary_cli(
     args: argparse.Namespace,
     command: list[str],
@@ -499,8 +557,15 @@ def _run_suite_canary_cli(
     allow_env_override: bool,
 ) -> int:
     conflict_flags = (
+        ("--ecosystem", args.ecosystem is not None),
         ("--workspace", args.workspace is not None),
         ("command", bool(command)),
+        ("--workdir", getattr(args, "_workdir_explicit", False)),
+        ("--memory-limit", getattr(args, "_memory_limit_explicit", False)),
+        ("--memory-swap", args.memory_swap is not None),
+        ("--cpus", getattr(args, "_cpus_explicit", False)),
+        ("--pids-limit", getattr(args, "_pids_limit_explicit", False)),
+        ("--tmpfs-size-mb", getattr(args, "_tmpfs_size_mb_explicit", False)),
         ("--writable-workspace", bool(args.writable_workspace)),
         ("--env", bool(args.env)),
         ("--cache-mount", bool(args.cache_mount)),
@@ -521,36 +586,22 @@ def _run_suite_canary_cli(
             cleanup_timeout_sec=args.cleanup_timeout,
             allow_env_image_override=allow_env_override,
         )
-        receipt = canary_result_to_receipt(canary)
     except SandboxError as exc:
-        receipt = {
-            "schema_version": CANARY_RECEIPT_SCHEMA_VERSION,
-            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "mode": mode,
-            "canary_verified": False,
-            "expected_cli_exit_code": EXIT_UNDETERMINED,
-            "expected_fault_kind": "container_oom" if mode == "oom" else "runner_abort",
-            "observed_cli_exit_code": EXIT_UNDETERMINED,
-            "observed_verdict": "UNDETERMINED",
-            "observed_fault_kind": "transport_fault",
-            "oom_killed": False,
-            "container_error": "",
-            "image": resolved_image,
-            "oci_image_digest": None,
-            "runtime": args.runtime or "auto",
-            "container_name": "",
-            "exit_code": -1,
-            "image_missing": False,
-            "cleanup_failed": False,
-            "timed_out": False,
-            "wall_time_ms": 0.0,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "error": str(exc),
-        }
+        canary = CanaryCrashCheckResult(
+            mode=mode,
+            expected_fault_kind="container_oom" if mode == "oom" else "runner_abort",
+            expected_cli_exit_code=EXIT_UNDETERMINED,
+            canary_verified=False,
+            suite_result=_transport_fault_suite_result(
+                ecosystem="posix",
+                runtime=args.runtime,
+                image=resolved_image,
+                error=str(exc),
+            ),
+            error=str(exc),
+        )
+    receipt = canary_result_to_receipt(canary)
 
-    if args.receipt_out is not None:
-        write_json_receipt_atomic(args.receipt_out, receipt)
     if args.json:
         sys.stdout.write(json.dumps(receipt, indent=2) + "\n")
     else:
@@ -562,6 +613,8 @@ def _run_suite_canary_cli(
         )
         if receipt.get("error"):
             sys.stderr.write(f"Error: {receipt['error']}\n")
+    if args.receipt_out is not None:
+        write_json_receipt_atomic(args.receipt_out, receipt)
     return EXIT_UNDETERMINED if receipt["canary_verified"] else EXIT_FAIL
 
 
@@ -593,12 +646,8 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     if command and command[0] == "--":
         command = command[1:]
 
-    if args.receipt_out is not None and (
-        args.receipt_out.is_symlink() or (args.receipt_out.exists() and not args.receipt_out.is_file())
-    ):
-        raise SandboxValidationError(
-            f"Receipt output path must be a regular file path, not a directory or symlink: {args.receipt_out}"
-        )
+    if args.receipt_out is not None:
+        validate_receipt_output_path(args.receipt_out)
     if args.canary_mode is not None and not args.canary_crash:
         raise SandboxValidationError("--canary-mode requires --canary-crash.")
 
@@ -639,45 +688,20 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         allow_env_image_override=allow_env_override,
         inspect_exit_state=bool(args.inspect_exit_state),
     )
-    receipt: dict[str, Any]
     try:
         result = run_suite_in_offline_oci(config, args.workspace)
-        receipt = suite_result_to_receipt(result, command=command, workspace_dir=args.workspace)
     except SandboxError as exc:
-        receipt = {
-            "schema_version": SUITE_RECEIPT_SCHEMA_VERSION,
-            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "verdict": "UNDETERMINED",
-            "cli_exit_code": EXIT_UNDETERMINED,
-            "ok": False,
-            "passed": False,
-            "runner_fault_kind": "transport_fault",
-            "candidate_signal": None,
-            "oom_killed": False,
-            "container_error": "",
-            "ecosystem": config.ecosystem,
-            "runtime": args.runtime or "auto",
-            "image": resolved_image,
-            "oci_image_digest": None,
-            "container_name": "",
-            "exit_code": -1,
-            "timed_out": False,
-            "cleanup_failed": False,
-            "image_missing": False,
-            "wall_time_ms": 0.0,
-            "command": command,
-            "workspace_dir": str(args.workspace),
-            "summary": None,
-            "stdout_truncated": False,
-            "stderr_truncated": False,
-            "stdout_tail": "",
-            "stderr_tail": "",
-            "error": str(exc),
-        }
+        result = _transport_fault_suite_result(
+            ecosystem=config.ecosystem,
+            runtime=args.runtime,
+            image=resolved_image,
+            error=str(exc),
+        )
+    receipt = suite_result_to_receipt(result, command=command, workspace_dir=args.workspace)
 
+    _print_suite_receipt(receipt, as_json=bool(args.json))
     if args.receipt_out is not None:
         write_json_receipt_atomic(args.receipt_out, receipt)
-    _print_suite_receipt(receipt, as_json=bool(args.json))
     return int(receipt["cli_exit_code"])
 
 
@@ -716,21 +740,48 @@ def _add_suite_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         default=DEFAULT_CLEANUP_TIMEOUT_SEC,
         help=f"Container teardown timeout in seconds (default: {DEFAULT_CLEANUP_TIMEOUT_SEC:g}).",
     )
-    p_suite.add_argument("--memory-limit", default="512m", help="Container memory limit (default: 512m).")
+    p_suite.add_argument(
+        "--memory-limit",
+        default="512m",
+        action=_StoreExplicitAction,
+        help="Container memory limit (default: 512m).",
+    )
     p_suite.add_argument(
         "--memory-swap",
         default=None,
         help="Container memory plus swap limit (must be at least --memory-limit).",
     )
-    p_suite.add_argument("--cpus", default="2", help="Container CPU limit (default: 2).")
-    p_suite.add_argument("--pids-limit", type=int, default=256, help="Maximum container PID count (default: 256).")
-    p_suite.add_argument("--tmpfs-size-mb", type=int, default=128, help="Container /tmp tmpfs size in MiB.")
+    p_suite.add_argument(
+        "--cpus",
+        default="2",
+        action=_StoreExplicitAction,
+        help="Container CPU limit (default: 2).",
+    )
+    p_suite.add_argument(
+        "--pids-limit",
+        type=int,
+        default=256,
+        action=_StoreExplicitAction,
+        help="Maximum container PID count (default: 256).",
+    )
+    p_suite.add_argument(
+        "--tmpfs-size-mb",
+        type=int,
+        default=128,
+        action=_StoreExplicitAction,
+        help="Container /tmp tmpfs size in MiB.",
+    )
     p_suite.add_argument(
         "--writable-workspace",
         action="store_true",
         help="Mount the copied staging directory writable inside the container.",
     )
-    p_suite.add_argument("--workdir", default="/work", help="Container working directory inside /work.")
+    p_suite.add_argument(
+        "--workdir",
+        default="/work",
+        action=_StoreExplicitAction,
+        help="Container working directory inside /work.",
+    )
     p_suite.add_argument(
         "--env",
         action="append",

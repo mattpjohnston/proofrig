@@ -1878,5 +1878,144 @@ class CheckoutApp(CheckoutService):
         assert not leaked_after_sigterm, f"Container leaked after server SIGTERM: {leaked_after_sigterm}"
 
 
+def _drain_http_request(conn: socket.socket) -> None:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        buf += chunk
+    header_bytes, rest = buf.split(b"\r\n\r\n", 1)
+    content_length = 0
+    for line in header_bytes.decode("latin-1").split("\r\n")[1:]:
+        if line.lower().startswith("content-length:"):
+            content_length = int(line.split(":", 1)[1].strip())
+            break
+    remaining = max(0, content_length - len(rest))
+    while remaining > 0:
+        chunk = conn.recv(min(4096, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+
+
+class CliServerTransportFaultTests(unittest.TestCase):
+    """Verify `proofrig grade --server` returns exit 3 on transport, timeout, and bad-JSON faults."""
+
+    def _run_case(
+        self,
+        spec_path: Path,
+        handler: Any,
+        *,
+        timeout_arg: str = "5.0",
+    ) -> tuple[int, dict[str, Any]]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = int(srv.getsockname()[1])
+        release = threading.Event()
+
+        def _serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    handler(conn, release)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = cli_mod.main(
+                    [
+                        "grade",
+                        "--scenario",
+                        "pr01",
+                        "--kind",
+                        "spec",
+                        "--file",
+                        str(spec_path),
+                        "--server",
+                        f"http://127.0.0.1:{port}",
+                        "--timeout",
+                        timeout_arg,
+                        "--json",
+                    ]
+                )
+        finally:
+            release.set()
+            srv.close()
+            thread.join(timeout=2.0)
+        return rc, json.loads(out.getvalue())
+
+    def test_grade_server_transport_faults_and_4xx_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-http-faults-") as tmp:
+            spec_path = Path(tmp) / "spec.py"
+            spec_path.write_text("def check(t): return True\n", encoding="utf-8")
+
+            def _mid_body_drop(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                conn.sendall(
+                    b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{"ok":tr'
+                )
+
+            def _premature_close(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+
+            def _read_timeout(conn: socket.socket, release: threading.Event) -> None:
+                _drain_http_request(conn)
+                release.wait(timeout=2.0)
+
+            def _non_json_200(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b"<html>502</html>"
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+
+            def _non_object_json_200(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b"[1, 2, 3]"
+                conn.sendall(
+                    (
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+
+            def _bad_request_400(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b'{"ok": false, "passed": false, "error": "invalid submission"}'
+                conn.sendall(
+                    (
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+
+            for name, handler in (
+                ("mid_body_drop", _mid_body_drop),
+                ("premature_close", _premature_close),
+                ("non_json_200", _non_json_200),
+                ("non_object_json_200", _non_object_json_200),
+            ):
+                rc, doc = self._run_case(spec_path, handler)
+                assert rc == 3, (name, rc, doc)
+                assert doc["runner_fault"] is True, (name, doc)
+
+            with mock.patch.object(cli_mod, "_SERVER_HTTP_GRACE_SEC", 0.0):
+                rc_to, doc_to = self._run_case(spec_path, _read_timeout, timeout_arg="0.2")
+            assert rc_to == 3, (rc_to, doc_to)
+            assert doc_to["runner_fault"] is True, doc_to
+
+            rc_400, doc_400 = self._run_case(spec_path, _bad_request_400)
+            assert rc_400 == 2, (rc_400, doc_400)
+            assert doc_400["runner_fault"] is False, doc_400
+
+
 if __name__ == "__main__":
     unittest.main()

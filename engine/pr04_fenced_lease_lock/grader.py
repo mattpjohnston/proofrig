@@ -5,11 +5,13 @@ from __future__ import annotations
 import random
 import sys
 from collections.abc import Callable
-from dataclasses import asdict, fields
+from dataclasses import asdict
 from typing import Any
 
+from engine.spec_grading import audit_matrix_grader as _audit_matrix_grader
 from engine.spec_grading import check_call_counting as _check_call_counting
 from engine.spec_grading import grade_spec_matrix as _grade_spec_matrix
+from engine.spec_grading import make_ablated_spec as _make_ablated_spec
 
 from .implementations import ALL_IMPLEMENTATIONS, DEFECTIVE, VALID
 from .workload import ObservableTelemetry, Run, ScheduleSeedConfig, run_blackbox_workload, schedules
@@ -20,6 +22,13 @@ type Matrix = dict[str, dict[str, Run]]
 MAX_UNAVAILABLE_MS = 3_000.0
 MAX_LOCK_RPC_AMPLIFICATION = 4.0
 MAX_PEAK_MEMORY_BYTES = 262_144
+ABLATION_TARGETS: dict[str, list[str]] = {
+    "MutualExclusionSafety": ["M9_dual_leader_idempotent_overlap"],
+    "MonotonicStateIntegrity": ["M4_unflushed_ack_before_durable_commit"],
+    "FailoverLiveness": ["M7_long_ttl_slow_failover"],
+    "BoundedLeaseChurn": ["M6_aggressive_short_ttl_churn"],
+    "ResourceAndSessionCleanup": ["M8_leaked_lease_and_unbounded_queue"],
+}
 
 
 def invariants(t: ObservableTelemetry) -> dict[str, bool]:
@@ -50,12 +59,7 @@ def spec_complete_fenced_lease(t: ObservableTelemetry) -> bool:
 
 
 def without(check: str) -> LearnerSpec:
-    def ablated(t: ObservableTelemetry) -> bool:
-        results = invariants(t)
-        del results[check]
-        return all(results.values())
-
-    return ablated
+    return _make_ablated_spec(invariants, check)
 
 
 def grade_spec_across_mutants(
@@ -87,33 +91,18 @@ def check_call_counting(matrix: Matrix) -> None:
 
 
 def grade(matrix: Matrix) -> dict[str, dict[str, Any]]:
-    assert not {"impl_name", "expected_safe"}.intersection(f.name for f in fields(ObservableTelemetry))
-    check_call_counting(matrix)
-    targets = {
-        "MutualExclusionSafety": ["M9_dual_leader_idempotent_overlap"],
-        "MonotonicStateIntegrity": ["M4_unflushed_ack_before_durable_commit"],
-        "FailoverLiveness": ["M7_long_ttl_slow_failover"],
-        "BoundedLeaseChurn": ["M6_aggressive_short_ttl_churn"],
-        "ResourceAndSessionCleanup": ["M8_leaked_lease_and_unbounded_queue"],
-    }
-    assert targets.keys() == invariants(matrix["M0_buggy_ai_pr"]["visible_dev"].telemetry).keys()
-
-    reports: dict[str, dict[str, Any]] = {}
-    for check, expected_approvals in targets.items():
-        report = grade_spec_across_mutants(without(check), matrix)
-        assert report["consistent"], report
-        assert not report["passed"], report
-        assert report["false_approvals"] == expected_approvals, (check, report)
-        assert not report["false_rejections"], report
-        reports["Ablation_No" + check] = report
-
-    complete = grade_spec_across_mutants(spec_complete_fenced_lease, matrix)
-    assert complete["consistent"], complete
-    assert complete["passed"], complete
-    assert complete["defects_caught"] == len(DEFECTIVE), complete
-    assert complete["valid_accepted"] == len(VALID), complete
-    reports["Complete_Fenced_Lease_Spec"] = complete
-    return reports
+    return _audit_matrix_grader(
+        matrix,
+        telemetry_cls=ObservableTelemetry,
+        invariants_fn=invariants,
+        complete_spec=spec_complete_fenced_lease,
+        complete_spec_name="Complete_Fenced_Lease_Spec",
+        ablation_targets=ABLATION_TARGETS,
+        grade_fn=grade_spec_across_mutants,
+        defective_count=len(DEFECTIVE),
+        valid_count=len(VALID),
+        schedule_count=len(schedules()),
+    )
 
 
 def run_matrix(*, seed_config: ScheduleSeedConfig | None = None) -> Matrix:

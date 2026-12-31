@@ -5,11 +5,12 @@ from __future__ import annotations
 import random
 import sys
 from collections.abc import Callable
-from dataclasses import fields
 from typing import Any
 
+from engine.spec_grading import audit_matrix_grader as _audit_matrix_grader
 from engine.spec_grading import check_call_counting as _check_call_counting
 from engine.spec_grading import grade_spec_matrix as _grade_spec_matrix
+from engine.spec_grading import make_ablated_spec as _make_ablated_spec
 
 from .implementations import ALL_IMPLEMENTATIONS, DEFECTIVE, VALID
 from .workload import (
@@ -77,13 +78,7 @@ def spec_complete_dag_orchestrator(t: ObservableTelemetry) -> bool:
 
 def without(check: str) -> LearnerSpec:
     """Return an ablated spec with one named invariant removed."""
-
-    def ablated(t: ObservableTelemetry) -> bool:
-        results = invariants(t)
-        del results[check]
-        return all(results.values())
-
-    return ablated
+    return _make_ablated_spec(invariants, check)
 
 
 def grade_spec_across_mutants(
@@ -134,35 +129,18 @@ def run_matrix(*, seed_config: ScheduleSeedConfig = DEFAULT_SEED_CONFIG) -> Matr
 
 def grade(matrix: Matrix) -> dict[str, dict[str, Any]]:
     """Verify zero telemetry labels, anti-gaming checks, all 5 single-invariant ablations, and complete spec."""
-    field_names = {f.name for f in fields(ObservableTelemetry)}
-    leaked_labels = {"impl_name", "expected_safe", "mutant", "implementation"}.intersection(field_names)
-    if leaked_labels:
-        raise AssertionError(f"Forbidden labels found on ObservableTelemetry {sorted(leaked_labels)}")
-    check_call_counting(matrix)
-    inv_keys = invariants(matrix["M0_buggy_ai_pr"]["visible_dev"].telemetry).keys()
-    if ABLATION_TARGETS.keys() != inv_keys:
-        raise AssertionError(f"Ablation targets mismatch {sorted(ABLATION_TARGETS)} vs {sorted(inv_keys)}")
-
-    reports: dict[str, dict[str, Any]] = {}
-    for check, expected in ABLATION_TARGETS.items():
-        report = grade_spec_across_mutants(without(check), matrix)
-        if not report["consistent"]:
-            raise AssertionError(f"Ablation {check} inconsistent {report}")
-        if report["passed"]:
-            raise AssertionError(f"Ablation {check} unexpectedly passed {report}")
-        if report["false_approvals"] != expected:
-            raise AssertionError(f"Ablation {check} expected false approvals {expected}, got {report}")
-        if report["false_rejections"]:
-            raise AssertionError(f"Ablation {check} falsely rejected valid architectures {report}")
-        reports["Ablation_No" + check] = report
-
-    complete = grade_spec_across_mutants(spec_complete_dag_orchestrator, matrix)
-    if not complete["passed"]:
-        raise AssertionError(f"Complete spec failed {complete}")
-    if complete["defects_caught"] != len(DEFECTIVE) or complete["valid_accepted"] != len(VALID):
-        raise AssertionError(f"Complete spec counts mismatch {complete}")
-    reports["Complete_Dag_Orchestrator_Spec"] = complete
-    return reports
+    return _audit_matrix_grader(
+        matrix,
+        telemetry_cls=ObservableTelemetry,
+        invariants_fn=invariants,
+        complete_spec=spec_complete_dag_orchestrator,
+        complete_spec_name="Complete_Dag_Orchestrator_Spec",
+        ablation_targets=ABLATION_TARGETS,
+        grade_fn=grade_spec_across_mutants,
+        defective_count=len(DEFECTIVE),
+        valid_count=len(VALID),
+        schedule_count=len(schedules()),
+    )
 
 
 def main() -> None:

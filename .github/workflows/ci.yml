@@ -86,6 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Full checkout required: gitleaks git needs historical blobs without persisted credentials on private repos.
           fetch-depth: 0
           persist-credentials: false
       - name: Secret scan
@@ -95,9 +96,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          tmp=""
+          log_file=""
+          trap 'rm -rf ${tmp:+"$tmp"} ${log_file:+"$log_file"}' EXIT
           if ! command -v gitleaks >/dev/null 2>&1; then
             tmp="$(mktemp -d)"
-            trap 'rm -rf "$tmp"' EXIT
             curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$tmp/gitleaks.tar.gz"
             echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tmp/gitleaks.tar.gz" | sha256sum -c -
             tar -xzf "$tmp/gitleaks.tar.gz" -C "$tmp" gitleaks
@@ -105,7 +108,19 @@ jobs:
             export PATH="$RUNNER_TEMP:$PATH"
           fi
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
-            gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+            range="${BASE_SHA}..${HEAD_SHA}"
+            # Walk patch history first so missing blobs or bad SHAs fail closed; ignore pure-deletion hunks (+0,0) which gitleaks skips, and read to EOF to avoid SIGPIPE.
+            has_text_hunks="$(git log --format= --patch --no-ext-diff "$range" | awk '/^@@ / && !/^@@ -[0-9,]+ \+0,0 @@/ { found = 1 } END { print found + 0 }')"
+            log_file="$(mktemp)"
+            gitleaks git --no-banner --no-color --redact --log-opts="$range" . 2>&1 | tee "$log_file"
+            if grep -Eq '(^|[[:space:]])ERR[[:space:]]+(\[git\]|error=)' "$log_file"; then
+              echo "gitleaks reported a git/scan error" >&2
+              exit 1
+            fi
+            if [[ "$has_text_hunks" == "1" ]] && grep -Eq '(^|[[:space:]])INF[[:space:]]+0 commits scanned\.' "$log_file"; then
+              echo "gitleaks scanned 0 commits despite text diffs in $range" >&2
+              exit 1
+            fi
           else
             gitleaks dir --no-banner --redact .
           fi

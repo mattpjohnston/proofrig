@@ -10,3 +10,7 @@ minimumReleaseAgeExclude:
 allowBuilds:
   esbuild: true
   workerd: true
+overrides:
+  # miniflare@5.20261217.1 and @cloudflare/vite-plugin@2.2.3 exact-pin ws 8.23.1; override
+  # to the patched release for GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525.
+  ws: ">=8.23.4"

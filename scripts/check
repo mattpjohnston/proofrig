@@ -4,8 +4,9 @@ cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 
 MODE="all"
-for arg in "$@"; do
-  case "$arg" in
+PYTHON_SHARD=""
+while (($# > 0)); do
+  case "$1" in
     --python-only)
       if [[ "$MODE" == "web" ]]; then
         echo "Cannot combine --python-only and --web-only." >&2
@@ -20,16 +21,30 @@ for arg in "$@"; do
       fi
       MODE="web"
       ;;
+    --python-shard)
+      shift
+      if (($# == 0)) || [[ "$1" != "1" && "$1" != "2" ]]; then
+        echo "Invalid --python-shard value (expected 1 or 2)." >&2
+        exit 64
+      fi
+      PYTHON_SHARD="$1"
+      ;;
     -h|--help)
-      echo "usage: $0 [--python-only|--web-only]" >&2
+      echo "usage: $0 [--python-only [--python-shard 1|2]|--web-only]" >&2
       exit 0
       ;;
     *)
-      echo "usage: $0 [--python-only|--web-only]" >&2
+      echo "usage: $0 [--python-only [--python-shard 1|2]|--web-only]" >&2
       exit 64
       ;;
   esac
+  shift
 done
+
+if [[ -n "$PYTHON_SHARD" && "$MODE" != "python" ]]; then
+  echo "--python-shard requires --python-only." >&2
+  exit 64
+fi
 
 run_port_reuse_check() {
   local py=""
@@ -49,7 +64,9 @@ run_port_reuse_check() {
   "$py" scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
 }
 
-run_port_reuse_check
+if [[ "${PROOFRIG_SKIP_PORT_REUSE:-0}" != "1" ]]; then
+  run_port_reuse_check
+fi
 
 LOG_DIR=$(mktemp -d)
 PIDS=()
@@ -231,6 +248,36 @@ run_review_test_names_check() {
   "${cmd[@]}"
 }
 
+PYTHON_UNITTEST_MODULES=(
+  tests.test_adapter_common
+  tests.test_stage_b_adapters
+  tests.test_sandbox_runner.SandboxValidationAndCliTests
+  tests.test_api_and_starters.StarterArchiveContractTests
+  tests.test_api_and_starters.CliServerTransportFaultTests
+  tests.test_eval_and_packs.PackAndEvalFastContractTests
+  tests.test_private_pack_eval
+  tests.test_seed_salt
+  tests.test_pr01_hardening
+  tests.test_pr05_webhook_dispatcher
+  tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests
+  tests.test_pr06_wal_compaction
+  tests.test_oap_scorer.OapScorerContractTests
+  tests.test_release1_preflight.Release1PreflightFastTests
+  tests.test_distribution.DistributionContractTests
+  tests.test_isolated_verifier.IsolatedVerifierContractTests
+  tests.test_harbor_adapter.HarborAdapterContractTests
+  tests.test_inspect_adapter.InspectAdapterContractTests
+  tests.test_multilingual_sandbox.MultilingualSandboxContractTests
+  tests.test_factory_scoring.FactoryScoringContractTests
+  tests.test_release1_analysis.Release1AnalysisContractTests
+  tests.test_verify_proofrig.VerifyProofrigContractTests
+  tests.test_pr04_fenced_lease
+  tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests
+  tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests
+  tests.test_pr08_isolated_verifier.Pr08IsolatedVerifierContractTests
+  scripts.test_check_python_dup_bodies
+)
+
 run_policy_and_static_python() {
   bash scripts/check-repo-pstack.sh .
   bash tools/newbot-lint.sh --repo .
@@ -286,35 +333,20 @@ for idx, row in enumerate(rows[1:], start=2):
     assert len(row) == len(expected_header), f"Row {idx} has {len(row)} columns, expected {len(expected_header)}"
     assert row[9] in {"keep", "discard"}, f"Row {idx} invalid verdict: {row[9]}"
 PY
+}
 
-  python3 -m unittest \
-    tests.test_adapter_common \
-    tests.test_stage_b_adapters \
-    tests.test_sandbox_runner.SandboxValidationAndCliTests \
-    tests.test_api_and_starters.StarterArchiveContractTests \
-    tests.test_api_and_starters.CliServerTransportFaultTests \
-    tests.test_eval_and_packs.PackAndEvalFastContractTests \
-    tests.test_private_pack_eval \
-    tests.test_seed_salt \
-    tests.test_pr01_hardening \
-    tests.test_pr05_webhook_dispatcher \
-    tests.test_pr05_isolated_verifier.Pr05IsolatedVerifierContractTests \
-    tests.test_pr06_wal_compaction \
-    tests.test_oap_scorer.OapScorerContractTests \
-    tests.test_release1_preflight.Release1PreflightFastTests \
-    tests.test_distribution.DistributionContractTests \
-    tests.test_isolated_verifier.IsolatedVerifierContractTests \
-    tests.test_harbor_adapter.HarborAdapterContractTests \
-    tests.test_inspect_adapter.InspectAdapterContractTests \
-    tests.test_multilingual_sandbox.MultilingualSandboxContractTests \
-    tests.test_factory_scoring.FactoryScoringContractTests \
-    tests.test_release1_analysis.Release1AnalysisContractTests \
-    tests.test_verify_proofrig.VerifyProofrigContractTests \
-    tests.test_pr04_fenced_lease \
-    tests.test_pr04_isolated_verifier.Pr04IsolatedVerifierContractTests \
-    tests.test_pr06_isolated_verifier.Pr06IsolatedVerifierContractTests \
-    tests.test_pr08_isolated_verifier.Pr08IsolatedVerifierContractTests \
-    scripts.test_check_python_dup_bodies
+run_python_unittest_slice() {
+  local shard="${1:-}"
+  shift || true
+  local -a all_mods=("$@")
+  local -a selected=()
+  local i
+  for i in "${!all_mods[@]}"; do
+    if [[ -z "$shard" ]] || (( (i % 2) + 1 == shard )); then
+      selected+=("${all_mods[$i]}")
+    fi
+  done
+  python3 -m unittest "${selected[@]}"
 }
 
 run_web_lane() {
@@ -552,7 +584,7 @@ run_pr02_and_pr03_graders() {
   python3 -m engine.pr03_checkpoint_fanout.grader
 }
 
-export -f run_policy_and_static_python run_pr02_and_pr03_graders run_web_lane
+export -f run_policy_and_static_python run_python_unittest_slice run_pr02_and_pr03_graders run_web_lane
 export LOG_DIR USE_SETSID USE_DEFAULT_INT
 
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
@@ -560,13 +592,24 @@ if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   export PATH="$PWD/.venv/bin:$PATH"
 fi
 
-run_review_test_names_check
+if [[ "$PYTHON_SHARD" != "1" ]]; then
+  run_review_test_names_check
+fi
 
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
-  spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python'
-  spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
-  spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
-  spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
+  if [[ -z "$PYTHON_SHARD" ]]; then
+    spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python && run_python_unittest_slice "" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
+    spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
+    spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
+    spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
+  elif [[ "$PYTHON_SHARD" == "1" ]]; then
+    spawn_check "python:contracts-shard-1" bash -euo pipefail -c 'run_python_unittest_slice "1" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
+    spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
+    spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
+    spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
+  else
+    spawn_check "python:policy-static-models-contracts-shard-2" bash -euo pipefail -c 'run_policy_and_static_python && run_python_unittest_slice "2" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
+  fi
 fi
 
 if [[ "$MODE" == "all" || "$MODE" == "web" ]]; then

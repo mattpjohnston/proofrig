@@ -78,18 +78,23 @@ jobs:
           fi
 
   python:
-    name: python
+    name: python (${{ matrix.shard }}/2)
     needs: [changes]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          # Full checkout required: gitleaks git needs historical blobs without persisted credentials on private repos.
+          # Full checkout required: gitleaks git needs historical blobs and shard 2 runs shrink-only base-ref diffs.
           fetch-depth: 0
           persist-credentials: false
       - name: Secret scan
+        if: matrix.shard == 1
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -133,16 +138,20 @@ jobs:
           uv python install 3.14
           uv sync --locked
       - name: Run Python hygiene checks
+        if: matrix.shard == 1
         run: |
           set -euo pipefail
           uvx --python 3.14 vulture engine tests docs/venture/model --min-confidence 80
           uvx --python 3.14 deptry .
           uv export --frozen --no-dev --no-emit-project --output-file "$RUNNER_TEMP/proofrig-reqs.txt"
           uvx --python 3.14 pip-audit -r "$RUNNER_TEMP/proofrig-reqs.txt" --no-deps --disable-pip
-      - name: Verify Python 3.14 interpreter and run Python checks
+      - name: Verify Python 3.14 interpreter and run Python checks (shard ${{ matrix.shard }}/2)
+        env:
+          # Port-reuse check and shrink-only baseline diff already ran in the `changes` job.
+          PROOFRIG_SKIP_PORT_REUSE: "1"
         run: |
           .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
-          ./scripts/check --python-only
+          ./scripts/check --python-only --python-shard "${{ matrix.shard }}"
 
   web:
     name: web
@@ -189,10 +198,10 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit != 'true' && steps.playwright-install.outcome == 'failure'
         timeout-minutes: 2
         run: rm -rf "$HOME/.cache/ms-playwright" && pnpm --dir apps/web exec playwright install --only-shell chromium
-      - uses: astral-sh/setup-uv@v7
-      - name: Install Python 3.14 for the port-reuse check
-        run: uv python install 3.14
       - name: Run web lint, unit, build, and Playwright journeys
+        env:
+          # Port-reuse check and shrink-only baseline diff already ran in the `changes` job.
+          PROOFRIG_SKIP_PORT_REUSE: "1"
         run: ./scripts/check --web-only
       - name: Run web dead-code, audit, and bundle-size checks
         run: |

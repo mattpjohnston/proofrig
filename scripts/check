@@ -4,9 +4,8 @@ cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 
 MODE="all"
-PYTHON_SHARD=""
-while (($# > 0)); do
-  case "$1" in
+for arg in "$@"; do
+  case "$arg" in
     --python-only)
       if [[ "$MODE" == "web" ]]; then
         echo "Cannot combine --python-only and --web-only." >&2
@@ -21,30 +20,16 @@ while (($# > 0)); do
       fi
       MODE="web"
       ;;
-    --python-shard)
-      shift
-      if (($# == 0)) || [[ "$1" != "1" && "$1" != "2" ]]; then
-        echo "Invalid --python-shard value (expected 1 or 2)." >&2
-        exit 64
-      fi
-      PYTHON_SHARD="$1"
-      ;;
     -h|--help)
-      echo "usage: $0 [--python-only [--python-shard 1|2]|--web-only]" >&2
+      echo "usage: $0 [--python-only|--web-only]" >&2
       exit 0
       ;;
     *)
-      echo "usage: $0 [--python-only [--python-shard 1|2]|--web-only]" >&2
+      echo "usage: $0 [--python-only|--web-only]" >&2
       exit 64
       ;;
   esac
-  shift
 done
-
-if [[ -n "$PYTHON_SHARD" && "$MODE" != "python" ]]; then
-  echo "--python-shard requires --python-only." >&2
-  exit 64
-fi
 
 run_port_reuse_check() {
   local py=""
@@ -592,24 +577,14 @@ if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
   export PATH="$PWD/.venv/bin:$PATH"
 fi
 
-if [[ "$PYTHON_SHARD" != "1" ]]; then
-  run_review_test_names_check
-fi
+run_review_test_names_check
 
 if [[ "$MODE" == "all" || "$MODE" == "python" ]]; then
-  if [[ -z "$PYTHON_SHARD" ]]; then
-    spawn_check "python:policy-static-models-contracts" bash -euo pipefail -c 'run_policy_and_static_python && run_python_unittest_slice "" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
-    spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
-    spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
-    spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
-  elif [[ "$PYTHON_SHARD" == "1" ]]; then
-    spawn_check "python:contracts-shard-1" bash -euo pipefail -c 'run_python_unittest_slice "1" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
-    spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
-    spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
-    spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
-  else
-    spawn_check "python:policy-static-models-contracts-shard-2" bash -euo pipefail -c 'run_policy_and_static_python && run_python_unittest_slice "2" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
-  fi
+  spawn_check "python:contracts-shard-1" bash -euo pipefail -c 'run_python_unittest_slice "1" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
+  spawn_check "python:policy-static-models-contracts-shard-2" bash -euo pipefail -c 'run_policy_and_static_python && run_python_unittest_slice "2" "$@"' -- "${PYTHON_UNITTEST_MODULES[@]}"
+  spawn_check "python:pr01-grader" python3 -m engine.pr01_checkout.grader
+  spawn_check "python:pr02-pr03-graders" bash -euo pipefail -c 'run_pr02_and_pr03_graders'
+  spawn_check "python:pr08-tests" python3 -m unittest tests.test_pr08_dag_orchestrator
 fi
 
 if [[ "$MODE" == "all" || "$MODE" == "web" ]]; then

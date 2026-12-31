@@ -307,6 +307,7 @@ PY
     tests.test_harbor_adapter.HarborAdapterContractTests \
     tests.test_inspect_adapter.InspectAdapterContractTests \
     tests.test_multilingual_sandbox.MultilingualSandboxContractTests \
+    tests.test_grader_audit.GraderAuditContractTests \
     tests.test_factory_scoring.FactoryScoringContractTests \
     tests.test_release1_analysis.Release1AnalysisContractTests \
     tests.test_verify_proofrig.VerifyProofrigContractTests \

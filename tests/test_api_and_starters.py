@@ -952,6 +952,10 @@ class StarterArchiveContractTests(unittest.TestCase):
                 ["suite", "--help"],
                 ("--ecosystem", "--workspace", "--memory-swap", "--canary-crash", "--canary-mode", "--receipt-out"),
             ),
+            (
+                ["audit-grader", "--help"],
+                ("--scenario", "--all", "--include-private", "--seed-salt", "--receipt-out", "--json"),
+            ),
         )
         for sub_args, required_flags in help_checks:
             help_proc = subprocess.run(

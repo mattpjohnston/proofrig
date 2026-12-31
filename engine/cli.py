@@ -1,4 +1,4 @@
-"""ProofRig CLI (`init`, `grade`, `eval`, `pack`, `suite`, `oap-score`, `harbor`, `inspect`, `serve`)."""
+"""ProofRig CLI for grading, eval, packs, suite, audit-grader, adapters, and local API serving."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from engine.eval_runner import (
     run_eval,
     summarize_eval_records,
 )
+from engine.grader_audit import audit_scenarios, resolve_audit_scenarios
 from engine.harbor_adapter import add_harbor_subparser, run_harbor_cli
 from engine.inspect_adapter import add_inspect_subparser, run_inspect_cli
 from engine.oap_scorer import add_oap_score_subparser, run_oap_score_cli
@@ -842,6 +843,78 @@ def _add_suite_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
 
 
+def _print_grader_audit_receipt(receipt: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        sys.stdout.write(json.dumps(receipt, indent=2) + "\n")
+        return
+    out = sys.stdout if receipt["verdict"] in {"PASS", "FAIL"} else sys.stderr
+    out.write(
+        f"{receipt['verdict']} | audit-grader | "
+        f"passed={receipt['scenarios_passed']}/{receipt['scenarios_audited']} | "
+        f"wall={receipt['wall_time_ms']} ms | sha256={receipt['receipt_sha256'][:12]}\n"
+    )
+    for item in receipt.get("scenarios", []):
+        leak = "ok" if item.get("zero_leakage_verified") else "fail"
+        out.write(
+            f"  [{item['verdict']}] {item['scenario'].upper()} | "
+            f"defects={item['defects_caught']}/{item['defects_total']} | "
+            f"valid={item['valid_accepted']}/{item['valid_total']} | "
+            f"ablations={item['ablations_verified']}/{item['ablation_count']} | "
+            f"label_free={item['label_free']} | leakage={leak}\n"
+        )
+        if item.get("error"):
+            out.write(f"    Error: {item['error']}\n")
+
+
+def _cmd_audit_grader(args: argparse.Namespace) -> int:
+    if args.receipt_out is not None:
+        validate_receipt_output_path(args.receipt_out)
+    scenarios = resolve_audit_scenarios(
+        scenarios=args.scenario,
+        include_all=bool(args.all),
+        include_private=bool(args.include_private),
+    )
+    receipt = audit_scenarios(
+        scenarios,
+        include_private=bool(args.include_private),
+        seed_salt=args.seed_salt,
+    )
+    _print_grader_audit_receipt(receipt, as_json=bool(args.json))
+    if args.receipt_out is not None:
+        write_json_receipt_atomic(args.receipt_out, receipt)
+    return int(receipt["cli_exit_code"])
+
+
+def _add_audit_grader_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_audit = sub.add_parser(
+        "audit-grader",
+        help="Audit scenario graders for label freedom, leakage, ablations, and anti-gaming checks.",
+    )
+    p_audit.add_argument(
+        "--scenario",
+        action="append",
+        default=[],
+        help="Scenario ID to audit (repeatable, for example --scenario pr02).",
+    )
+    p_audit.add_argument(
+        "--all",
+        action="store_true",
+        help="Audit every public scenario (combine with --include-private for private packs).",
+    )
+    p_audit.add_argument(
+        "--include-private",
+        action="store_true",
+        help="Include dynamically discovered private scenarios when --all is set.",
+    )
+    p_audit.add_argument(
+        "--seed-salt",
+        default=None,
+        help="Optional fault-seed rotation salt for scenarios supporting parametric seeds.",
+    )
+    p_audit.add_argument("--receipt-out", type=Path, default=None, help="Atomic JSON receipt output path.")
+    p_audit.add_argument("--json", action="store_true", help="Emit proofrig-grader-audit/v1 JSON receipt to stdout.")
+
+
 def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p_eval = sub.add_parser("eval", help="Evaluate an agent command and emit run-record/v1 JSONL.")
     p_eval.add_argument("--scenario", default=None, help="Scenario ID (pr01, pr02, pr03).")
@@ -1004,6 +1077,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _add_eval_subparser(sub)
     _add_suite_subparser(sub)
+    _add_audit_grader_subparser(sub)
     add_oap_score_subparser(sub)
     add_harbor_subparser(sub)
     add_inspect_subparser(sub)
@@ -1076,6 +1150,7 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         "pack": _cmd_pack,
         "eval": _cmd_eval,
         "suite": _cmd_suite,
+        "audit-grader": _cmd_audit_grader,
         "oap-score": run_oap_score_cli,
         "harbor": run_harbor_cli,
         "inspect": run_inspect_cli,

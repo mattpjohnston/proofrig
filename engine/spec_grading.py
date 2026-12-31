@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import dataclasses
 import random
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+FORBIDDEN_TELEMETRY_LABEL_FIELDS: frozenset[str] = frozenset(
+    {
+        "impl_name",
+        "expected_safe",
+        "mutant",
+        "ground_truth",
+        "implementation",
+        "is_valid",
+        "label",
+    }
+)
 
 
 class _HasTelemetry[T](Protocol):
@@ -192,3 +205,112 @@ def check_call_counting[T](
     alt_report = grade_fn(alternating, matrix)
     if alt_report["consistent"] or alt_report["passed"]:
         raise AssertionError(f"Alternating spec was not rejected as inconsistent {alt_report}.")
+
+
+def verify_label_free_telemetry(telemetry_cls: type[Any]) -> tuple[str, ...]:
+    """Return sorted forbidden label field names present on a telemetry dataclass."""
+    if not dataclasses.is_dataclass(telemetry_cls):
+        raise TypeError(f"Expected a telemetry dataclass type, got {telemetry_cls!r}.")
+    field_names = {f.name for f in dataclasses.fields(telemetry_cls)}
+    return tuple(sorted(FORBIDDEN_TELEMETRY_LABEL_FIELDS.intersection(field_names)))
+
+
+def assert_label_free_telemetry(telemetry_cls: type[Any]) -> None:
+    """Fail closed if a telemetry dataclass exposes any ground-truth label field."""
+    leaked = verify_label_free_telemetry(telemetry_cls)
+    if leaked:
+        raise AssertionError(f"Forbidden label fields on {telemetry_cls.__name__}: {list(leaked)}")
+
+
+def make_ablated_spec[T](
+    invariants_fn: Callable[[T], Mapping[str, bool]],
+    omitted: str,
+) -> Callable[[T], bool]:
+    """Return a spec evaluating every invariant except `omitted` (raising KeyError if unknown)."""
+
+    def ablated(t: T) -> bool:
+        results = dict(invariants_fn(t))
+        del results[omitted]
+        return all(results.values())
+
+    return ablated
+
+
+def check_non_bool_spec_rejected[T](
+    grade_spec_fn: Callable[[Callable[[T], Any]], Any],
+) -> None:
+    """Confirm the grader rejects specs returning non-bool values with TypeError."""
+    for bad_value, label in ((1, "int"), ("ok", "str")):
+
+        def _bad_spec(_t: T, _val: Any = bad_value) -> Any:
+            return _val
+
+        try:
+            grade_spec_fn(_bad_spec)
+        except TypeError:
+            continue
+        raise AssertionError(f"Grader failed to reject non-bool ({label}) spec return value.")
+
+
+def audit_matrix_grader[T: _HasScheduleName](
+    matrix: Mapping[str, Mapping[str, _HasTelemetry[T]]],
+    *,
+    telemetry_cls: type[T],
+    invariants_fn: Callable[[T], Mapping[str, bool]],
+    complete_spec: Callable[[T], bool],
+    complete_spec_name: str,
+    ablation_targets: Mapping[str, Sequence[str]],
+    grade_fn: Callable[[Callable[[T], bool], Any], dict[str, Any]],
+    defective_count: int,
+    valid_count: int,
+    schedule_count: int,
+    sample_impl: str = "M0_buggy_ai_pr",
+    sample_schedule: str = "visible_dev",
+) -> dict[str, dict[str, Any]]:
+    """Audit label freedom, anti-gaming checks, single-invariant ablations, and complete spec."""
+    assert_label_free_telemetry(telemetry_cls)
+    check_call_counting(
+        matrix,
+        defective_count=defective_count,
+        valid_count=valid_count,
+        schedule_count=schedule_count,
+        grade_fn=grade_fn,
+    )
+    check_non_bool_spec_rejected(lambda spec: grade_fn(spec, matrix))
+
+    inv_keys = invariants_fn(matrix[sample_impl][sample_schedule].telemetry).keys()
+    if ablation_targets.keys() != inv_keys:
+        raise AssertionError(f"Ablation targets mismatch {sorted(ablation_targets)} vs {sorted(inv_keys)}.")
+
+    reports: dict[str, dict[str, Any]] = {}
+    for check_name, expected_missed in ablation_targets.items():
+        report = grade_fn(make_ablated_spec(invariants_fn, check_name), matrix)
+        if report["consistent"] is not True:
+            raise AssertionError(f"Ablation_No{check_name} inconsistent: {report}")
+        if report["passed"] is not False:
+            raise AssertionError(f"Ablation_No{check_name} unexpectedly passed: {report}")
+        if report["false_approvals"] != list(expected_missed):
+            raise AssertionError(
+                f"Ablation_No{check_name} expected false approvals {list(expected_missed)}, "
+                f"got {report['false_approvals']}."
+            )
+        if report["false_rejections"]:
+            raise AssertionError(
+                f"Ablation_No{check_name} falsely rejected valid architectures: {report['false_rejections']}"
+            )
+        reports["Ablation_No" + check_name] = report
+
+    complete = grade_fn(complete_spec, matrix)
+    if (
+        complete["consistent"] is not True
+        or complete["passed"] is not True
+        or complete["defects_caught"] != defective_count
+        or complete["defects_total"] != defective_count
+        or complete["valid_accepted"] != valid_count
+        or complete["valid_total"] != valid_count
+        or complete["false_approvals"]
+        or complete["false_rejections"]
+    ):
+        raise AssertionError(f"{complete_spec_name} failed calibration: {complete}")
+    reports[complete_spec_name] = complete
+    return reports

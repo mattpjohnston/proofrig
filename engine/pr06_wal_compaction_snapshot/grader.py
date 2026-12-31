@@ -5,11 +5,12 @@ from __future__ import annotations
 import random
 import sys
 from collections.abc import Callable
-from dataclasses import fields
 from typing import Any
 
+from engine.spec_grading import audit_matrix_grader as _audit_matrix_grader
 from engine.spec_grading import check_call_counting as _check_call_counting
 from engine.spec_grading import grade_spec_matrix as _grade_spec_matrix
+from engine.spec_grading import make_ablated_spec as _make_ablated_spec
 
 from .implementations import ALL_IMPLEMENTATIONS, DEFECTIVE, VALID
 from .workload import (
@@ -70,13 +71,7 @@ def spec_complete_storage_compaction(t: ObservableTelemetry) -> bool:
 
 def without(check: str) -> LearnerSpec:
     """Return an ablated specification omitting one named invariant."""
-
-    def ablated(t: ObservableTelemetry) -> bool:
-        results = invariants(t)
-        del results[check]
-        return all(results.values())
-
-    return ablated
+    return _make_ablated_spec(invariants, check)
 
 
 def grade_spec_across_mutants(
@@ -121,34 +116,18 @@ def run_matrix(*, seed_config: ScheduleSeedConfig | None = None) -> Matrix:
 
 def grade(matrix: Matrix) -> dict[str, dict[str, Any]]:
     """Verify label-free telemetry, anti-gaming checks, all five ablations, and complete spec."""
-    telemetry_fields = {f.name for f in fields(ObservableTelemetry)}
-    forbidden = {"impl_name", "expected_safe", "mutant", "ground_truth"}
-    if forbidden.intersection(telemetry_fields):
-        raise AssertionError("ObservableTelemetry must remain strictly label-free.")
-
-    check_call_counting(matrix)
-    sample_inv = invariants(matrix["M0_buggy_ai_pr"]["visible_dev"].telemetry)
-    if EXPECTED_ABLATION_FALSE_APPROVALS.keys() != sample_inv.keys():
-        raise AssertionError("Ablation targets do not match invariant names.")
-
-    reports: dict[str, dict[str, Any]] = {}
-    for check_name, expected_missed in EXPECTED_ABLATION_FALSE_APPROVALS.items():
-        report = grade_spec_across_mutants(without(check_name), matrix)
-        if not report["consistent"] or report["passed"] or report["false_rejections"]:
-            raise AssertionError(f"Ablation_No{check_name} calibration failed {report}.")
-        if report["false_approvals"] != expected_missed:
-            raise AssertionError(
-                f"Ablation_No{check_name} expected false approvals {expected_missed}, got {report['false_approvals']}."
-            )
-        reports["Ablation_No" + check_name] = report
-
-    complete = grade_spec_across_mutants(spec_complete_storage_compaction, matrix)
-    if not complete["passed"]:
-        raise AssertionError(f"Complete_Storage_Compaction_Spec failed {complete}.")
-    if complete["defects_caught"] != len(DEFECTIVE) or complete["valid_accepted"] != len(VALID):
-        raise AssertionError(f"Complete spec counts mismatched {complete}.")
-    reports["Complete_Storage_Compaction_Spec"] = complete
-    return reports
+    return _audit_matrix_grader(
+        matrix,
+        telemetry_cls=ObservableTelemetry,
+        invariants_fn=invariants,
+        complete_spec=spec_complete_storage_compaction,
+        complete_spec_name="Complete_Storage_Compaction_Spec",
+        ablation_targets=EXPECTED_ABLATION_FALSE_APPROVALS,
+        grade_fn=grade_spec_across_mutants,
+        defective_count=len(DEFECTIVE),
+        valid_count=len(VALID),
+        schedule_count=len(schedules()),
+    )
 
 
 def main() -> None:

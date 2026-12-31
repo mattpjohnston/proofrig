@@ -191,6 +191,12 @@ class MultilingualSandboxContractTests(unittest.TestCase):
         assert parse_go_test_output("testing: warning: no tests to run\nPASS\n") == ParsedTestSummary(
             passed=0, failed=0, skipped=0, total=0, parser="go"
         )
+        assert parse_go_test_output("?   \texample.com/empty\t[no test files]\n") == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="go"
+        )
+        assert parse_go_test_output("PASS\n") is None
+        assert parse_go_test_output("ok  \texample.com/x\t0.012s\n") is None
+        assert parse_go_test_output("ok\texample.com/x\t(cached)\n") is None
         assert parse_go_test_output("not go output") is None
 
     def test_node_test_parser_handles_spec_and_tap_reporters_and_cancelled_todo(self) -> None:
@@ -345,6 +351,8 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                     "LD_LIBRARY_PATH": "/tmp/evil-lib",
                     "PODMAN_USERNS": "keep-id",
                     "PYTHONPATH": "/tmp/evil-py",
+                    "GODEBUG": "inittrace=1",
+                    "GOMEMLIMIT": "1MiB",
                 },
                 cache_mounts=(CacheMount(host_path=cache, container_path="/cache/cargo"),),
             )
@@ -400,6 +408,8 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert "LD_LIBRARY_PATH=/tmp/evil-lib" in args
             assert "PODMAN_USERNS=keep-id" in args
             assert "PYTHONPATH=/tmp/evil-py" in args
+            assert "GODEBUG=inittrace=1" in args
+            assert "GOMEMLIMIT=1MiB" in args
             assert "CARGO_TERM_COLOR" in args
             assert args[-3:] == [cfg.image, "cargo", "test"]
 
@@ -431,6 +441,8 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             "LD_LIBRARY_PATH": "/tmp/evil-lib",
             "PODMAN_USERNS": "keep-id",
             "PYTHONPATH": "/tmp/evil-py",
+            "GODEBUG": "inittrace=1",
+            "GOMEMLIMIT": "1MiB",
         }
         with mock.patch.dict(
             os.environ,
@@ -459,6 +471,8 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 "LD_LIBRARY_PATH",
                 "PODMAN_USERNS",
                 "PYTHONPATH",
+                "GODEBUG",
+                "GOMEMLIMIT",
             ):
                 assert blocked not in proc_env, blocked
 
@@ -1075,6 +1089,93 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 tap_exit_127.runner_fault_kind,
             ) == (True, False, "FAIL", 1, None)
             assert tap_exit_127.summary == ParsedTestSummary(passed=0, failed=1, skipped=0, total=1, parser="tap")
+
+    def test_go_non_verbose_all_skipped_and_catatonit_launch_classification(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-go-init-") as tmp:
+            ws = Path(tmp)
+            go_cfg = MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test",))
+            posix_cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+
+            def _run_case(
+                capture: _ContainerRunCapture, *, suite_cfg: MultilingualSuiteConfig
+            ) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(suite_cfg, ws)
+
+            for raw in (b"PASS\n", b"ok  \texample.com/x\t0.012s\n"):
+                non_v = _run_case(_capture_from_bytes(raw, exit_code=0), suite_cfg=go_cfg)
+                assert (non_v.ok, non_v.passed, non_v.verdict, non_v.cli_exit_code, non_v.runner_fault_kind) == (
+                    False,
+                    False,
+                    "UNDETERMINED",
+                    3,
+                    "unparseable_output",
+                ), (raw, non_v)
+                assert non_v.error is not None
+                assert "-v" in non_v.error
+
+            go_v_pass = _run_case(
+                _capture_from_bytes(
+                    b"=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok\texample/a\t0.01s\n",
+                    exit_code=0,
+                ),
+                suite_cfg=go_cfg,
+            )
+            assert (go_v_pass.ok, go_v_pass.passed, go_v_pass.verdict, go_v_pass.cli_exit_code) == (
+                True,
+                True,
+                "PASS",
+                0,
+            )
+
+            all_skipped = _run_case(
+                _capture_from_bytes(b"1..2\nok 1 - a # SKIP s\nok 2 - b # SKIP s\n", exit_code=0),
+                suite_cfg=posix_cfg,
+            )
+            assert (all_skipped.ok, all_skipped.passed, all_skipped.verdict, all_skipped.cli_exit_code) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+            assert all_skipped.summary == ParsedTestSummary(passed=0, failed=0, skipped=2, total=2, parser="tap")
+
+            catatonit_fail = _run_case(
+                _capture_from_bytes(
+                    b"",
+                    b"ERROR (catatonit:2): failed to exec pid1: No such file or directory\n",
+                    exit_code=1,
+                ),
+                suite_cfg=posix_cfg,
+            )
+            assert (
+                catatonit_fail.ok,
+                catatonit_fail.passed,
+                catatonit_fail.verdict,
+                catatonit_fail.cli_exit_code,
+                catatonit_fail.runner_fault_kind,
+            ) == (False, False, "UNDETERMINED", 3, "launch_failed")
+
+            spoofed_catatonit = _run_case(
+                _capture_from_bytes(
+                    b"hi\n",
+                    b"ERROR (catatonit:2): failed to exec pid1: x\n",
+                    exit_code=1,
+                ),
+                suite_cfg=posix_cfg,
+            )
+            assert (
+                spoofed_catatonit.ok,
+                spoofed_catatonit.passed,
+                spoofed_catatonit.verdict,
+                spoofed_catatonit.cli_exit_code,
+                spoofed_catatonit.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
 
     def test_suite_cli_validation_receipts_and_canary_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-suite-cli-") as tmp:
@@ -1994,6 +2095,32 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
             names = set(ps.stdout.splitlines())
             for cname in container_names:
                 assert cname not in names, f"Container leaked: {cname}"
+
+    def test_live_missing_command_returns_launch_failed_exit_3(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-missing-cmd-") as tmp:
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/nonexistent-proofrig-binary",),
+                    timeout_sec=20.0,
+                ),
+                Path(tmp),
+            )
+            assert res.verdict == "UNDETERMINED", res
+            assert res.cli_exit_code == 3, res
+            assert res.runner_fault_kind == "launch_failed", res
+            assert res.cleanup_failed is False, res
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            assert res.container_name not in set(ps.stdout.splitlines())
 
 
 if __name__ == "__main__":

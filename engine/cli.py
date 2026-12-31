@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict
 from pathlib import Path
@@ -342,6 +343,22 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
             out.write(f"  {line}\n")
 
 
+def _validate_server_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url:
+        raise SandboxValidationError("--server must be a non-empty URL.")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        raise SandboxValidationError("--server must be a valid http or https URL.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SandboxValidationError(f"--server must be an http or https URL with a host, got {raw_url!r}.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SandboxValidationError(f"--server URL has an invalid port: {raw_url!r}.") from exc
+    return url
+
+
 def _cmd_grade(args: argparse.Namespace) -> int:
     scenario = normalize_scenario_id(args.scenario, allow_private=True)
     isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "out-of-container"))
@@ -353,17 +370,16 @@ def _cmd_grade(args: argparse.Namespace) -> int:
         raise SandboxValidationError(
             "--seed-salt cannot be combined with --server. Remove --server to run local rotated grading."
         )
-    if args.server is not None and not args.server.strip():
-        raise SandboxValidationError("--server must be a non-empty URL.")
+    validated_server = _validate_server_url(args.server) if args.server is not None else None
     validated_seed_salt = validate_seed_salt(args.seed_salt)
     source = (
         args.file.read_bytes().decode("utf-8") if args.file is not None else sys.stdin.buffer.read().decode("utf-8")
     )
     label = args.file.name if args.file is not None else "stdin"
 
-    if args.server is not None:
+    if validated_server is not None:
         payload = _submit_over_http(
-            args.server,
+            validated_server,
             scenario=scenario,
             kind=cast(SubmissionKind, args.kind),
             source=source,

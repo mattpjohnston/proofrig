@@ -2016,6 +2016,29 @@ class CliServerTransportFaultTests(unittest.TestCase):
             assert rc_400 == 2, (rc_400, doc_400)
             assert doc_400["runner_fault"] is False, doc_400
 
+            for bad_url in (
+                "http://localhost:abc",
+                "localhost:8000",
+                "ftp://127.0.0.1:8000",
+                "http://127.0.0.1:99999",
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_bad = cli_mod.main(
+                        [
+                            "grade",
+                            "--scenario",
+                            "pr01",
+                            "--kind",
+                            "spec",
+                            "--file",
+                            str(spec_path),
+                            "--server",
+                            bad_url,
+                            "--json",
+                        ]
+                    )
+                assert rc_bad == 2, (bad_url, rc_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

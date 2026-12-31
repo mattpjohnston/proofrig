@@ -128,7 +128,9 @@ _HOST_RUNTIME_ENV_PREFIXES: tuple[str, ...] = (
     "DYLD_",
     "PYTHON",
     "XDG_",
+    "GO",
 )
+_INIT_EXEC_FAILURE_RE = re.compile(r"(?:^|\n)\s*ERROR\s*\(catatonit(?::\d+)?\):\s*failed to exec pid1:", re.IGNORECASE)
 
 
 def _is_host_runtime_env_key(key: str) -> bool:
@@ -1019,6 +1021,23 @@ def _tally_go_block(
     return passed, failed, skipped
 
 
+def _update_go_footer_flags(
+    stripped: str,
+    *,
+    has_block_events: bool,
+    saw_no_tests_in_block: bool,
+    prev_footer_was_pass: bool,
+) -> tuple[bool, bool]:
+    if stripped == "PASS":
+        if has_block_events or saw_no_tests_in_block:
+            return True, False
+        return False, True
+    if stripped.startswith(("ok\t", "ok ")):
+        uncounted = not (has_block_events or saw_no_tests_in_block or prev_footer_was_pass)
+        return False, uncounted
+    return False, False
+
+
 def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | None:
     """Parse `go test -v` or compiled `*.test -test.v` output with subtest deduplication."""
     combined = _strip_ansi(f"{stdout}\n{stderr}")
@@ -1028,30 +1047,46 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
     failed = 0
     skipped = 0
     saw_go_marker = False
+    saw_no_tests_in_block = False
+    prev_footer_was_pass = False
+    saw_uncounted_ok_footer = False
 
     for line in combined.splitlines():
         stripped = line.rstrip()
         run_match = _GO_RUN_RE.match(stripped)
         if run_match:
             saw_go_marker = True
+            prev_footer_was_pass = False
             started.append(run_match.group(1))
             continue
         verdict_match = _GO_VERDICT_RE.match(stripped)
         if verdict_match:
             saw_go_marker = True
+            prev_footer_was_pass = False
             verdicts.append((verdict_match.group(1), verdict_match.group(2)))
             continue
         if "testing: warning: no tests to run" in stripped or "[no test files]" in stripped:
             saw_go_marker = True
+            saw_no_tests_in_block = True
+            prev_footer_was_pass = False
         if _GO_PKG_FOOTER_RE.match(stripped):
             saw_go_marker = True
+            has_block_events = bool(started or verdicts)
             block_failed = stripped == "FAIL" or stripped.startswith(("FAIL\t", "FAIL "))
             bp, bf, bs = _tally_go_block(started, verdicts, block_failed=block_failed)
             passed += bp
             failed += bf
             skipped += bs
+            prev_footer_was_pass, uncounted = _update_go_footer_flags(
+                stripped,
+                has_block_events=has_block_events,
+                saw_no_tests_in_block=saw_no_tests_in_block,
+                prev_footer_was_pass=prev_footer_was_pass,
+            )
+            saw_uncounted_ok_footer = saw_uncounted_ok_footer or uncounted
             started = []
             verdicts = []
+            saw_no_tests_in_block = False
 
     if started or verdicts:
         bp, bf, bs = _tally_go_block(started, verdicts, block_failed=False)
@@ -1059,7 +1094,7 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
         failed += bf
         skipped += bs
 
-    if not saw_go_marker:
+    if not saw_go_marker or (saw_uncounted_ok_footer and failed == 0):
         return None
     return ParsedTestSummary(
         passed=passed,
@@ -1322,18 +1357,24 @@ def _classify_normal_exit(
     summary: ParsedTestSummary | None,
     out_truncated: bool,
     err_truncated: bool,
+    ecosystem: EcosystemKind | None = None,
 ) -> _SuiteClassification:
     if exit_code != 0:
         return _SuiteClassification(ok=True, passed=False, verdict="FAIL", cli_exit_code=EXIT_FAIL, summary=summary)
     if summary is None:
         trunc_note = " after output truncation" if (out_truncated or err_truncated) else ""
+        go_hint = (
+            " (for Go suites, pass -v or -test.v so individual test verdicts are emitted)"
+            if ecosystem == "go" and not (out_truncated or err_truncated)
+            else ""
+        )
         return _SuiteClassification(
             ok=False,
             passed=False,
             verdict="UNDETERMINED",
             cli_exit_code=EXIT_UNDETERMINED,
             runner_fault_kind="unparseable_output",
-            error=f"Suite exited 0 without a parseable test summary{trunc_note}.",
+            error=f"Suite exited 0 without a parseable test summary{trunc_note}{go_hint}.",
         )
     if summary.parser in {"cargo", "go"} and out_truncated:
         return _SuiteClassification(
@@ -1354,14 +1395,19 @@ def _classify_normal_exit(
             summary=summary,
             error=f"Suite exited 0 but parser {summary.parser!r} reported {summary.failed} failing test(s).",
         )
-    if summary.total == 0:
+    if summary.passed + summary.failed == 0:
+        detail = (
+            f"0 executed tests ({summary.skipped} skipped, expected >= 1 executed)"
+            if summary.skipped > 0
+            else "0 tests executed (expected >= 1)"
+        )
         return _SuiteClassification(
             ok=True,
             passed=False,
             verdict="FAIL",
             cli_exit_code=EXIT_FAIL,
             summary=summary,
-            error=f"Suite exited 0 but parser {summary.parser!r} reported 0 tests executed (expected >= 1).",
+            error=f"Suite exited 0 but parser {summary.parser!r} reported {detail}.",
         )
     return _SuiteClassification(ok=True, passed=True, verdict="PASS", cli_exit_code=EXIT_PASS, summary=summary)
 
@@ -1490,7 +1536,11 @@ def _build_suite_result(
             inspect_failed=inspect_failed,
             summary=summary,
         )
-        if cls is None and exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES and summary is None:
+        is_launch_failure = summary is None and (
+            exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES
+            or (exit_code != 0 and not raw_stdout.strip() and _INIT_EXEC_FAILURE_RE.search(stderr_tail) is not None)
+        )
+        if cls is None and is_launch_failure:
             cls = _SuiteClassification(
                 ok=False,
                 passed=False,
@@ -1505,6 +1555,7 @@ def _build_suite_result(
                 summary=summary,
                 out_truncated=out_truncated,
                 err_truncated=err_truncated,
+                ecosystem=config.ecosystem,
             )
 
     return MultilingualSuiteResult(

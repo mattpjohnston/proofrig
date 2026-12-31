@@ -26,6 +26,7 @@ import engine.pack as pack_mod
 import engine.sandbox.guest_pr04_runner as guest_pr04_mod
 import engine.sandbox.guest_pr05_runner as guest_pr05_mod
 import engine.sandbox.guest_pr06_runner as guest_pr06_mod
+import engine.sandbox.guest_pr08_runner as guest_pr08_mod
 import engine.sandbox.isolated_verifier as iso_mod
 import engine.sandbox.worker as worker_mod
 from engine.eval_runner import EvalConfig, run_eval
@@ -50,6 +51,7 @@ from engine.pack import (
 from engine.pr04_fenced_lease_lock import implementations as pr04_impl
 from engine.pr05_tenant_webhook_dispatcher import implementations as pr05_impl
 from engine.pr06_wal_compaction_snapshot import implementations as pr06_impl
+from engine.pr08_durable_dag_orchestrator import implementations as pr08_impl
 from engine.public_release import (
     RELEASE_MANIFEST_FILENAME,
     export_public_release_repo,
@@ -123,6 +125,26 @@ def check(t):
         and t.stalled_ops == 0
         and t.orphan_sst_files_after_gc == 0
         and t.elapsed_virtual_ms <= 4000.0
+    )
+""",
+    "pr08": """\
+def check(t):
+    return (
+        t.duplicate_unkeyed_effects == 0
+        and t.concurrent_step_lease_overlaps == 0
+        and t.stale_lease_completions == 0
+        and t.premature_join_executions == 0
+        and t.accepted_cyclic_dags == 0
+        and t.post_cancel_step_dispatches == 0
+        and t.completed_workflows == t.expected_terminal_workflows
+        and t.stalled_workflows == 0
+        and t.max_step_recovery_ms <= 3000.0
+        and t.unbounded_step_retries == 0
+        and t.lost_committed_transitions == 0
+        and t.corrupted_state_rows == 0
+        and t.peak_in_memory_payloads <= 64
+        and t.peak_active_workers <= 12
+        and t.leaked_worker_slots == 0
     )
 """,
 }
@@ -228,6 +250,28 @@ def _build_standalone_passing_fix(scenario: str, starter_dir: Path) -> str:
             "class WebhookDispatcher(_CandidateWebhookDispatcher):\n"
             "    pass\n"
         )
+    if scenario == "pr08":
+        helper_key = inspect.getsource(pr08_impl._deterministic_idempotency_key)
+        helper_kahn = inspect.getsource(pr08_impl._validate_dag_kahn)
+        v1_src = inspect.getsource(pr08_impl.TopologicalLeaseOrchestrator).replace(
+            "class TopologicalLeaseOrchestrator:",
+            "class _CandidateDagOrchestrator:",
+            1,
+        )
+        return (
+            "from __future__ import annotations\n\n"
+            "import hashlib\n"
+            "import json\n"
+            "from collections import deque\n\n"
+            "from activity_client import ActivityExecutor, ActivityRequest, CompletedActivity\n"
+            "from workflow_store import WorkflowDefinition, WorkflowStore\n\n"
+            "_RETRY_BACKOFF_MS = 20.0\n\n"
+            f"{helper_key}\n\n"
+            f"{helper_kahn}\n\n"
+            f"{v1_src}\n\n"
+            "class DagOrchestrator(_CandidateDagOrchestrator):\n"
+            "    pass\n"
+        )
     base_src = (starter_dir / "storage_engine.py").read_text(encoding="utf-8")
     base_src = base_src.replace("class StorageEngine:", "class _StarterStorageEngine:", 1)
     helper_mvcc = inspect.getsource(pr06_impl.retain_mvcc_versions)
@@ -251,7 +295,15 @@ def _build_standalone_passing_fix(scenario: str, starter_dir: Path) -> str:
 class PrivatePackEvalTests(unittest.TestCase):
     def test_dynamic_discovery_keeps_public_registries_strict(self) -> None:
         assert available_pack_scenarios(include_private=False) == ("pr01", "pr02", "pr03")
-        assert available_pack_scenarios(include_private=True) == ("pr01", "pr02", "pr03", "pr04", "pr05", "pr06")
+        assert available_pack_scenarios(include_private=True) == (
+            "pr01",
+            "pr02",
+            "pr03",
+            "pr04",
+            "pr05",
+            "pr06",
+            "pr08",
+        )
         assert tuple(SCENARIO_PACK_SPECS.keys()) == ("pr01", "pr02", "pr03")
         assert pack_v1_json_schema()["properties"]["scenario"]["enum"] == ["pr01", "pr02", "pr03"]
         assert run_record_v1_json_schema()["properties"]["scenario"]["enum"] == ["pr01", "pr02", "pr03"]
@@ -275,6 +327,12 @@ class PrivatePackEvalTests(unittest.TestCase):
                 ("LearnerStorageEngine", "StorageEngine"),
                 True,
             ),
+            "pr08": (
+                "spec_complete_dag_orchestrator",
+                "withheld_crash_replay_restart",
+                ("LearnerDagOrchestrator", "DagOrchestrator"),
+                True,
+            ),
         }
         for sid, (predicate, crash_sched, symbols, has_seed_helper) in expected_meta.items():
             provider = get_private_pack_provider(sid)
@@ -293,6 +351,7 @@ class PrivatePackEvalTests(unittest.TestCase):
             ("pr04", 10, 2, "withheld_pause_split_brain"),
             ("pr05", 9, 2, "withheld_noisy_neighbor_outage"),
             ("pr06", 9, 2, "withheld_snapshot_tombstone_storm"),
+            ("pr08", 9, 2, "withheld_fanout_cycle_cancel"),
         )
         with tempfile.TemporaryDirectory(prefix="proofrig-priv-packs-") as tmp:
             root = Path(tmp)
@@ -350,7 +409,7 @@ class PrivatePackEvalTests(unittest.TestCase):
     def test_verify_public_release_tree_rejects_valid_private_open_pack(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-pubrel-privpack-") as tmp:
             root = Path(tmp)
-            for sid in ("pr04", "pr05", "pr06"):
+            for sid in ("pr04", "pr05", "pr06", "pr08"):
                 rel_dir = root / f"rel-{sid}"
                 export_public_release_repo(rel_dir, scenarios=("pr01",), init_git=False, force=True)
                 export_open_pack(sid, rel_dir / "packs" / sid, force=True)
@@ -370,7 +429,7 @@ class PrivatePackEvalTests(unittest.TestCase):
     def test_cli_init_exports_runnable_private_starters(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-priv-init-") as tmp:
             root = Path(tmp)
-            for sid in ("pr04", "pr05", "pr06"):
+            for sid in ("pr04", "pr05", "pr06", "pr08"):
                 dest = root / f"starter-{sid}"
                 rc = cli_mod.main(["init", sid, "--dir", str(dest)])
                 assert rc == 0, sid
@@ -387,7 +446,7 @@ class PrivatePackEvalTests(unittest.TestCase):
     def test_eval_local_track_a_and_track_b_codes_for_private_scenarios(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-priv-eval-") as tmp:
             root = Path(tmp)
-            for sid in ("pr04", "pr05", "pr06"):
+            for sid in ("pr04", "pr05", "pr06", "pr08"):
                 spec = get_scenario_pack_spec(sid, allow_private=True)
                 starter_dir = root / f"starter-{sid}"
                 assert cli_mod.main(["init", sid, "--dir", str(starter_dir)]) == 0
@@ -470,7 +529,7 @@ class PrivatePackEvalTests(unittest.TestCase):
     def test_public_release_and_in_container_mode_reject_private_scenarios(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-priv-pubrel-") as tmp:
             root = Path(tmp)
-            for sid in ("pr04", "pr05", "pr06"):
+            for sid in ("pr04", "pr05", "pr06", "pr08"):
                 _expect_raises(
                     SandboxValidationError,
                     lambda s=sid: export_public_release_repo(root / s, scenarios=(s,), init_git=False),
@@ -534,7 +593,7 @@ class PrivatePackEvalTests(unittest.TestCase):
             assert health.status_code == 200
             assert health.json()["scenarios"] == ["pr01", "pr02", "pr03"]
 
-            for sid in ("pr04", "pr05", "pr06"):
+            for sid in ("pr04", "pr05", "pr06", "pr08"):
                 assert client.get(f"/api/starters/{sid}.tar.gz").status_code == 404
                 assert client.get(f"/api/scenarios/{sid}/fixture").status_code == 404
 
@@ -568,7 +627,7 @@ class PrivatePackEvalTests(unittest.TestCase):
 
             self._assert_harbor_score_private_vs_unknown(client)
 
-        for sid in ("pr04", "pr05", "pr06"):
+        for sid in ("pr04", "pr05", "pr06", "pr08"):
             formatted = cli_mod._format_schedule_telemetry(sid, {"schedule_name": "visible_dev"})
             assert formatted
             assert "schedule_name" not in formatted
@@ -747,6 +806,38 @@ class PrivatePackEvalTests(unittest.TestCase):
             assert "withheld_noisy_neighbor_outage" not in pr05_err.text
             assert "NoBackoffRetryStorm" not in pr05_err.text
 
+            mock_grade.side_effect = None
+            mock_grade.return_value = SandboxGradeResult(
+                scenario="pr08",
+                submission_kind="fix",
+                runtime="podman",
+                image="python:3.14-slim",
+                container_name="fake-pr08",
+                ok=True,
+                passed=False,
+                timed_out=False,
+                exit_code=0,
+                wall_time_ms=4.0,
+                error="phase_withheld_fanout_cycle_cancel",
+                stderr_tail="TopologicalLeaseOrchestrator RandomRetryKeyOrchestrator",
+                report={"scenario": "pr08", "kind": "fix"},
+            )
+            pr08_resp = client.post(
+                "/api/grade",
+                json={
+                    "scenario": "pr08",
+                    "kind": "fix",
+                    "label": "run_withheld_fanout_cycle_cancel",
+                    "source": "class DagOrchestrator:\n    pass\n",
+                },
+            )
+            assert pr08_resp.status_code == 200
+            assert pr08_resp.json()["report_redacted"] is True
+            assert "withheld_fanout_cycle_cancel" not in pr08_resp.text
+            assert "TopologicalLeaseOrchestrator" not in pr08_resp.text
+            assert "RandomRetryKeyOrchestrator" not in pr08_resp.text
+            assert pr08_resp.json()["scenario"] == "pr08"
+
     def test_api_private_invalid_payload_and_slot_busy_redaction(self) -> None:
         app = api_mod.create_app(sandbox_config=SandboxConfig(image="python:3.14-slim"))
         with TestClient(app=app) as client:
@@ -777,7 +868,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 assert busy_pub.status_code == 503
                 assert "report_redacted" not in busy_pub.json()
 
-            for scenario_id in ("pr04", "PR-05", "pr06"):
+            for scenario_id in ("pr04", "PR-05", "pr06", "PR-08"):
                 raw = json.dumps({"scenario": scenario_id, "kind": "fix", "source": "pass"}).encode("utf-8")
                 mismatch_priv = client.post(
                     "/api/grade",
@@ -804,6 +895,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 ("pr04", "withheld_pause_split_brain"),
                 ("pr05", "withheld_noisy_neighbor_outage"),
                 ("pr06", "withheld_snapshot_tombstone_storm"),
+                ("pr08", "withheld_fanout_cycle_cancel"),
             )
             for sid, token in cases:
                 cheat_spec = f"def check(t):\n    return t.schedule_name != {token!r}\n"
@@ -867,6 +959,11 @@ class PrivatePackEvalTests(unittest.TestCase):
                 "engine.sandbox.guest_pr06_runner:_select_engine_cls",
                 guest_pr06_mod._select_engine_cls,
             ),
+            (
+                "pr08",
+                "engine.sandbox.guest_pr08_runner:_select_orchestrator_cls",
+                guest_pr08_mod._select_orchestrator_cls,
+            ),
         )
         for sid, expected_selector, guest_fn in expected_selectors:
             provider = get_private_pack_provider(sid)
@@ -898,6 +995,12 @@ class PrivatePackEvalTests(unittest.TestCase):
                 "from engine.pr06_wal_compaction_snapshot.implementations import LeveledMvccEngine as _Ref\n"
                 "class StorageEngine(_Ref):\n    pass\n"
                 "class LearnerStorageEngine:\n    pass\n"
+            ),
+            "pr08": (
+                f"from engine.pr08_durable_dag_orchestrator.implementations import "
+                f"{pr08_impl.VALID['V1_topological_lease_scheduler'].__name__} as _Ref\n"
+                "class DagOrchestrator(_Ref):\n    pass\n"
+                "class LearnerDagOrchestrator:\n    pass\n"
             ),
         }
         for sid, src in placeholder_sources.items():
@@ -1069,7 +1172,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 assert not t.is_alive()
             assert not errors
             assert len(results) == 4
-            assert all(r == ("pr01", "pr02", "pr03", "pr04", "pr05", "pr06") for r in results)
+            assert all(r == ("pr01", "pr02", "pr03", "pr04", "pr05", "pr06", "pr08") for r in results)
         finally:
             pack_mod._PRIVATE_PACK_PROVIDERS.clear()
             pack_mod._PRIVATE_PACK_PROVIDERS.update(saved_providers)
@@ -1109,7 +1212,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 assert not t.is_alive()
             assert not iso_errors
             assert iso_mod._PRIVATE_DISCOVERY_STATE["done"] is True
-            assert {"pr04", "pr05", "pr06"}.issubset(iso_mod._PRIVATE_SCENARIO_PROVIDERS)
+            assert {"pr04", "pr05", "pr06", "pr08"}.issubset(iso_mod._PRIVATE_SCENARIO_PROVIDERS)
 
     def test_private_verifier_discovery_validates_and_preserves_import_time_registration(self) -> None:
         real_iso_import = iso_mod.importlib.import_module
@@ -1143,7 +1246,7 @@ class PrivatePackEvalTests(unittest.TestCase):
                 assert "pr04" in iso_mod._PRIVATE_SCENARIO_PROVIDERS
             iso_mod._discover_private_verifiers()
             assert iso_mod._PRIVATE_DISCOVERY_STATE["done"] is True
-            assert {"pr04", "pr05", "pr06"}.issubset(iso_mod._PRIVATE_SCENARIO_PROVIDERS)
+            assert {"pr04", "pr05", "pr06", "pr08"}.issubset(iso_mod._PRIVATE_SCENARIO_PROVIDERS)
 
     def test_public_only_fallback_when_private_packages_are_absent(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

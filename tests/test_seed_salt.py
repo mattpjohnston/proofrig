@@ -29,6 +29,9 @@ from engine.pr05_tenant_webhook_dispatcher import workload as pr05_workload
 from engine.pr06_wal_compaction_snapshot import implementations as pr06_impl
 from engine.pr06_wal_compaction_snapshot import isolated_verifier as pr06_iso
 from engine.pr06_wal_compaction_snapshot import workload as pr06_workload
+from engine.pr08_durable_dag_orchestrator import implementations as pr08_impl
+from engine.pr08_durable_dag_orchestrator import isolated_verifier as pr08_iso
+from engine.pr08_durable_dag_orchestrator import workload as pr08_workload
 from engine.sandbox.runtime import (
     MAX_SEED_SALT_BYTES,
     SandboxConfig,
@@ -115,6 +118,110 @@ def _dummy_pr06_outcome(name: str) -> Any:
         schedule_name=name,
         implementation="StorageEngine",
         telemetry=None,
+        invariants=None,
+        passed=True,
+    )
+
+
+def _pr08_sched_sig(items: list[pr08_workload.WorkloadSchedule]) -> list[Any]:
+    return [
+        (
+            s.name,
+            s.crash_resume_gap_ms,
+            s.expected_statuses,
+            tuple((wf.workflow_id, tuple((st.step_id, st.lease_ttl_ms) for st in wf.steps)) for wf in s.workflows),
+        )
+        for s in items
+    ]
+
+
+def _run_staged_worker_seed_probe(
+    *,
+    scenario: str,
+    pkg_name: str,
+    starter_shims: list[str],
+    fix_class_selector: str,
+    salt_attr: str,
+    salt_value: str,
+    submission_source: str,
+) -> dict[str, Any]:
+    engine_root = _repo_engine_root()
+    with tempfile.TemporaryDirectory(prefix=f"proofrig-staged-{scenario}-") as tmp:
+        stage_root = Path(tmp)
+        staged_engine = stage_root / "engine"
+        staged_engine.mkdir()
+        (staged_engine / "__init__.py").write_text('"""Staged test engine."""\n', encoding="utf-8")
+        _copy_clean_python_tree(engine_root / "sandbox", staged_engine / "sandbox")
+        _copy_clean_python_tree(engine_root / pkg_name, staged_engine / pkg_name)
+        stage_spec_grading_module(engine_root, staged_engine)
+        stage_engine_module(engine_root, staged_engine, "pack.py")
+        stage_engine_module(engine_root, staged_engine, "api.py")
+
+        probe_script = stage_root / "probe.py"
+        probe_script.write_text(
+            (
+                "import json, sys\n"
+                f"sys.path.insert(0, {str(stage_root)!r})\n"
+                "from engine.sandbox import worker\n"
+                f"import engine.{pkg_name}.workload as w\n"
+                "seen = []\n"
+                "orig = w.schedules\n"
+                "def wrap(*, seed_config=None):\n"
+                f"    seen.append(None if seed_config is None else getattr(seed_config, {salt_attr!r}))\n"
+                "    return orig(seed_config=seed_config)\n"
+                "w.schedules = wrap\n"
+                f"sub = {str(stage_root / 'fix.py')!r}\n"
+                f"open(sub, 'w', encoding='utf-8').write({submission_source!r})\n"
+                "req = {\n"
+                f"    'scenario': {scenario!r},\n"
+                "    'submission_kind': 'fix',\n"
+                f"    'pkg_name': {pkg_name!r},\n"
+                f"    'grader_module': {'engine.' + pkg_name + '.grader'!r},\n"
+                f"    'telemetry_module': {'engine.' + pkg_name + '.workload'!r},\n"
+                f"    'starter_shims': {starter_shims!r},\n"
+                f"    'fix_class_selector': {fix_class_selector!r},\n"
+                f"    'seed_salt': {salt_value!r},\n"
+                "}\n"
+                "res = worker._grade_private_scenario(req, 'fix', __import__('pathlib').Path(sub))\n"
+                "print(json.dumps({'passed': res['passed'], 'seen': seen}))\n"
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(probe_script)],
+            cwd=stage_root,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=True,
+        )
+        return dict(json.loads(proc.stdout.strip()))
+
+
+def _dummy_pr08_outcome(name: str) -> Any:
+    return pr08_iso._Pr08ScheduleOutcome(
+        schedule_name=name,
+        implementation="DagOrchestrator",
+        telemetry=pr08_workload.ObservableTelemetry(
+            schedule_name=name,
+            is_crash_restart=False,
+            expected_terminal_workflows=0,
+            completed_workflows=0,
+            duplicate_unkeyed_effects=0,
+            stale_lease_completions=0,
+            premature_join_executions=0,
+            accepted_cyclic_dags=0,
+            concurrent_step_lease_overlaps=0,
+            post_cancel_step_dispatches=0,
+            stalled_workflows=0,
+            max_step_recovery_ms=0.0,
+            lost_committed_transitions=0,
+            corrupted_state_rows=0,
+            unbounded_step_retries=0,
+            peak_in_memory_payloads=0,
+            peak_active_workers=0,
+            leaked_worker_slots=0,
+        ),
         invariants=None,
         passed=True,
     )
@@ -635,11 +742,58 @@ class SeedSaltForwardingAndFailClosedTests(unittest.TestCase):
         assert seen_configs[3:] == [expected_b, expected_b, expected_b]
         assert expected_a != expected_b
 
+    def test_pr08_isolated_verifier_forwards_seed_config_without_podman(self) -> None:
+        captured_matrix: list[pr08_workload.ScheduleSeedConfig | None] = []
+        with mock.patch.object(
+            pr08_iso.pr08_grader,
+            "run_matrix",
+            side_effect=lambda *, seed_config=None: captured_matrix.append(seed_config) or {},
+        ):
+            pr08_iso.collect_spec_observations()
+            salt_cfg = pr08_workload.derive_seed_config("pr08-spec-rot")
+            pr08_iso.collect_spec_observations(seed_config=salt_cfg)
+        assert captured_matrix == [None, salt_cfg]
+
+        seen_schedules: list[pr08_workload.WorkloadSchedule] = []
+        with (
+            mock.patch.object(pr08_iso, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+            mock.patch.object(pr08_iso, "_resolve_pinned_image_or_error", return_value=("sha256:abc", None)),
+            mock.patch.object(pr08_iso, "stage_isolated_pr08_fix_bundle", return_value=Path("/tmp")),
+            mock.patch.object(pr08_iso, "_safe_rmtree"),
+            mock.patch.object(
+                pr08_iso,
+                "_run_pr08_schedule_isolated",
+                side_effect=lambda **kw: (
+                    seen_schedules.append(kw["schedule"]) or _dummy_pr08_outcome(kw["schedule"].name)
+                ),
+            ),
+            mock.patch.object(
+                pr08_iso,
+                "_finalize_pr08_fix_result",
+                return_value=_dummy_grade_result("pr08", "fix"),
+            ),
+        ):
+            pr08_iso.grade_pr08_fix_isolated(
+                submission_source="class DagOrchestrator:\n    pass\n",
+                config=SandboxConfig(seed_salt="pr08-fix-rot-a"),
+            )
+            pr08_iso.grade_pr08_fix_isolated(
+                submission_source="class DagOrchestrator:\n    pass\n",
+                config=SandboxConfig(seed_salt="pr08-fix-rot-b"),
+            )
+
+        expected_a = list(pr08_workload.schedules(seed_config=pr08_workload.derive_seed_config("pr08-fix-rot-a")))
+        expected_b = list(pr08_workload.schedules(seed_config=pr08_workload.derive_seed_config("pr08-fix-rot-b")))
+        assert _pr08_sched_sig(seen_schedules[:3]) == _pr08_sched_sig(expected_a)
+        assert _pr08_sched_sig(seen_schedules[3:]) == _pr08_sched_sig(expected_b)
+        assert _pr08_sched_sig(expected_a) != _pr08_sched_sig(expected_b)
+
     def test_top_level_isolated_dispatcher_passes_derived_seed_config(self) -> None:
         iso_mod._discover_private_verifiers()
         for scenario, expected_cfg in (
             ("pr04", pr04_workload.ScheduleSeedConfig(seed_salt="top-iso-salt")),
             ("pr06", pr06_workload.derive_seed_config("top-iso-salt")),
+            ("pr08", pr08_workload.derive_seed_config("top-iso-salt")),
         ):
             provider = iso_mod._PRIVATE_SCENARIO_PROVIDERS[scenario]
             spec_calls: list[Any] = []
@@ -893,59 +1047,69 @@ class LocalWorkerSeedRotationTests(unittest.TestCase):
         assert res_a1.report["schedules"] == res_a2.report["schedules"]
 
         # Verify worker.py actually passes the derived ScheduleSeedConfig into pr04 schedules().
-        engine_root = _repo_engine_root()
-        with tempfile.TemporaryDirectory(prefix="proofrig-staged-pr04-") as tmp:
-            stage_root = Path(tmp)
-            staged_engine = stage_root / "engine"
-            staged_engine.mkdir()
-            (staged_engine / "__init__.py").write_text('"""Staged test engine."""\n', encoding="utf-8")
-            _copy_clean_python_tree(engine_root / "sandbox", staged_engine / "sandbox")
-            _copy_clean_python_tree(engine_root / pkg_name, staged_engine / pkg_name)
-            stage_spec_grading_module(engine_root, staged_engine)
-            stage_engine_module(engine_root, staged_engine, "pack.py")
-            stage_engine_module(engine_root, staged_engine, "api.py")
+        payload = _run_staged_worker_seed_probe(
+            scenario="pr04",
+            pkg_name="pr04_fenced_lease_lock",
+            starter_shims=["store_client", "transport"],
+            fix_class_selector="engine.sandbox.guest_pr04_runner:_select_lease_manager_cls",
+            salt_attr="seed_salt",
+            salt_value="staged-probe-salt",
+            submission_source=src,
+        )
+        assert payload["passed"] is True
+        assert payload["seen"] == ["staged-probe-salt"]
 
-            probe_script = stage_root / "probe.py"
-            probe_script.write_text(
-                (
-                    "import json, sys\n"
-                    f"sys.path.insert(0, {str(stage_root)!r})\n"
-                    "from engine.sandbox import worker\n"
-                    "import engine.pr04_fenced_lease_lock.workload as w\n"
-                    "seen = []\n"
-                    "orig = w.schedules\n"
-                    "def wrap(seed_config=None):\n"
-                    "    seen.append(None if seed_config is None else seed_config.seed_salt)\n"
-                    "    return orig(seed_config=seed_config)\n"
-                    "w.schedules = wrap\n"
-                    f"sub = {str(stage_root / 'fix.py')!r}\n"
-                    f"open(sub, 'w', encoding='utf-8').write({src!r})\n"
-                    "req = {\n"
-                    "    'scenario': 'pr04',\n"
-                    "    'submission_kind': 'fix',\n"
-                    "    'pkg_name': 'pr04_fenced_lease_lock',\n"
-                    "    'grader_module': 'engine.pr04_fenced_lease_lock.grader',\n"
-                    "    'telemetry_module': 'engine.pr04_fenced_lease_lock.workload',\n"
-                    "    'starter_shims': ['store_client', 'transport'],\n"
-                    "    'fix_class_selector': 'engine.sandbox.guest_pr04_runner:_select_lease_manager_cls',\n"
-                    "    'seed_salt': 'staged-probe-salt',\n"
-                    "}\n"
-                    "res = worker._grade_private_scenario(req, 'fix', __import__('pathlib').Path(sub))\n"
-                    "print(json.dumps({'passed': res['passed'], 'seen': seen}))\n"
-                ),
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [sys.executable, "-I", "-B", str(probe_script)],
-                cwd=stage_root,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=True,
-            )
-            payload = json.loads(proc.stdout.strip())
-            assert payload["passed"] is True
-            assert payload["seen"] == ["staged-probe-salt"]
+    def test_local_worker_rotates_pr08_seed_deterministically(self) -> None:
+        provider = get_private_pack_provider("pr08")
+        assert provider is not None
+        pkg_name = provider.pack_spec.grader_module.split(".")[1]
+        src = _standalone_fix_source(
+            REPO_ROOT / "engine" / pkg_name,
+            "orchestrator",
+            pr08_impl.VALID["V1_topological_lease_scheduler"].__name__,
+            ("activity_client", "workflow_store"),
+            provider.target_symbols[0],
+        )
+        res_a1 = _grade_submission_local(
+            scenario="pr08",
+            submission_kind="fix",
+            submission_source=src,
+            timeout_sec=30.0,
+            seed_salt="pr08-local-alpha",
+        )
+        res_a2 = _grade_submission_local(
+            scenario="pr08",
+            submission_kind="fix",
+            submission_source=src,
+            timeout_sec=30.0,
+            seed_salt="pr08-local-alpha",
+        )
+        res_b = _grade_submission_local(
+            scenario="pr08",
+            submission_kind="fix",
+            submission_source=src,
+            timeout_sec=30.0,
+            seed_salt="pr08-local-beta",
+        )
+        for res in (res_a1, res_a2, res_b):
+            assert res.ok, res.error
+            assert res.passed, res.error
+        assert res_a1.report["schedules"] == res_a2.report["schedules"]
+        scheds_a = list(pr08_workload.schedules(seed_config=pr08_workload.derive_seed_config("pr08-local-alpha")))
+        scheds_b = list(pr08_workload.schedules(seed_config=pr08_workload.derive_seed_config("pr08-local-beta")))
+        assert _pr08_sched_sig(scheds_a) != _pr08_sched_sig(scheds_b)
+
+        payload = _run_staged_worker_seed_probe(
+            scenario="pr08",
+            pkg_name=pkg_name,
+            starter_shims=list(provider.starter_shims),
+            fix_class_selector=str(provider.fix_class_selector),
+            salt_attr="cycle_salt",
+            salt_value="pr08-staged-probe-salt",
+            submission_source=src,
+        )
+        assert payload["passed"] is True
+        assert payload["seen"] == ["pr08-staged-probe-salt"]
 
     def test_worker_validates_seed_salt_and_fails_closed_without_signature_support(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-worker-salt-") as tmp:

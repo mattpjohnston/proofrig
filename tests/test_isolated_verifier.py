@@ -2299,6 +2299,7 @@ class IsolatedVerifierContractTests(unittest.TestCase):
                 "pr04_fenced_lease_lock",
                 "pr05_tenant_webhook_dispatcher",
                 "pr06_wal_compaction_snapshot",
+                "pr08_durable_dag_orchestrator",
             ):
                 assert private_pkg not in source, (filename, private_pkg)
 

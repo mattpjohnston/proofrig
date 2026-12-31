@@ -921,6 +921,7 @@ class _HostPr08DbObserver:
         self.succeeded_steps: set[tuple[str, str]] = set()
         self.transition_succeeded_steps: set[tuple[str, str]] = set()
         self._last_step_rows: dict[tuple[str, str], tuple[str, int, float | None, float, float]] = {}
+        self._last_output_rows: dict[tuple[str, str], str] = {}
         self.persisted_during_run: set[tuple[str, str]] = set()
         self.committed_before_finish: set[tuple[str, str]] = set()
         self.observed_commit_ms: dict[tuple[str, str], float] = {}
@@ -989,6 +990,11 @@ class _HostPr08DbObserver:
             for skey, srec in snap.steps.items():
                 if skey[0] not in self._cyclic_ids:
                     self._seed_step_row(skey, srec, snap.payloads)
+            self._last_output_rows = {
+                (wid, sid): text
+                for (wid, sid, kind), text in snap.payloads.items()
+                if kind == "output" and wid not in self._cyclic_ids
+            }
             self._seed_prior_outputs(snap)
             self.transition_succeeded_steps = set(self.succeeded_steps)
 
@@ -1015,6 +1021,7 @@ class _HostPr08DbObserver:
         new_expires_val = float(new_expires_raw) if new_expires_raw is not None else None
         new_ready = float(new_ready_raw)
         new_updated = float(new_updated_raw)
+        self._last_step_rows[skey] = (new_status, new_token, new_expires_val, new_ready, new_updated)
         eff = self.known_leases.get(skey)
         if (
             eff is None
@@ -1104,13 +1111,24 @@ class _HostPr08DbObserver:
                 self.late_retry_stale_steps.add(gone)
             self._last_step_rows.pop(gone, None)
         for skey, srec in current_non_cyclic.items():
-            self._last_step_rows[skey] = (
-                srec.status,
-                srec.attempt_token,
-                srec.lease_expires_ms,
-                srec.next_ready_ms,
-                srec.updated_ms,
-            )
+            actual = (srec.status, srec.attempt_token, srec.lease_expires_ms, srec.next_ready_ms, srec.updated_ms)
+            if self._last_step_rows.get(skey) != actual:
+                self.tampered = True
+            self._last_step_rows[skey] = actual
+
+    def _reconcile_live_outputs(self, snap: Pr08DbSnapshot) -> None:
+        actual_outputs = {
+            (wid, sid): text
+            for (wid, sid, kind), text in snap.payloads.items()
+            if kind == "output" and wid not in self._cyclic_ids
+        }
+        for skey, text in actual_outputs.items():
+            if self._last_output_rows.get(skey) != text:
+                self.tampered = True
+        for gone in set(self._last_output_rows) - set(actual_outputs):
+            if gone in self.succeeded_steps or gone in self.known_outputs:
+                self.late_retry_stale_steps.add(gone)
+            self._last_output_rows.pop(gone, None)
 
     def _replay_output_events(self, snap: Pr08DbSnapshot) -> None:
         for oid, wid, sid, kind, status_raw, payload_raw in snap.output_events:
@@ -1125,6 +1143,7 @@ class _HostPr08DbObserver:
                     if payload_raw != prev:
                         self.late_retry_stale_steps.add(skey)
             elif kind == "PAYLOAD" and payload_raw is not None:
+                self._last_output_rows[skey] = payload_raw
                 prev = self.known_outputs.get(skey)
                 if prev is not None:
                     if payload_raw != prev:
@@ -1132,6 +1151,7 @@ class _HostPr08DbObserver:
                 elif skey in self.succeeded_steps or status_raw == "SUCCEEDED":
                     self.known_outputs[skey] = payload_raw
         self._output_cursor = max(self._output_cursor, snap.max_output_event_id)
+        self._reconcile_live_outputs(snap)
 
     def observe(
         self,
@@ -1823,6 +1843,7 @@ class _Pr08ScheduleOutcome:
     image_missing: bool = False
     exit_code: int = 0
     containers: tuple[str, ...] = ()
+    failed_container_name: str = ""
 
 
 def _parse_bounded_payloads(raw: Any) -> int | None:
@@ -2703,6 +2724,7 @@ def _schedule_failure(
         cleanup_failed=phase.cleanup_failed if cleanup_failed is None else cleanup_failed,
         exit_code=phase.exit_code,
         containers=containers,
+        failed_container_name=phase.container_name if phase.cleanup_failed else "",
     )
 
 
@@ -2936,7 +2958,7 @@ def _run_pr08_schedule_isolated(
 
     if schedule.is_crash_restart and not p1.crashed:
         lost_transitions += max(1, schedule.crash_after_phase1_completed_steps - len(p1.done_steps or ()))
-    elif schedule.is_crash_restart:
+    elif schedule.is_crash_restart and not state["tampered"]:
         b_snap = audit_pr08_sqlite_db(data_dir, require_audit_schema=True)
         if b_snap is None:
             return _Pr08ScheduleOutcome(
@@ -3059,7 +3081,11 @@ def _finalize_pr08_fix_result(
 ) -> SandboxGradeResult:
     stderr_tail, stderr_truncated = _merge_named_stderr_tails([(o.stderr_tail, o.stderr_truncated) for o in outcomes])
     cleanup_failed = any(o.cleanup_failed for o in outcomes)
-    failed_containers = [c for o in outcomes if o.cleanup_failed for c in o.containers if c]
+    failed_containers = [
+        o.failed_container_name or o.containers[-1]
+        for o in outcomes
+        if o.cleanup_failed and (o.failed_container_name or o.containers)
+    ]
     cleanup_target = ", ".join(failed_containers) if failed_containers else group_name
     last = outcomes[-1]
 

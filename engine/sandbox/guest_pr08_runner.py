@@ -235,11 +235,12 @@ def _collect_user_roots(cls: type, seen_types: set[type], seen_mods: set[str]) -
 
 
 def _unwrap_descriptor(val: object) -> list[object]:
-    if isinstance(val, (staticmethod, classmethod)):
+    val_type = type(val)
+    if issubclass(val_type, (staticmethod, classmethod)) and isinstance(val, (staticmethod, classmethod)):
         return [val.__func__]
-    if isinstance(val, property):
+    if issubclass(val_type, property) and isinstance(val, property):
         return [fn for fn in (val.fget, val.fset, val.fdel) if fn is not None]
-    if isinstance(val, functools.partialmethod):
+    if issubclass(val_type, functools.partialmethod) and isinstance(val, functools.partialmethod):
         kw_vals = list(val.keywords.values()) if val.keywords else []
         return [val.func, *val.args, *kw_vals]
     return [val]

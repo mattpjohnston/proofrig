@@ -6453,6 +6453,8 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 'exec("import engine.spec_grading")\n',
                 'exec("from engine import spec_grading")\n',
                 "# from engine.sandbox import worker\n",
+                "#from engine.sandbox import worker\n",
+                "#import engine.spec_grading\n",
                 '"""import engine.sandbox.worker"""\n',
             ):
                 orch_py.write_text(f"{orig_orch}\n{planted_py}", encoding="utf-8")

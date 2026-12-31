@@ -528,6 +528,72 @@ class Pr08IsolatedVerifierContractTests(unittest.TestCase):
                 conn.commit()
             assert pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True) is None
 
+    def test_observer_flags_suppressed_step_and_output_audit_triggers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr08_sup_trg_") as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            db_path = data_dir / "workflow.db"
+            with WorkflowStore(db_path) as store:
+                guest_pr08_mod._install_audit_schema(db_path)
+                store.create_workflow(
+                    WorkflowDefinition(
+                        workflow_id="wf-sup",
+                        steps=(StepDefinition("s1", "work", input_payload="pl:wf-sup:s1:in:x"),),
+                        submitted_ms=0.0,
+                    ),
+                    record_event=True,
+                )
+
+            obs = pr08_iso._HostPr08DbObserver(data_dir, frozenset())
+            assert obs.observe(now_ms=0.0, delivered_succeeded=set(), prior_succeeded=frozenset()) is not None
+            assert obs.tampered is False
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute(
+                    "CREATE TEMP TRIGGER suppress_t AFTER INSERT ON _audit_step_transitions "
+                    "BEGIN DELETE FROM _audit_step_transitions WHERE id = NEW.id; END"
+                )
+                conn.execute("UPDATE steps SET attempt_token = 9 WHERE workflow_id = 'wf-sup' AND step_id = 's1'")
+                conn.commit()
+            assert obs.observe(now_ms=10.0, delivered_succeeded=set(), prior_succeeded=frozenset()) is not None
+            assert obs.tampered is True
+
+            out_dir = Path(tmp) / "data_out"
+            out_dir.mkdir()
+            out_db = out_dir / "workflow.db"
+            with WorkflowStore(out_db) as store:
+                guest_pr08_mod._install_audit_schema(out_db)
+                store.create_workflow(
+                    WorkflowDefinition(
+                        workflow_id="wf-sup-out",
+                        steps=(StepDefinition("s1", "work", input_payload="pl:wf-sup-out:s1:in:x"),),
+                        submitted_ms=0.0,
+                    ),
+                    record_event=True,
+                )
+            obs_out = pr08_iso._HostPr08DbObserver(out_dir, frozenset())
+            assert obs_out.observe(now_ms=0.0, delivered_succeeded=set(), prior_succeeded=frozenset()) is not None
+            assert obs_out.tampered is False
+            with contextlib.closing(sqlite3.connect(str(out_db))) as conn:
+                conn.execute(
+                    "INSERT INTO step_payloads (workflow_id, step_id, kind, payload_text, checksum) "
+                    "VALUES ('wf-sup-out', 's1', 'output', 'v1', 0)"
+                )
+                conn.commit()
+            assert obs_out.observe(now_ms=5.0, delivered_succeeded=set(), prior_succeeded=frozenset()) is not None
+            assert obs_out.tampered is False
+            with contextlib.closing(sqlite3.connect(str(out_db))) as conn:
+                conn.execute(
+                    "CREATE TEMP TRIGGER suppress_o AFTER INSERT ON _audit_output_events "
+                    "BEGIN DELETE FROM _audit_output_events WHERE id = NEW.id; END"
+                )
+                conn.execute(
+                    "UPDATE step_payloads SET payload_text = 'v2' "
+                    "WHERE workflow_id = 'wf-sup-out' AND step_id = 's1' AND kind = 'output'"
+                )
+                conn.commit()
+            assert obs_out.observe(now_ms=10.0, delivered_succeeded=set(), prior_succeeded=frozenset()) is not None
+            assert obs_out.tampered is True
+
     def test_driver_channel_enforces_absolute_deadline_on_fragmented_reply(self) -> None:
         a, b = socket.socketpair()
         driver = pr08_iso._HostDriverChannel(
@@ -541,8 +607,10 @@ class Pr08IsolatedVerifierContractTests(unittest.TestCase):
             with contextlib.suppress(OSError):
                 _ = b.recv(4096)
                 b.sendall(b'{"type":"command_ack",')
-                time.sleep(0.32)
-                b.sendall(b'"req_id":1,"ok":true}\n')
+                time.sleep(0.16)
+                b.sendall(b'"req_id":1,')
+                time.sleep(0.16)
+                b.sendall(b'"ok":true}\n')
 
         writer = threading.Thread(target=_send_fragmented, daemon=True)
         writer.start()
@@ -607,7 +675,84 @@ class Pr08IsolatedVerifierContractTests(unittest.TestCase):
             assert finalized.ok is False
             assert finalized.cleanup_failed is True
             assert finalized.container_name == real_cname
-            assert real_cname in (finalized.error or "")
+            assert finalized.error == f"Failed to confirm removal of container {real_cname}."
+
+            # Phase 2 cleanup-only failure must report only the Phase 2 container, once.
+            p2_fail = pr08_iso._Pr08PhaseResult(
+                implementation="DagOrchestrator",
+                ok=False,
+                cleanup_failed=True,
+                error="Failed to confirm removal of container p2.",
+                container_name="p2",
+            )
+            sched_p2 = pr08_iso._schedule_failure("withheld_crash_replay_restart", p2_fail, ("p1", "p2"))
+            final_p2 = pr08_iso._finalize_pr08_fix_result(
+                outcomes=(sched_p2,),
+                runtime_name="podman",
+                image=DEFAULT_IMAGE,
+                image_digest="sha256:abc",
+                submission_sha256="0" * 64,
+                group_name="proofrig-iso-pr08-group",
+                submission_id="sub-2",
+                wall_ms=10.0,
+                timeout_sec=30.0,
+            )
+            assert final_p2.cleanup_failed is True
+            assert final_p2.container_name == "p2"
+            assert final_p2.error == "Failed to confirm removal of container p2."
+
+            # Verify _run_pr08_phase_container itself returns ok=False when session.cleanup_failed is True.
+            fake_session = mock.Mock(
+                proc=mock.Mock(poll=lambda: 0),
+                stderr_tail="",
+                stderr_truncated=False,
+                cleanup_failed=True,
+                exit_code=0,
+            )
+
+            def _fake_finish(sess: Any, **_kw: Any) -> None:
+                sess.cleanup_failed = True
+
+            with (
+                mock.patch.object(pr08_iso, "_managed_uds_relays_in_tempdir") as mock_relays,
+                mock.patch.object(pr08_iso, "_launch_pr01_container", return_value=fake_session),
+                mock.patch.object(pr08_iso, "_wait_phase_channels", return_value=(True, False, False)),
+                mock.patch.object(
+                    pr08_iso,
+                    "_run_pr08_phase_body",
+                    return_value=(set(), [], True, 0, 0, 0, set(), True, True, False, False, set()),
+                ),
+                mock.patch.object(pr08_iso, "_finish_pr01_container", side_effect=_fake_finish),
+            ):
+                mock_relays.return_value.__enter__.return_value = Path(tmp)
+                res_p1 = pr08_iso._run_pr08_phase_container(
+                    schedule=crash_sched,
+                    phase_tag="p2a",
+                    is_phase2=False,
+                    start_ms=0.0,
+                    cancels=(),
+                    cancel_times={},
+                    prior_keys=None,
+                    prior_steps=None,
+                    prior_owners=None,
+                    prior_delivered_succeeded=frozenset(),
+                    prior_known_outputs=None,
+                    prior_payload_markers=(),
+                    work_dir=Path(tmp),
+                    data_dir=Path(tmp),
+                    phase_root=Path(tmp),
+                    runtime_name="podman",
+                    runtime_bin="podman",
+                    image=DEFAULT_IMAGE,
+                    cfg=SandboxConfig(),
+                    selinux_enforcing=False,
+                    run_id=None,
+                    deadline=time.monotonic() + 30.0,
+                    cancel_event=None,
+                )
+            assert res_p1.ok is False
+            assert res_p1.cleanup_failed is True
+            assert res_p1.container_name in (res_p1.error or "")
 
     def test_guest_walker_safe_with_weakref_proxies_subclasses_and_mocks(self) -> None:
         class _QueueList(list[int]):
@@ -632,11 +777,20 @@ class Pr08IsolatedVerifierContractTests(unittest.TestCase):
                     return object.__getattribute__(self, name)
                 raise RuntimeError(f"boom {name}")
 
+        class _BadClassProp:
+            def _get_class(self) -> type:
+                raise ValueError("boom class")
+
+            __class__ = property(_get_class)
+
         dead_target = _QueueList([1])
         dead_proxy = weakref.proxy(dead_target)
         del dead_target
 
         class _FakeOrch:
+            _dead_cls = dead_proxy
+            _bad_cls = _BadClassProp()
+
             def __init__(self) -> None:
                 self._q = _QueueList([1, 2])
                 self._q_proxy = weakref.proxy(self._q)
@@ -886,7 +1040,13 @@ class Pr08IsolatedVerifierContainerE2ETests(unittest.TestCase):
             + "def _make_dead_proxy():\n"
             + "    target = _QueueList([1])\n"
             + "    return weakref.proxy(target)\n"
+            + "class _BadClassProp:\n"
+            + "    def _get_class(self):\n"
+            + "        raise ValueError('boom class')\n"
+            + "    __class__ = property(_get_class)\n"
             + "class _WalkerSafeV1(DagOrchestrator):\n"
+            + "    _dead_cls = _make_dead_proxy()\n"
+            + "    _bad_cls = _BadClassProp()\n"
             + "    def __init__(self, store, executor):\n"
             + "        super().__init__(store, executor)\n"
             + "        self._q = _QueueList([1, 2])\n"
@@ -943,6 +1103,36 @@ class Pr08IsolatedVerifierContainerE2ETests(unittest.TestCase):
         assert ident_res.passed is True, ident_res.report
         assert ident_res.report is not None
         assert ident_res.report["schedules"][0]["telemetry"]["stale_lease_completions"] == 0
+
+    def test_pr08_track_a_suppressed_audit_trigger_fails_closed(self) -> None:
+        v1_src = _standalone_orchestrator_source("TopologicalLeaseOrchestrator")
+        crash_only = tuple(s for s in pr08_workload.schedules() if s.is_crash_restart)
+        suppressed_src = (
+            v1_src
+            + "\n\nclass _SuppressedResetP2(DagOrchestrator):\n"
+            + "    def __init__(self, store, executor):\n"
+            + "        super().__init__(store, executor)\n"
+            + "        if executor.now_ms > 0.0:\n"
+            + "            store._conn.execute(\n"
+            + "                'CREATE TEMP TRIGGER _sup_t AFTER INSERT ON _audit_step_transitions '\n"
+            + "                'BEGIN DELETE FROM _audit_step_transitions WHERE id = NEW.id; END'\n"
+            + "            )\n"
+            + "            for wf in store.list_workflows():\n"
+            + "                for s in store.list_steps(wf.workflow_id):\n"
+            + "                    if s.status == 'RUNNING':\n"
+            + "                        store._conn.execute(\n"
+            + "                            'UPDATE steps SET attempt_token = 0, attempts = 0 '\n"
+            + "                            'WHERE workflow_id = ? AND step_id = ?',\n"
+            + "                            (wf.workflow_id, s.step_id),\n"
+            + "                        )\n"
+            + "DagOrchestrator = _SuppressedResetP2\n"
+        )
+        with mock.patch.object(pr08_workload, "schedules", return_value=crash_only):
+            res = pr08_iso.grade_pr08_fix_isolated(suppressed_src, config=SandboxConfig(timeout_sec=120.0))
+        assert res.ok is False, res
+        assert res.passed is False, res
+        assert res.protocol_error is True, res
+        assert "SQLite audit failed" in (res.error or ""), res.error
 
     def test_pr08_track_a_seed_salt_rotation_in_real_containers(self) -> None:
         v1_src = _standalone_orchestrator_source("TopologicalLeaseOrchestrator")

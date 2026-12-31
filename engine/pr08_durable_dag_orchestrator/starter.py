@@ -255,7 +255,7 @@ EXPECTED_STARTER_FILES: frozenset[str] = frozenset(
 
 
 _FORBIDDEN_IMPORT_RE = re.compile(
-    rb"(?:^|[\s;:`'\"(\[*_])(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;:`'\"*]+?,\s*)?engine(?:\b|\.))"
+    rb"(?:^|[\s;:`'\"(\[*_#])(?:from\s+engine(?:\b|\.)|import\s+(?:[^#\r\n;:`'\"*]+?,\s*)?engine(?:\b|\.))"
 )
 
 

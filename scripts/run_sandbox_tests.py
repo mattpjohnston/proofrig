@@ -138,6 +138,7 @@ _LPT_PRIORITY: dict[str, int] = {
     "test_pr08_track_a_m1_m4_fail_expected_invariants": 1,
     "test_pr08_track_a_p2_constructor_and_transient_overwrite_regressions": 1,
     "test_pr08_track_a_walker_safe_and_identical_rewrite_pass": 1,
+    "test_pr08_track_a_suppressed_audit_trigger_fails_closed": 2,
     "test_pr08_track_a_seed_salt_rotation_in_real_containers": 1,
     "test_pr08_track_a_hostile_tamper_fails_closed_in_real_containers": 1,
     "test_worker_propagates_consistent_and_catches_alternating_spec_in_real_containers": 1,

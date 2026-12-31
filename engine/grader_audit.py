@@ -51,12 +51,12 @@ class ScenarioAuditResult:
     valid_total: int
     ablation_count: int
     ablations_verified: int
-    label_free: bool
+    label_free: bool | None
     anti_gaming_verified: bool
-    zero_leakage_verified: bool
+    zero_leakage_verified: bool | None
     seed_salt: str | None
     wall_time_ms: float
-    checks: dict[str, bool]
+    checks: dict[str, bool | None]
     ablations: dict[str, dict[str, Any]]
     error: str | None = None
 
@@ -75,7 +75,7 @@ def verify_grader_audit_receipt(receipt: Mapping[str, Any]) -> bool:
     if receipt.get("schema_version") != GRADER_AUDIT_RECEIPT_SCHEMA_VERSION:
         return False
     digest = receipt.get("receipt_sha256")
-    if not isinstance(digest, str) or not digest:
+    if not isinstance(digest, str) or not digest or not digest.isascii():
         return False
     unsigned = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
     expected = _canonical_receipt_sha256(unsigned)
@@ -115,14 +115,10 @@ def validate_audit_seed_salt(scenarios: Sequence[str], seed_salt: str | None) ->
         return None
     for raw in scenarios:
         sid = normalize_scenario_id(raw, allow_private=True)
-        spec = get_scenario_pack_spec(sid, allow_private=True)
+        get_scenario_pack_spec(sid, allow_private=True)
         provider = get_private_pack_provider(sid)
         if provider is None or provider.derive_seed_config is None:
             raise SandboxValidationError(f"Scenario {sid!r} does not support --seed-salt rotation.")
-        grader_mod = importlib.import_module(spec.grader_module)
-        run_matrix_fn = getattr(grader_mod, "run_matrix", None)
-        if run_matrix_fn is None or not accepts_seed_config_kwarg(run_matrix_fn):
-            raise SandboxValidationError(f"Scenario {sid!r} grader does not accept seed_config rotation.")
     return validated
 
 
@@ -204,8 +200,11 @@ def _audit_matrix_interface(
         provider = get_private_pack_provider(sid)
         if provider is None or provider.derive_seed_config is None:
             raise SandboxValidationError(f"Scenario {sid!r} does not support --seed-salt rotation.")
+        run_matrix_fn = getattr(grader_mod, "run_matrix", None)
+        if run_matrix_fn is None or not accepts_seed_config_kwarg(run_matrix_fn):
+            raise SandboxValidationError(f"Scenario {sid!r} grader does not accept seed_config rotation.")
         seed_config = provider.derive_seed_config(seed_salt)
-        matrix = grader_mod.run_matrix(seed_config=seed_config)
+        matrix = run_matrix_fn(seed_config=seed_config)
     else:
         matrix = grader_mod.run_matrix()
     reports = grader_mod.grade(matrix)
@@ -280,8 +279,8 @@ def _failure_result(
     verdict: AuditVerdict,
     ok: bool,
     ablation_count: int,
-    label_free: bool,
-    zero_leakage_verified: bool,
+    label_free: bool | None,
+    zero_leakage_verified: bool | None,
     seed_salt: str | None,
     wall_ms: float,
     error: str,
@@ -323,8 +322,8 @@ def audit_scenario(scenario: str, *, seed_salt: str | None = None) -> ScenarioAu
     validated_salt = validate_audit_seed_salt((sid,), seed_salt)
 
     t0 = time.perf_counter()
-    label_free = False
-    zero_leakage_verified = False
+    label_free: bool | None = None
+    zero_leakage_verified: bool | None = None
     try:
         grader_mod = importlib.import_module(spec.grader_module)
         telemetry_mod = importlib.import_module(spec.telemetry_module)
@@ -332,23 +331,34 @@ def audit_scenario(scenario: str, *, seed_salt: str | None = None) -> ScenarioAu
 
         leaked = verify_label_free_telemetry(telemetry_mod.ObservableTelemetry)
         if leaked:
+            label_free = False
             raise AssertionError(f"ObservableTelemetry exposes forbidden label fields: {list(leaked)}.")
         label_free = True
 
         with tempfile.TemporaryDirectory(prefix=f"proofrig-audit-{sid}-") as tmp:
             stage = Path(tmp) / "starter"
-            starter_mod.export_starter_repo(stage)
-            starter_mod.verify_zero_leakage(stage)
+            try:
+                starter_mod.export_starter_repo(stage)
+                starter_mod.verify_zero_leakage(stage)
+            except AssertionError:
+                zero_leakage_verified = False
+                raise
         zero_leakage_verified = True
 
         if hasattr(grader_mod, "run_matrix") and hasattr(grader_mod, "grade"):
             bundle = _audit_matrix_interface(grader_mod, sid=sid, spec=spec, seed_salt=validated_salt)
         elif hasattr(grader_mod, "evaluate_all") and hasattr(grader_mod, "_verify_assertions"):
+            if validated_salt is not None:
+                raise SandboxValidationError(f"Scenario {sid!r} grader does not accept seed_config rotation.")
             bundle = _audit_evaluate_all_interface(grader_mod, spec=spec)
         elif hasattr(grader_mod, "run_all_implementations"):
+            if validated_salt is not None:
+                raise SandboxValidationError(f"Scenario {sid!r} grader does not accept seed_config rotation.")
             bundle = _audit_run_all_impls_interface(grader_mod, spec=spec)
         else:
             raise RuntimeError(f"Grader module {spec.grader_module!r} does not expose a supported audit interface.")
+    except SandboxValidationError:
+        raise
     except AssertionError as exc:
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return _failure_result(
@@ -409,6 +419,53 @@ def audit_scenario(scenario: str, *, seed_salt: str | None = None) -> ScenarioAu
     )
 
 
+def build_undetermined_audit_receipt(
+    *,
+    error: str,
+    scenarios: Sequence[str] = (),
+    include_private: bool = False,
+    seed_salt: str | None = None,
+    wall_time_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Build a SHA-256-sealed exit-3 receipt when discovery or setup faults before auditing."""
+    items = [
+        dataclasses.asdict(
+            _failure_result(
+                sid=str(raw),
+                split_classification="unknown",
+                verdict="UNDETERMINED",
+                ok=False,
+                ablation_count=0,
+                label_free=None,
+                zero_leakage_verified=None,
+                seed_salt=seed_salt,
+                wall_ms=0.0,
+                error=error,
+            )
+        )
+        for raw in scenarios
+    ]
+    receipt: dict[str, Any] = {
+        "schema_version": GRADER_AUDIT_RECEIPT_SCHEMA_VERSION,
+        "created_at_utc": _utc_now_iso(),
+        "verdict": "UNDETERMINED",
+        "cli_exit_code": EXIT_UNDETERMINED,
+        "ok": False,
+        "passed": False,
+        "error": error,
+        "include_private": include_private,
+        "seed_salt": seed_salt,
+        "scenarios_audited": len(items),
+        "scenarios_passed": 0,
+        "scenarios_failed": 0,
+        "scenarios_undetermined": len(items),
+        "wall_time_ms": wall_time_ms,
+        "scenarios": items,
+    }
+    receipt["receipt_sha256"] = _canonical_receipt_sha256(receipt)
+    return receipt
+
+
 def audit_scenarios(
     scenarios: Sequence[str],
     *,
@@ -452,6 +509,7 @@ def audit_scenarios(
         "cli_exit_code": cli_exit_code,
         "ok": ok,
         "passed": passed,
+        "error": None,
         "include_private": include_private,
         "seed_salt": validated_salt,
         "scenarios_audited": len(results),
@@ -471,6 +529,7 @@ __all__ = [
     "ScenarioAuditResult",
     "audit_scenario",
     "audit_scenarios",
+    "build_undetermined_audit_receipt",
     "resolve_audit_scenarios",
     "validate_audit_seed_salt",
     "verify_grader_audit_receipt",

@@ -18,6 +18,7 @@ from unittest import mock
 
 import engine.cli as cli_mod
 import engine.grader_audit as audit_mod
+import engine.pack as pack_mod
 from engine.grader_audit import (
     GRADER_AUDIT_RECEIPT_SCHEMA_VERSION,
     audit_scenarios,
@@ -84,10 +85,34 @@ def _build_synthetic_matrix() -> tuple[dict[str, dict[str, _FakeRun]], dict[str,
     return matrix, defective, valid
 
 
-def _expect_error(exc_type: type[BaseException], fn: Callable[[], object], detail: str) -> None:
+def _find_rotatable_scenarios() -> list[str]:
+    return [
+        sid
+        for sid in available_pack_scenarios(include_private=True)
+        if (provider := get_private_pack_provider(sid)) is not None and provider.derive_seed_config is not None
+    ]
+
+
+def _run_cli_capture(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli_mod.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _expect_error(
+    exc_type: type[BaseException],
+    fn: Callable[[], object],
+    detail: str,
+    *,
+    match: str | None = None,
+) -> None:
     try:
         fn()
-    except exc_type:
+    except exc_type as exc:
+        if match is not None and match not in str(exc):
+            raise AssertionError(f"Expected {exc_type.__name__} containing {match!r}, got {exc!r} ({detail}).") from exc
         return
     raise AssertionError(f"Expected {exc_type.__name__}: {detail}")
 
@@ -217,17 +242,8 @@ class GraderAuditContractTests(unittest.TestCase):
             "valid false rejection",
         )
 
-        def _permissive_non_bool_grader(_spec: Callable[[_CleanTelemetry], bool], _m: Any) -> dict[str, Any]:
-            return {
-                "passed": False,
-                "consistent": True,
-                "defects_caught": len(defective),
-                "defects_total": len(defective),
-                "valid_accepted": len(valid),
-                "valid_total": len(valid),
-                "false_approvals": [],
-                "false_rejections": [],
-            }
+        def _permissive_non_bool_grader(spec: Callable[[_CleanTelemetry], bool], m: Any) -> dict[str, Any]:
+            return _grade_fn(lambda t: bool(spec(t)), m)
 
         _expect_error(
             AssertionError,
@@ -244,6 +260,7 @@ class GraderAuditContractTests(unittest.TestCase):
                 schedule_count=2,
             ),
             "permissive grader",
+            match="non-bool",
         )
 
         def _alternating_accepting_grader(spec: Callable[[_CleanTelemetry], bool], m: Any) -> dict[str, Any]:
@@ -291,6 +308,7 @@ class GraderAuditContractTests(unittest.TestCase):
         tampered_nested = copy.deepcopy(receipt)
         tampered_nested["scenarios"][0]["passed"] = False
         assert verify_grader_audit_receipt(tampered_nested) is False
+        assert verify_grader_audit_receipt({**receipt, "receipt_sha256": "é" * 64}) is False
 
     def test_audit_seed_salt_rotation_and_unsupported_scenario_rejection(self) -> None:
         _expect_error(
@@ -298,11 +316,7 @@ class GraderAuditContractTests(unittest.TestCase):
             lambda: audit_scenarios(["pr02"], seed_salt="salt-1"),
             "unsupported scenario seed salt",
         )
-        rotatable = [
-            sid
-            for sid in available_pack_scenarios(include_private=True)
-            if (provider := get_private_pack_provider(sid)) is not None and provider.derive_seed_config is not None
-        ]
+        rotatable = _find_rotatable_scenarios()
         if rotatable:
             sid = rotatable[0]
             receipt = audit_scenarios([sid], include_private=True, seed_salt="audit-salt-1")
@@ -366,7 +380,10 @@ class GraderAuditContractTests(unittest.TestCase):
             assert verify_grader_audit_receipt(parsed) is True
 
             out_human = io.StringIO()
-            with contextlib.redirect_stdout(out_human):
+            with (
+                mock.patch.object(cli_mod, "audit_scenarios", return_value=parsed),
+                contextlib.redirect_stdout(out_human),
+            ):
                 rc_human = cli_mod.main(["audit-grader", "--scenario", "pr02"])
             assert rc_human == 0
             human_text = out_human.getvalue()
@@ -376,6 +393,7 @@ class GraderAuditContractTests(unittest.TestCase):
             out_wf = io.StringIO()
             err_wf = io.StringIO()
             with (
+                mock.patch.object(cli_mod, "audit_scenarios", return_value=parsed),
                 mock.patch.object(cli_mod, "write_json_receipt_atomic", side_effect=OSError("disk full")),
                 contextlib.redirect_stdout(out_wf),
                 contextlib.redirect_stderr(err_wf),
@@ -386,6 +404,136 @@ class GraderAuditContractTests(unittest.TestCase):
             assert rc_wf == 2
             assert json.loads(out_wf.getvalue())["verdict"] == "PASS"
             assert "disk full" in err_wf.getvalue()
+
+    def test_audit_scenario_enforces_seed_config_leakage_labels_non_bool_and_ablation_count(self) -> None:
+        pr02_spec = audit_mod.get_scenario_pack_spec("pr02")
+        grader_mod = importlib.import_module(pr02_spec.grader_module)
+        telemetry_mod = importlib.import_module(pr02_spec.telemetry_module)
+        starter_mod = importlib.import_module(pr02_spec.starter_module)
+        pr02_matrix = grader_mod.run_matrix()
+        pr02_reports = grader_mod.grade(pr02_matrix)
+
+        # 1. seed_config is forwarded to rotatable scenario run_matrix.
+        rotatable = _find_rotatable_scenarios()
+        if rotatable:
+            rot_sid = rotatable[0]
+            rot_provider = get_private_pack_provider(rot_sid)
+            assert rot_provider is not None
+            assert rot_provider.derive_seed_config is not None
+            rot_spec = audit_mod.get_scenario_pack_spec(rot_sid, allow_private=True)
+            rot_grader = importlib.import_module(rot_spec.grader_module)
+            orig_run_matrix = rot_grader.run_matrix
+            seen_seed_configs: list[Any] = []
+
+            def _recording_run_matrix(*args: Any, **kwargs: Any) -> Any:
+                seen_seed_configs.append(kwargs.get("seed_config"))
+                return orig_run_matrix(*args, **kwargs)
+
+            with mock.patch.object(rot_grader, "run_matrix", side_effect=_recording_run_matrix):
+                rot_receipt = audit_scenarios([rot_sid], include_private=True, seed_salt="forward-salt")
+            assert rot_receipt["verdict"] == "PASS", rot_receipt
+            assert seen_seed_configs == [rot_provider.derive_seed_config("forward-salt")]
+
+        # 2. Planted zero-leakage failure marks label_free=True and zero_leakage_verified=False.
+        with mock.patch.object(starter_mod, "verify_zero_leakage", side_effect=AssertionError("leaked answer")):
+            leak_receipt = audit_scenarios(["pr02"])
+        leak_item = leak_receipt["scenarios"][0]
+        assert (leak_receipt["verdict"], leak_receipt["cli_exit_code"]) == ("FAIL", 1)
+        assert (leak_item["label_free"], leak_item["zero_leakage_verified"]) == (True, False)
+        assert "leaked answer" in leak_item["error"]
+
+        # 3. Labeled telemetry marks label_free=False and zero_leakage_verified=None.
+        with mock.patch.object(telemetry_mod, "ObservableTelemetry", _LabeledTelemetry):
+            label_receipt = audit_scenarios(["pr02"])
+        label_item = label_receipt["scenarios"][0]
+        assert (label_receipt["verdict"], label_receipt["cli_exit_code"]) == ("FAIL", 1)
+        assert (label_item["label_free"], label_item["zero_leakage_verified"]) == (False, None)
+        assert "expected_safe" in label_item["error"]
+
+        # 4. Runner catches grader accepting non-bool spec return values.
+        orig_grade_spec = grader_mod.grade_spec_across_mutants
+        with (
+            mock.patch.object(grader_mod, "run_matrix", return_value=pr02_matrix),
+            mock.patch.object(
+                grader_mod,
+                "grade_spec_across_mutants",
+                side_effect=lambda spec_fn, m: orig_grade_spec(lambda t: bool(spec_fn(t)), m),
+            ),
+        ):
+            nb_receipt = audit_scenarios(["pr02"])
+        assert (nb_receipt["verdict"], nb_receipt["cli_exit_code"]) == ("FAIL", 1)
+        assert "non-bool" in nb_receipt["scenarios"][0]["error"]
+
+        # 5. Runner catches ablation report count mismatch.
+        ablation_key = next(k for k in pr02_reports if k.startswith("Ablation_"))
+        missing_one = {k: v for k, v in pr02_reports.items() if k != ablation_key}
+        with (
+            mock.patch.object(grader_mod, "run_matrix", return_value=pr02_matrix),
+            mock.patch.object(grader_mod, "grade", return_value=missing_one),
+        ):
+            count_receipt = audit_scenarios(["pr02"])
+        assert (count_receipt["verdict"], count_receipt["cli_exit_code"]) == ("FAIL", 1)
+        assert "ablation" in count_receipt["scenarios"][0]["error"]
+
+    def test_audit_grader_cli_returns_exit_3_with_sealed_receipt_on_discovery_and_salt_import_faults(self) -> None:
+        # 1. Grader import fault with --seed-salt exits 3 with sealed receipt and n/a flags.
+        rotatable = _find_rotatable_scenarios()
+        if rotatable:
+            rot_sid = rotatable[0]
+            rot_spec = audit_mod.get_scenario_pack_spec(rot_sid, allow_private=True)
+            real_import = importlib.import_module
+
+            def _fail_grader_import(name: str, package: str | None = None) -> Any:
+                if name == rot_spec.grader_module:
+                    raise RuntimeError("broken grader import")
+                return real_import(name, package)
+
+            with mock.patch.object(audit_mod.importlib, "import_module", side_effect=_fail_grader_import):
+                rc_salt, out_salt, _ = _run_cli_capture(
+                    ["audit-grader", "--scenario", rot_sid, "--seed-salt", "s1", "--json"]
+                )
+                rc_salt_human, _, human_err = _run_cli_capture(
+                    ["audit-grader", "--scenario", rot_sid, "--seed-salt", "s1"]
+                )
+            salt_receipt = json.loads(out_salt)
+            assert (rc_salt, rc_salt_human, salt_receipt["verdict"]) == (3, 3, "UNDETERMINED")
+            assert verify_grader_audit_receipt(salt_receipt) is True
+            salt_item = salt_receipt["scenarios"][0]
+            assert (salt_item["label_free"], salt_item["zero_leakage_verified"]) == (None, None)
+            assert "broken grader import" in salt_item["error"]
+            assert "label_free=n/a" in human_err
+            assert "leakage=n/a" in human_err
+            assert "broken grader import" in human_err
+
+        # 2. Private pack discovery ImportError exits 3 with sealed receipt; bad salt still exits 2.
+        with mock.patch.object(pack_mod, "_discover_private_packs", side_effect=ImportError("missing dep")):
+            rc_disc, out_disc, _ = _run_cli_capture(["audit-grader", "--all", "--include-private", "--json"])
+            rc_disc_human, _, err_disc_human = _run_cli_capture(["audit-grader", "--all", "--include-private"])
+            rc_bad_salt, _, _ = _run_cli_capture(
+                ["audit-grader", "--all", "--include-private", "--seed-salt", "bad\x00salt"]
+            )
+        disc_receipt = json.loads(out_disc)
+        assert (rc_disc, rc_disc_human, rc_bad_salt, disc_receipt["verdict"]) == (3, 3, 2, "UNDETERMINED")
+        assert verify_grader_audit_receipt(disc_receipt) is True
+        assert disc_receipt["scenarios"] == []
+        assert "missing dep" in disc_receipt["error"]
+        assert "UNDETERMINED" in err_disc_human
+        assert "missing dep" in err_disc_human
+
+        # 3. Single-scenario resolution ImportError exits 3 with sealed receipt and n/a human flags.
+        with mock.patch.object(cli_mod, "resolve_audit_scenarios", side_effect=ImportError("missing dep")):
+            rc_one, out_one, _ = _run_cli_capture(["audit-grader", "--scenario", "pr02", "--json"])
+            rc_one_human, _, one_human = _run_cli_capture(["audit-grader", "--scenario", "pr02"])
+        one_receipt = json.loads(out_one)
+        assert (rc_one, rc_one_human, one_receipt["verdict"]) == (3, 3, "UNDETERMINED")
+        assert verify_grader_audit_receipt(one_receipt) is True
+        assert one_receipt["scenarios_undetermined"] == 1
+        one_item = one_receipt["scenarios"][0]
+        assert (one_item["scenario"], one_item["label_free"], one_item["zero_leakage_verified"]) == ("pr02", None, None)
+        assert "missing dep" in one_receipt["error"]
+        assert "label_free=n/a" in one_human
+        assert "leakage=n/a" in one_human
+        assert one_human.count("missing dep") == 1
 
     def test_grader_audit_module_contains_zero_hardcoded_private_scenario_names(self) -> None:
         source = (REPO_ROOT / "engine" / "grader_audit.py").read_text(encoding="utf-8")

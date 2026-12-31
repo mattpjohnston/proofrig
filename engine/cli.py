@@ -12,6 +12,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,7 +36,7 @@ from engine.eval_runner import (
     run_eval,
     summarize_eval_records,
 )
-from engine.grader_audit import audit_scenarios, resolve_audit_scenarios
+from engine.grader_audit import audit_scenarios, build_undetermined_audit_receipt, resolve_audit_scenarios
 from engine.harbor_adapter import add_harbor_subparser, run_harbor_cli
 from engine.inspect_adapter import add_inspect_subparser, run_inspect_cli
 from engine.oap_scorer import add_oap_score_subparser, run_oap_score_cli
@@ -853,32 +854,52 @@ def _print_grader_audit_receipt(receipt: dict[str, Any], *, as_json: bool) -> No
         f"passed={receipt['scenarios_passed']}/{receipt['scenarios_audited']} | "
         f"wall={receipt['wall_time_ms']} ms | sha256={receipt['receipt_sha256'][:12]}\n"
     )
+    top_error = receipt.get("error")
+    if top_error:
+        out.write(f"Error: {top_error}\n")
     for item in receipt.get("scenarios", []):
-        leak = "ok" if item.get("zero_leakage_verified") else "fail"
+        raw_leak = item.get("zero_leakage_verified")
+        leak = "n/a" if raw_leak is None else ("ok" if raw_leak else "fail")
+        raw_label = item.get("label_free")
+        label = "n/a" if raw_label is None else str(raw_label)
         out.write(
             f"  [{item['verdict']}] {item['scenario'].upper()} | "
             f"defects={item['defects_caught']}/{item['defects_total']} | "
             f"valid={item['valid_accepted']}/{item['valid_total']} | "
             f"ablations={item['ablations_verified']}/{item['ablation_count']} | "
-            f"label_free={item['label_free']} | leakage={leak}\n"
+            f"label_free={label} | leakage={leak}\n"
         )
-        if item.get("error"):
+        if item.get("error") and item["error"] != top_error:
             out.write(f"    Error: {item['error']}\n")
 
 
 def _cmd_audit_grader(args: argparse.Namespace) -> int:
     if args.receipt_out is not None:
         validate_receipt_output_path(args.receipt_out)
-    scenarios = resolve_audit_scenarios(
-        scenarios=args.scenario,
-        include_all=bool(args.all),
-        include_private=bool(args.include_private),
-    )
-    receipt = audit_scenarios(
-        scenarios,
-        include_private=bool(args.include_private),
-        seed_salt=args.seed_salt,
-    )
+    validated_salt = validate_seed_salt(args.seed_salt)
+    t0 = time.perf_counter()
+    try:
+        scenarios = resolve_audit_scenarios(
+            scenarios=args.scenario,
+            include_all=bool(args.all),
+            include_private=bool(args.include_private),
+        )
+        receipt = audit_scenarios(
+            scenarios,
+            include_private=bool(args.include_private),
+            seed_salt=validated_salt,
+        )
+    except SandboxValidationError:
+        raise
+    except Exception as exc:
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        receipt = build_undetermined_audit_receipt(
+            error=f"{type(exc).__name__}: {exc}",
+            scenarios=args.scenario,
+            include_private=bool(args.include_private),
+            seed_salt=validated_salt,
+            wall_time_ms=wall_ms,
+        )
     _print_grader_audit_receipt(receipt, as_json=bool(args.json))
     if args.receipt_out is not None:
         write_json_receipt_atomic(args.receipt_out, receipt)

@@ -152,12 +152,18 @@ jobs:
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - name: Install web dependencies
         run: pnpm --dir apps/web install --frozen-lockfile
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          ver="$(pnpm --dir apps/web exec playwright --version | awk '{print $NF}')"
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright headless shell
         id: playwright-cache
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-shell-${{ steps.playwright-version.outputs.version }}
       - name: Install Chromium headless shell
         id: playwright-install
         if: steps.playwright-cache.outputs.cache-hit != 'true'

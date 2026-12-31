@@ -6450,6 +6450,10 @@ class Pr08DagOrchestratorTests(unittest.TestCase):
                 'import builtins\nbuiltins.__import__("engine.spec_grading")\n',
                 'import importlib\nimportlib.__import__("engine.spec_grading")\n',
                 'from builtins import __import__ as f\nf("engine.spec_grading")\n',
+                'exec("import engine.spec_grading")\n',
+                'exec("from engine import spec_grading")\n',
+                "# from engine.sandbox import worker\n",
+                '"""import engine.sandbox.worker"""\n',
             ):
                 orch_py.write_text(f"{orig_orch}\n{planted_py}", encoding="utf-8")
                 _expect_raises(AssertionError, lambda: verify_zero_leakage(dest))

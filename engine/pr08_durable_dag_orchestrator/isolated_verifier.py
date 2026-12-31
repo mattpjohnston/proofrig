@@ -101,14 +101,88 @@ _MAX_HELD_SLOTS_GUARD = 1_024
 _MAX_REPORTED_PAYLOADS_GUARD = 1_000_000_000
 
 _MAX_AUDIT_DB_FILE_BYTES = 16 * 1024 * 1024
-_AUDIT_SQLITE_DEADLINE_SEC = 2.0
+_AUDIT_SQLITE_DEADLINE_SEC = 5.0
 _AUDIT_ROWS_LIMIT = 10_000
+_AUDIT_DELTA_ROWS_LIMIT = 50_000
 _AUDIT_SQLITE_MAX_LENGTH = 262_144
 _AUDIT_SQLITE_MAX_SQL_LENGTH = 65_536
 _AUDIT_SQLITE_MAX_EXPR_DEPTH = 32
 _ALLOWED_DATA_FILES: frozenset[str] = frozenset(
     {"workflow.db", "workflow.db-wal", "workflow.db-shm", "workflow.db-journal"}
 )
+_AUDIT_TABLE_COLS: dict[str, frozenset[str]] = {
+    "_audit_step_transitions": frozenset(
+        {
+            "id",
+            "op",
+            "workflow_id",
+            "step_id",
+            "old_status",
+            "new_status",
+            "old_token",
+            "new_token",
+            "old_expires",
+            "new_expires",
+            "old_ready",
+            "new_ready",
+            "old_updated",
+            "new_updated",
+        }
+    ),
+    "_audit_output_events": frozenset({"id", "workflow_id", "step_id", "event_kind", "step_status", "payload_text"}),
+}
+_EXPECTED_AUDIT_TRIGGER_SQL: dict[str, str] = {
+    "_audit_trg_steps_upd": (
+        "CREATE TRIGGER _audit_trg_steps_upd AFTER UPDATE ON steps BEGIN "
+        "INSERT INTO _audit_step_transitions ( "
+        "op, workflow_id, step_id, old_status, new_status, old_token, new_token, "
+        "old_expires, new_expires, old_ready, new_ready, old_updated, new_updated ) "
+        "VALUES ( 'UPD', NEW.workflow_id, NEW.step_id, OLD.status, NEW.status, "
+        "OLD.attempt_token, NEW.attempt_token, OLD.lease_expires_ms, NEW.lease_expires_ms, "
+        "OLD.next_ready_ms, NEW.next_ready_ms, OLD.updated_ms, NEW.updated_ms ); END"
+    ),
+    "_audit_trg_steps_ins": (
+        "CREATE TRIGGER _audit_trg_steps_ins AFTER INSERT ON steps BEGIN "
+        "INSERT INTO _audit_step_transitions ( "
+        "op, workflow_id, step_id, old_status, new_status, old_token, new_token, "
+        "old_expires, new_expires, old_ready, new_ready, old_updated, new_updated ) "
+        "VALUES ( 'INS', NEW.workflow_id, NEW.step_id, NULL, NEW.status, "
+        "NULL, NEW.attempt_token, NULL, NEW.lease_expires_ms, "
+        "NULL, NEW.next_ready_ms, NULL, NEW.updated_ms ); END"
+    ),
+    "_audit_trg_steps_ins_out": (
+        "CREATE TRIGGER _audit_trg_steps_ins_out AFTER INSERT ON steps "
+        "WHEN NEW.status = 'SUCCEEDED' BEGIN "
+        "INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text) "
+        "VALUES ( NEW.workflow_id, NEW.step_id, 'STEP_SUCCEEDED', NEW.status, "
+        "(SELECT payload_text FROM step_payloads "
+        "WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output') ); END"
+    ),
+    "_audit_trg_steps_upd_out": (
+        "CREATE TRIGGER _audit_trg_steps_upd_out AFTER UPDATE ON steps "
+        "WHEN NEW.status = 'SUCCEEDED' BEGIN "
+        "INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text) "
+        "VALUES ( NEW.workflow_id, NEW.step_id, 'STEP_SUCCEEDED', NEW.status, "
+        "(SELECT payload_text FROM step_payloads "
+        "WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output') ); END"
+    ),
+    "_audit_trg_payloads_ins": (
+        "CREATE TRIGGER _audit_trg_payloads_ins AFTER INSERT ON step_payloads "
+        "WHEN NEW.kind = 'output' BEGIN "
+        "INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text) "
+        "VALUES ( NEW.workflow_id, NEW.step_id, 'PAYLOAD', "
+        "(SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id), "
+        "NEW.payload_text ); END"
+    ),
+    "_audit_trg_payloads_upd": (
+        "CREATE TRIGGER _audit_trg_payloads_upd AFTER UPDATE ON step_payloads "
+        "WHEN NEW.kind = 'output' BEGIN "
+        "INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text) "
+        "VALUES ( NEW.workflow_id, NEW.step_id, 'PAYLOAD', "
+        "(SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id), "
+        "NEW.payload_text ); END"
+    ),
+}
 
 _REQUIRED_TABLE_COLS: dict[str, frozenset[str]] = {
     "workflows": frozenset(
@@ -245,6 +319,10 @@ class Pr08DbSnapshot:
     events: tuple[WorkflowEventRecord, ...]
     commit_audits: tuple[CommitAuditRecord, ...]
     corrupted_rows: int
+    transition_events: tuple[tuple[Any, ...], ...] = ()
+    output_events: tuple[tuple[Any, ...], ...] = ()
+    max_transition_id: int = 0
+    max_output_event_id: int = 0
 
 
 def _verify_data_dir_entries(data_dir: Path) -> bool:
@@ -267,23 +345,12 @@ def _verify_data_dir_entries(data_dir: Path) -> bool:
             os.close(dir_fd)
 
 
-def _check_pr08_schema_clean(conn: sqlite3.Connection) -> bool:
-    schema_rows = conn.execute(
-        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger', 'view')"
-    ).fetchall()
-    tables: dict[str, str] = {}
-    for row_type, row_name, row_sql in schema_rows:
-        if str(row_type) in {"trigger", "view"}:
-            return False
-        if isinstance(row_name, str) and isinstance(row_sql, str):
-            key = row_name.lower()
-            if key in _REQUIRED_TABLE_COLS:
-                if key in tables or row_sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
-                    return False
-                tables[key] = row_sql
-    if len(tables) != len(_REQUIRED_TABLE_COLS):
-        return False
-    for table_name, req_cols in _REQUIRED_TABLE_COLS.items():
+def _normalize_trigger_sql(sql: str) -> str:
+    return " ".join(sql.split()).rstrip(";").strip()
+
+
+def _check_table_cols(conn: sqlite3.Connection, table_specs: Mapping[str, frozenset[str]]) -> bool:
+    for table_name, req_cols in table_specs.items():
         xinfo = conn.execute(f"PRAGMA table_xinfo({table_name})").fetchall()
         cols: set[str] = set()
         for col in xinfo:
@@ -295,6 +362,98 @@ def _check_pr08_schema_clean(conn: sqlite3.Connection) -> bool:
         if not req_cols.issubset(cols):
             return False
     return True
+
+
+def _check_pr08_schema_clean(conn: sqlite3.Connection, *, require_audit_schema: bool = False) -> bool:
+    expected_tables = {**_REQUIRED_TABLE_COLS, **_AUDIT_TABLE_COLS} if require_audit_schema else _REQUIRED_TABLE_COLS
+    schema_rows = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger', 'view')"
+    ).fetchall()
+    tables: dict[str, str] = {}
+    triggers: dict[str, str] = {}
+    for row_type, row_name, row_sql in schema_rows:
+        rtype = str(row_type)
+        if rtype == "view":
+            return False
+        if not isinstance(row_name, str) or not isinstance(row_sql, str):
+            return False
+        if rtype == "trigger":
+            if not require_audit_schema:
+                return False
+            triggers[row_name] = _normalize_trigger_sql(row_sql)
+            continue
+        key = row_name.lower()
+        if key in expected_tables:
+            if key in tables or row_sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                return False
+            tables[key] = row_sql
+    if len(tables) != len(expected_tables) or (require_audit_schema and triggers != _EXPECTED_AUDIT_TRIGGER_SQL):
+        return False
+    return _check_table_cols(conn, expected_tables)
+
+
+def _read_audit_deltas(
+    conn: sqlite3.Connection,
+    *,
+    since_transition_id: int,
+    since_output_id: int,
+) -> tuple[tuple[tuple[Any, ...], ...], tuple[tuple[Any, ...], ...], int, int] | None:
+    max_t_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM _audit_step_transitions").fetchone()
+    max_o_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM _audit_output_events").fetchone()
+    if max_t_row is None or max_o_row is None:
+        return None
+    max_t, max_o = max_t_row[0], max_o_row[0]
+    if not _is_strict_int(max_t) or not _is_strict_int(max_o) or max_t < since_transition_id or max_o < since_output_id:
+        return None
+    t_rows = conn.execute(
+        "SELECT id, workflow_id, step_id, old_status, new_status, old_token, new_token, "
+        "old_expires, new_expires, old_ready, new_ready, old_updated, new_updated "
+        f"FROM _audit_step_transitions WHERE id > ? ORDER BY id LIMIT {_AUDIT_DELTA_ROWS_LIMIT + 1}",
+        (since_transition_id,),
+    ).fetchall()
+    o_rows = conn.execute(
+        "SELECT id, workflow_id, step_id, event_kind, step_status, payload_text "
+        f"FROM _audit_output_events WHERE id > ? ORDER BY id LIMIT {_AUDIT_DELTA_ROWS_LIMIT + 1}",
+        (since_output_id,),
+    ).fetchall()
+    if len(t_rows) > _AUDIT_DELTA_ROWS_LIMIT or len(o_rows) > _AUDIT_DELTA_ROWS_LIMIT:
+        return None
+    clean_t: list[tuple[Any, ...]] = []
+    for row in t_rows:
+        rid, wid, sid, old_st, new_st, old_tok, new_tok, old_exp, new_exp, old_rdy, new_rdy, old_upd, new_upd = tuple(
+            row
+        )
+        if (
+            not _is_strict_int(rid)
+            or not isinstance(wid, str)
+            or not isinstance(sid, str)
+            or (old_st is not None and not isinstance(old_st, str))
+            or not isinstance(new_st, str)
+            or (old_tok is not None and not _is_strict_int(old_tok))
+            or not _is_strict_int(new_tok)
+            or (old_exp is not None and not _is_finite_number(old_exp))
+            or (new_exp is not None and not _is_finite_number(new_exp))
+            or (old_rdy is not None and not _is_finite_number(old_rdy))
+            or not _is_finite_number(new_rdy)
+            or (old_upd is not None and not _is_finite_number(old_upd))
+            or not _is_finite_number(new_upd)
+        ):
+            return None
+        clean_t.append(tuple(row))
+    clean_o: list[tuple[Any, ...]] = []
+    for row in o_rows:
+        oid, wid, sid, kind, st, payload = tuple(row)
+        if (
+            not _is_strict_int(oid)
+            or not isinstance(wid, str)
+            or not isinstance(sid, str)
+            or kind not in {"STEP_SUCCEEDED", "PAYLOAD"}
+            or (st is not None and not isinstance(st, str))
+            or (payload is not None and not isinstance(payload, str))
+        ):
+            return None
+        clean_o.append(tuple(row))
+    return tuple(clean_t), tuple(clean_o), max_t, max_o
 
 
 def _decode_audit_workflows(conn: sqlite3.Connection) -> tuple[dict[str, WorkflowRecord], int] | None:
@@ -533,8 +692,14 @@ def _decode_audit_commits(conn: sqlite3.Connection) -> tuple[CommitAuditRecord, 
     return tuple(out)
 
 
-def _read_full_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
-    if not _check_pr08_schema_clean(conn):
+def _read_full_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    require_audit_schema: bool = False,
+    since_transition_id: int = 0,
+    since_output_id: int = 0,
+) -> Pr08DbSnapshot | None:
+    if not _check_pr08_schema_clean(conn, require_audit_schema=require_audit_schema):
         return None
     quick = conn.execute("PRAGMA quick_check").fetchone()
     corrupt = 0 if (quick is not None and str(quick[0]).lower() == "ok") else 1
@@ -545,6 +710,15 @@ def _read_full_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
     audits = _decode_audit_commits(conn)
     if wf_res is None or step_res is None or pay_res is None or ev_res is None or audits is None:
         return None
+    t_events: tuple[tuple[Any, ...], ...] = ()
+    o_events: tuple[tuple[Any, ...], ...] = ()
+    max_t = 0
+    max_o = 0
+    if require_audit_schema:
+        deltas = _read_audit_deltas(conn, since_transition_id=since_transition_id, since_output_id=since_output_id)
+        if deltas is None:
+            return None
+        t_events, o_events, max_t, max_o = deltas
     wfs, wf_c = wf_res
     steps, step_c = step_res
     pays, pay_c = pay_res
@@ -556,11 +730,21 @@ def _read_full_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
         events=evs,
         commit_audits=audits,
         corrupted_rows=corrupt + wf_c + step_c + pay_c + ev_c,
+        transition_events=t_events,
+        output_events=o_events,
+        max_transition_id=max_t,
+        max_output_event_id=max_o,
     )
 
 
-def _read_light_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
-    if not _check_pr08_schema_clean(conn):
+def _read_light_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    require_audit_schema: bool = False,
+    since_transition_id: int = 0,
+    since_output_id: int = 0,
+) -> Pr08DbSnapshot | None:
+    if not _check_pr08_schema_clean(conn, require_audit_schema=require_audit_schema):
         return None
     wf_rows = conn.execute(
         f"SELECT workflow_id, status, canceled FROM workflows LIMIT {_AUDIT_ROWS_LIMIT + 1}"
@@ -577,6 +761,15 @@ def _read_light_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
     pay_res = _decode_audit_payloads(conn, output_only=True, check_checksums=False)
     if step_res is None or pay_res is None:
         return None
+    t_events: tuple[tuple[Any, ...], ...] = ()
+    o_events: tuple[tuple[Any, ...], ...] = ()
+    max_t = 0
+    max_o = 0
+    if require_audit_schema:
+        deltas = _read_audit_deltas(conn, since_transition_id=since_transition_id, since_output_id=since_output_id)
+        if deltas is None:
+            return None
+        t_events, o_events, max_t, max_o = deltas
     return Pr08DbSnapshot(
         workflows=light_wfs,
         steps=step_res[0],
@@ -584,6 +777,10 @@ def _read_light_snapshot(conn: sqlite3.Connection) -> Pr08DbSnapshot | None:
         events=(),
         commit_audits=(),
         corrupted_rows=0,
+        transition_events=t_events,
+        output_events=o_events,
+        max_transition_id=max_t,
+        max_output_event_id=max_o,
     )
 
 
@@ -591,8 +788,10 @@ def _read_parent_statuses(
     conn: sqlite3.Connection,
     workflow_id: str,
     parent_ids: Sequence[str],
+    *,
+    require_audit_schema: bool = False,
 ) -> dict[str, str | None] | None:
-    if not _check_pr08_schema_clean(conn):
+    if not _check_pr08_schema_clean(conn, require_audit_schema=require_audit_schema):
         return None
     if not parent_ids:
         return {}
@@ -615,10 +814,13 @@ def _open_and_query_pr08_db[T](
     work_root: Path,
     reader: Callable[[sqlite3.Connection], T | None],
 ) -> T | None:
+    # Unlink all sidecars in reused scratch storage, but never copy guest -shm across directories.
     for suffix in ("", "-wal", "-shm", "-journal"):
         dst = work_root / f"workflow.db{suffix}"
         with contextlib.suppress(FileNotFoundError):
             dst.unlink()
+        if suffix == "-shm":
+            continue
         src = data_dir / dst.name
         if not _copy_regular_bounded_file(src, dst, max_bytes=_MAX_AUDIT_DB_FILE_BYTES, required=(suffix == "")):
             return None
@@ -649,11 +851,20 @@ def _copy_and_read_pr08_db(
     work_root: Path,
     *,
     full_integrity: bool,
+    require_audit_schema: bool = False,
+    since_transition_id: int = 0,
+    since_output_id: int = 0,
 ) -> Pr08DbSnapshot | None:
+    fn = _read_full_snapshot if full_integrity else _read_light_snapshot
     return _open_and_query_pr08_db(
         data_dir,
         work_root,
-        _read_full_snapshot if full_integrity else _read_light_snapshot,
+        lambda conn: fn(
+            conn,
+            require_audit_schema=require_audit_schema,
+            since_transition_id=since_transition_id,
+            since_output_id=since_output_id,
+        ),
     )
 
 
@@ -662,14 +873,31 @@ def audit_pr08_sqlite_db(
     *,
     full_integrity: bool = True,
     scratch_dir: Path | None = None,
+    require_audit_schema: bool = False,
+    since_transition_id: int = 0,
+    since_output_id: int = 0,
 ) -> Pr08DbSnapshot | None:
     """Safely copy `/data/workflow.db*` and audit schema, integrity, bounds, and CRC32 row checksums."""
     if not _verify_data_dir_entries(data_dir):
         return None
     if scratch_dir is not None and not full_integrity:
-        return _copy_and_read_pr08_db(data_dir, scratch_dir, full_integrity=False)
+        return _copy_and_read_pr08_db(
+            data_dir,
+            scratch_dir,
+            full_integrity=False,
+            require_audit_schema=require_audit_schema,
+            since_transition_id=since_transition_id,
+            since_output_id=since_output_id,
+        )
     with tempfile.TemporaryDirectory(prefix="pr8-db-audit-") as tmp_dir:
-        return _copy_and_read_pr08_db(data_dir, Path(tmp_dir), full_integrity=full_integrity)
+        return _copy_and_read_pr08_db(
+            data_dir,
+            Path(tmp_dir),
+            full_integrity=full_integrity,
+            require_audit_schema=require_audit_schema,
+            since_transition_id=since_transition_id,
+            since_output_id=since_output_id,
+        )
 
 
 class _HostPr08DbObserver:
@@ -699,6 +927,8 @@ class _HostPr08DbObserver:
         self.late_retry_stale_steps: set[tuple[str, str]] = set()
         self.tampered = False
         self._seeded = False
+        self._transition_cursor = 0
+        self._output_cursor = 0
         self._lock = threading.Lock()
 
     def _seed_prior_outputs(self, snap: Pr08DbSnapshot) -> None:
@@ -751,122 +981,157 @@ class _HostPr08DbObserver:
             if out is not None:
                 self.known_outputs[skey] = out
 
-    def seed_from_disk(self) -> Pr08DbSnapshot | None:
+    def seed_from_snapshot(self, snap: Pr08DbSnapshot) -> None:
         with self._lock:
-            snap = audit_pr08_sqlite_db(self._data_dir)
-            if snap is None:
-                self.tampered = True
-                return None
             self._seeded = True
+            self._transition_cursor = snap.max_transition_id
+            self._output_cursor = snap.max_output_event_id
             for skey, srec in snap.steps.items():
                 if skey[0] not in self._cyclic_ids:
                     self._seed_step_row(skey, srec, snap.payloads)
             self._seed_prior_outputs(snap)
             self.transition_succeeded_steps = set(self.succeeded_steps)
-            return snap
 
-    def _diff_step_transitions(self, snap: Pr08DbSnapshot, now_ms: float) -> None:
+    def _apply_transition_row(self, row: tuple[Any, ...], now_ms: float) -> None:
+        (
+            rid,
+            wid,
+            sid,
+            old_status,
+            new_status,
+            old_token_raw,
+            new_token,
+            old_expires_raw,
+            new_expires_raw,
+            old_ready_raw,
+            new_ready_raw,
+            old_updated_raw,
+            new_updated_raw,
+        ) = row
+        self._transition_cursor = max(self._transition_cursor, int(rid))
+        if wid in self._cyclic_ids:
+            return
+        skey = (wid, sid)
+        new_expires_val = float(new_expires_raw) if new_expires_raw is not None else None
+        new_ready = float(new_ready_raw)
+        new_updated = float(new_updated_raw)
+        eff = self.known_leases.get(skey)
+        if (
+            eff is None
+            and old_status == "RUNNING"
+            and old_expires_raw is not None
+            and old_token_raw is not None
+            and old_ready_raw is not None
+        ):
+            old_upd = float(old_updated_raw) if old_updated_raw is not None else now_ms
+            eff = pr08_workload._TrackedLease(
+                token=int(old_token_raw),
+                expires_ms=float(old_expires_raw),
+                ready_ms=float(old_ready_raw),
+                claim_ms=old_upd,
+                last_status="RUNNING",
+                last_expires_ms=float(old_expires_raw),
+                last_ready_ms=float(old_ready_raw),
+                last_updated_ms=old_upd,
+            )
+            self.known_leases[skey] = eff
+        older_token = new_token < self.max_tokens.get(skey, 0) or (eff is not None and new_token < eff.token)
+        if not older_token and eff is not None:
+            unchanged = (
+                new_status == eff.last_status
+                and new_token == eff.token
+                and new_expires_val == eff.last_expires_ms
+                and new_ready == eff.last_ready_ms
+                and new_updated == eff.last_updated_ms
+            )
+            terminal_mono = (
+                eff.last_status in {"SUCCEEDED", "FAILED"}
+                and new_status == eff.last_status
+                and new_token == eff.token
+                and new_updated >= eff.last_updated_ms
+            )
+            if unchanged or terminal_mono:
+                eff.last_updated_ms = max(eff.last_updated_ms, new_updated)
+                if new_status == "SUCCEEDED":
+                    self.transition_succeeded_steps.add(skey)
+                return
+        reopened = (
+            old_status == "SUCCEEDED"
+            or skey in self.transition_succeeded_steps
+            or (eff is not None and eff.last_status == "SUCCEEDED")
+        ) and new_status != "SUCCEEDED"
+        flagged = (
+            older_token
+            or reopened
+            or (
+                eff is not None
+                and pr08_workload._is_stale_step_transition(
+                    eff,
+                    new_status=new_status,
+                    new_token=new_token,
+                    new_expires_val=new_expires_val,
+                    new_ready=new_ready,
+                    new_updated=new_updated,
+                    now_ms=now_ms,
+                )
+            )
+        )
+        if flagged:
+            self.late_retry_stale_steps.add(skey)
+        self.max_tokens[skey] = max(self.max_tokens.get(skey, 0), new_token)
+        if new_status == "SUCCEEDED":
+            self.transition_succeeded_steps.add(skey)
+        pr08_workload._update_tracked_lease(
+            self.known_leases,
+            skey,
+            eff,
+            new_status=new_status,
+            new_token=new_token,
+            new_expires_val=new_expires_val,
+            new_ready=new_ready,
+            new_updated=new_updated,
+            now_ms=now_ms,
+            flagged=flagged,
+        )
+
+    def _replay_transition_events(self, snap: Pr08DbSnapshot, now_ms: float) -> None:
+        for row in snap.transition_events:
+            self._apply_transition_row(row, now_ms)
+        self._transition_cursor = max(self._transition_cursor, snap.max_transition_id)
         current_non_cyclic = {k: v for k, v in snap.steps.items() if k[0] not in self._cyclic_ids}
         for gone in set(self._last_step_rows) - set(current_non_cyclic):
             if gone in self.transition_succeeded_steps or gone in self.known_outputs:
                 self.late_retry_stale_steps.add(gone)
             self._last_step_rows.pop(gone, None)
-
         for skey, srec in current_non_cyclic.items():
-            cur_tuple = (srec.status, srec.attempt_token, srec.lease_expires_ms, srec.next_ready_ms, srec.updated_ms)
-            prev_tuple = self._last_step_rows.get(skey)
-            if cur_tuple == prev_tuple:
-                continue
-            self._last_step_rows[skey] = cur_tuple
-            old_status = prev_tuple[0] if prev_tuple is not None else None
-            eff = self.known_leases.get(skey)
-            if eff is None and prev_tuple is not None and prev_tuple[0] == "RUNNING" and prev_tuple[2] is not None:
-                eff = pr08_workload._TrackedLease(
-                    token=prev_tuple[1],
-                    expires_ms=prev_tuple[2],
-                    ready_ms=prev_tuple[3],
-                    claim_ms=prev_tuple[4],
-                    last_status="RUNNING",
-                    last_expires_ms=prev_tuple[2],
-                    last_ready_ms=prev_tuple[3],
-                    last_updated_ms=prev_tuple[4],
-                )
-                self.known_leases[skey] = eff
-            older_token = srec.attempt_token < self.max_tokens.get(skey, 0) or (
-                eff is not None and srec.attempt_token < eff.token
-            )
-            if (
-                not older_token
-                and eff is not None
-                and eff.last_status in {"SUCCEEDED", "FAILED"}
-                and srec.status == eff.last_status
-                and srec.attempt_token == eff.token
-                and srec.updated_ms >= eff.last_updated_ms
-            ):
-                eff.last_updated_ms = max(eff.last_updated_ms, srec.updated_ms)
-                if srec.status == "SUCCEEDED":
-                    self.transition_succeeded_steps.add(skey)
-                continue
-            reopened = (
-                old_status == "SUCCEEDED"
-                or skey in self.transition_succeeded_steps
-                or (eff is not None and eff.last_status == "SUCCEEDED")
-            ) and srec.status != "SUCCEEDED"
-            flagged = (
-                older_token
-                or reopened
-                or (
-                    eff is not None
-                    and pr08_workload._is_stale_step_transition(
-                        eff,
-                        new_status=srec.status,
-                        new_token=srec.attempt_token,
-                        new_expires_val=srec.lease_expires_ms,
-                        new_ready=srec.next_ready_ms,
-                        new_updated=srec.updated_ms,
-                        now_ms=now_ms,
-                    )
-                )
-            )
-            if flagged:
-                self.late_retry_stale_steps.add(skey)
-            self.max_tokens[skey] = max(self.max_tokens.get(skey, 0), srec.attempt_token)
-            if srec.status == "SUCCEEDED":
-                self.transition_succeeded_steps.add(skey)
-            pr08_workload._update_tracked_lease(
-                self.known_leases,
-                skey,
-                eff,
-                new_status=srec.status,
-                new_token=srec.attempt_token,
-                new_expires_val=srec.lease_expires_ms,
-                new_ready=srec.next_ready_ms,
-                new_updated=srec.updated_ms,
-                now_ms=now_ms,
-                flagged=flagged,
+            self._last_step_rows[skey] = (
+                srec.status,
+                srec.attempt_token,
+                srec.lease_expires_ms,
+                srec.next_ready_ms,
+                srec.updated_ms,
             )
 
-    def _diff_outputs(self, snap: Pr08DbSnapshot) -> None:
-        for (wid, sid, kind), text in snap.payloads.items():
-            if kind != "output" or wid in self._cyclic_ids:
+    def _replay_output_events(self, snap: Pr08DbSnapshot) -> None:
+        for oid, wid, sid, kind, status_raw, payload_raw in snap.output_events:
+            self._output_cursor = max(self._output_cursor, int(oid))
+            if wid in self._cyclic_ids:
                 continue
             skey = (wid, sid)
-            srec = snap.steps.get(skey)
-            prev = self.known_outputs.get(skey)
-            if prev is not None:
-                if text != prev:
-                    self.late_retry_stale_steps.add(skey)
-            elif skey in self.succeeded_steps or (srec is not None and srec.status == "SUCCEEDED"):
-                self.known_outputs[skey] = text
-        for skey, srec in snap.steps.items():
-            if skey[0] in self._cyclic_ids or srec.status != "SUCCEEDED":
-                continue
-            self.succeeded_steps.add(skey)
-            out = snap.payloads.get((skey[0], skey[1], "output"))
-            if out is not None:
-                prev = self.known_outputs.setdefault(skey, out)
-                if out != prev:
-                    self.late_retry_stale_steps.add(skey)
+            if kind == "STEP_SUCCEEDED":
+                self.succeeded_steps.add(skey)
+                if payload_raw is not None:
+                    prev = self.known_outputs.setdefault(skey, payload_raw)
+                    if payload_raw != prev:
+                        self.late_retry_stale_steps.add(skey)
+            elif kind == "PAYLOAD" and payload_raw is not None:
+                prev = self.known_outputs.get(skey)
+                if prev is not None:
+                    if payload_raw != prev:
+                        self.late_retry_stale_steps.add(skey)
+                elif skey in self.succeeded_steps or status_raw == "SUCCEEDED":
+                    self.known_outputs[skey] = payload_raw
+        self._output_cursor = max(self._output_cursor, snap.max_output_event_id)
 
     def observe(
         self,
@@ -877,14 +1142,21 @@ class _HostPr08DbObserver:
         record_commits: bool = True,
     ) -> Pr08DbSnapshot | None:
         with self._lock:
-            snap = audit_pr08_sqlite_db(self._data_dir, full_integrity=False, scratch_dir=self._scratch_dir)
+            snap = audit_pr08_sqlite_db(
+                self._data_dir,
+                full_integrity=False,
+                scratch_dir=self._scratch_dir,
+                require_audit_schema=True,
+                since_transition_id=self._transition_cursor,
+                since_output_id=self._output_cursor,
+            )
             if snap is None:
                 self.tampered = True
                 return None
             if not self._seeded:
                 self._seeded = True
-            self._diff_step_transitions(snap, now_ms)
-            self._diff_outputs(snap)
+            self._replay_transition_events(snap, now_ms)
+            self._replay_output_events(snap)
             if record_commits:
                 for skey, srec in snap.steps.items():
                     if skey[0] in self._cyclic_ids:
@@ -917,14 +1189,14 @@ class _HostPr08DbObserver:
                 statuses = _open_and_query_pr08_db(
                     self._data_dir,
                     self._scratch_dir,
-                    lambda conn: _read_parent_statuses(conn, workflow_id, parent_ids),
+                    lambda conn: _read_parent_statuses(conn, workflow_id, parent_ids, require_audit_schema=True),
                 )
             else:
                 with tempfile.TemporaryDirectory(prefix="pr8-db-parent-") as tmp_dir:
                     statuses = _open_and_query_pr08_db(
                         self._data_dir,
                         Path(tmp_dir),
-                        lambda conn: _read_parent_statuses(conn, workflow_id, parent_ids),
+                        lambda conn: _read_parent_statuses(conn, workflow_id, parent_ids, require_audit_schema=True),
                     )
             if statuses is None:
                 self.tampered = True
@@ -1232,9 +1504,16 @@ class _HostActivityExecutorServer:
 class _HostDriverChannel:
     """Single-connection driver channel controlling `guest_pr08_runner.py` over `driver.sock`."""
 
-    def __init__(self, initial_meta: dict[str, Any], prior_payload_markers: Sequence[str]) -> None:
+    def __init__(
+        self,
+        initial_meta: dict[str, Any],
+        prior_payload_markers: Sequence[str],
+        *,
+        is_phase2: bool = False,
+    ) -> None:
         self._initial_meta = dict(initial_meta)
         self._prior_markers = list(prior_payload_markers)
+        self._is_phase2 = is_phase2
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._io_lock = threading.Lock()
@@ -1263,6 +1542,7 @@ class _HostDriverChannel:
             "protocol": PR08_GUEST_PROTOCOL,
             "meta": self._initial_meta,
             "prior_payload_markers": self._prior_markers,
+            "is_phase2": self._is_phase2,
         }
         try:
             client.sendall((json.dumps(hello, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
@@ -1332,6 +1612,12 @@ class _HostDriverChannel:
             return None
         return reply
 
+    def _record_timeout(self, *, deadline: float, step_cap: float, op_name: str) -> tuple[None, bool]:
+        if time.monotonic() >= deadline:
+            return None, True
+        self.run_error = f"PR-08 guest timed out after {step_cap:.1f}s waiting for {op_name} reply."
+        return None, False
+
     def send(
         self,
         payload: dict[str, Any],
@@ -1345,30 +1631,37 @@ class _HostDriverChannel:
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             return None, True
+        step_cap = min(30.0, rem)
+        cmd_deadline = min(deadline, time.monotonic() + step_cap)
+        op_name = str(payload.get("type", "driver"))
         with self._io_lock:
             req_id = self._next_req_id
             self._next_req_id += 1
             frame = {**payload, "req_id": req_id}
-            step_timeout = min(30.0, max(0.1, rem))
             try:
-                client.settimeout(step_timeout)
-                client.sendall((json.dumps(frame, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
-                raw = _read_bounded_line(client, max_bytes=_MAX_RPC_LINE_BYTES, timeout=step_timeout, buf=self._buf)
+                encoded = (json.dumps(frame, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                send_rem = cmd_deadline - time.monotonic()
+                if send_rem <= 0.0:
+                    raise TimeoutError("Driver send deadline expired.")
+                client.settimeout(send_rem)
+                client.sendall(encoded)
+                recv_rem = cmd_deadline - time.monotonic()
+                if recv_rem <= 0.0:
+                    raise TimeoutError("Driver reply deadline expired.")
+                raw = _read_bounded_line(client, max_bytes=_MAX_RPC_LINE_BYTES, timeout=recv_rem, buf=self._buf)
             except TimeoutError:
-                timed_out = time.monotonic() >= deadline
-                if not timed_out:
-                    self.run_error = (
-                        f"PR-08 guest timed out after {step_timeout:.1f}s waiting for "
-                        f"{payload.get('type', 'driver')} reply."
-                    )
-                return None, timed_out
+                return self._record_timeout(deadline=deadline, step_cap=step_cap, op_name=op_name)
             except (OSError, ValueError) as exc:
                 if isinstance(exc, _LineTooLongError):
                     self.protocol_error = True
                 return None, False
-        if raw is None:
-            return None, False
-        return self._validate_reply(raw, req_id=req_id, expected_type=expected_type), False
+        if time.monotonic() >= cmd_deadline:
+            return self._record_timeout(deadline=deadline, step_cap=step_cap, op_name=op_name)
+        return (
+            (None, False)
+            if raw is None
+            else (self._validate_reply(raw, req_id=req_id, expected_type=expected_type), False)
+        )
 
     def close(self) -> None:
         close_single_uds_server(
@@ -1484,7 +1777,6 @@ class _Pr08PhaseResult:
     done_steps: set[tuple[str, str]] | None = None
     crashed: bool = False
     end_ms: float = 0.0
-    corrupted_at_boundary: int = 0
     peak_payloads: int = 0
     peak_workers: int = 0
     leaked_slots: int = 0
@@ -1552,6 +1844,8 @@ def _phase_failure(
     proto = (driver.protocol_error or exec_srv.protocol_error) and not timed_out and not cancelled
     if timed_out or cancelled:
         err: str | None = None
+    elif session.cleanup_failed:
+        err = f"Failed to confirm removal of container {cname}."
     elif exec_srv.wire_error:
         err = "PR-08 guest violated executor RPC wire protocol."
     elif driver.protocol_error:
@@ -1923,7 +2217,12 @@ def _run_pr08_phase_body(
     bool,
     set[tuple[str, str]],
 ]:
-    observer.seed_from_disk()
+    # Observe constructor/import writes immediately against the pre-boot baseline (never reseed post-ready).
+    observer.observe(
+        now_ms=exec_srv.now_ms(),
+        delivered_succeeded=exec_srv.delivered_snapshot(),
+        prior_succeeded=prior_delivered_succeeded,
+    )
     accepted_cyclic: set[str] = set()
     submitted_non_cyclic: list[str] = []
     sub_peak = 0
@@ -1997,6 +2296,7 @@ def _run_pr08_phase_container(
     prior_delivered_succeeded: frozenset[tuple[str, str]],
     prior_known_outputs: Mapping[tuple[str, str], str] | None,
     prior_payload_markers: Sequence[str],
+    initial_boundary_snap: Pr08DbSnapshot | None = None,
     work_dir: Path,
     data_dir: Path,
     phase_root: Path,
@@ -2030,10 +2330,12 @@ def _run_pr08_phase_container(
         prior_known_outputs=prior_known_outputs,
         scratch_dir=snap_dir,
     )
+    if initial_boundary_snap is not None:
+        observer.seed_from_snapshot(initial_boundary_snap)
     exec_srv = _HostActivityExecutorServer(
         executor, deps_by_wf=deps_by_wf, observer=observer, prior_delivered_succeeded=prior_delivered_succeeded
     )
-    driver = _HostDriverChannel(exec_srv.meta(), prior_payload_markers)
+    driver = _HostDriverChannel(exec_srv.meta(), prior_payload_markers, is_phase2=is_phase2)
     cname = f"proofrig-iso-pr08-{phase_tag}-{secrets.token_hex(6)}"
     endpoints = (
         (_DRIVER_SOCK_NAME, "127.0.0.1", driver.port, None),
@@ -2111,6 +2413,7 @@ def _run_pr08_phase_container(
         if (
             not loop_ok
             or not shutdown_ok
+            or session.cleanup_failed
             or exec_srv.protocol_error
             or driver.protocol_error
             or (not crashed and session.exit_code != 0)
@@ -2124,10 +2427,7 @@ def _run_pr08_phase_container(
             prior_succeeded=prior_delivered_succeeded,
             record_commits=False,
         )
-        if crashed:
-            corrupted_at_boundary = post_snap.corrupted_rows if post_snap is not None else 1
-        else:
-            corrupted_at_boundary = 0
+        if not crashed:
             _record_shutdown_commits(
                 post_snap,
                 observer,
@@ -2145,7 +2445,6 @@ def _run_pr08_phase_container(
             done_steps=done_steps,
             crashed=crashed,
             end_ms=exec_srv.now_ms(),
-            corrupted_at_boundary=corrupted_at_boundary,
             peak_payloads=peak_payloads,
             peak_workers=peak_workers,
             leaked_slots=max_leaked,
@@ -2629,7 +2928,7 @@ def _run_pr08_schedule_isolated(
         "tampered": p1.tampered,
         "impl_name": p1.implementation,
     }
-    corrupted, lost_transitions = p1.corrupted_at_boundary, 0
+    corrupted, lost_transitions = 0, 0
     p1_surviving: dict[tuple[str, str], str] = {}
     crash_log_ids: set[int] = set()
     containers: tuple[str, ...] = (p1.container_name,)
@@ -2638,7 +2937,7 @@ def _run_pr08_schedule_isolated(
     if schedule.is_crash_restart and not p1.crashed:
         lost_transitions += max(1, schedule.crash_after_phase1_completed_steps - len(p1.done_steps or ()))
     elif schedule.is_crash_restart:
-        b_snap = audit_pr08_sqlite_db(data_dir)
+        b_snap = audit_pr08_sqlite_db(data_dir, require_audit_schema=True)
         if b_snap is None:
             return _Pr08ScheduleOutcome(
                 schedule_name=schedule.name,
@@ -2672,6 +2971,7 @@ def _run_pr08_schedule_isolated(
             prior_delivered_succeeded=frozenset(p1_surviving),
             prior_known_outputs=p1.known_outputs,
             prior_payload_markers=payload_markers,
+            initial_boundary_snap=b_snap,
             work_dir=work_dir,
             data_dir=data_dir,
             phase_root=phase_root,
@@ -2700,7 +3000,7 @@ def _run_pr08_schedule_isolated(
             )
         _merge_phase2_into_state(state, p2)
 
-    final_snap = audit_pr08_sqlite_db(data_dir)
+    final_snap = audit_pr08_sqlite_db(data_dir, require_audit_schema=True)
     if final_snap is None or state["tampered"]:
         return _Pr08ScheduleOutcome(
             schedule_name=schedule.name,
@@ -2759,6 +3059,8 @@ def _finalize_pr08_fix_result(
 ) -> SandboxGradeResult:
     stderr_tail, stderr_truncated = _merge_named_stderr_tails([(o.stderr_tail, o.stderr_truncated) for o in outcomes])
     cleanup_failed = any(o.cleanup_failed for o in outcomes)
+    failed_containers = [c for o in outcomes if o.cleanup_failed for c in o.containers if c]
+    cleanup_target = ", ".join(failed_containers) if failed_containers else group_name
     last = outcomes[-1]
 
     if last.cancelled or last.timed_out or last.error is not None or last.image_missing or last.telemetry is None:
@@ -2768,14 +3070,14 @@ def _finalize_pr08_fix_result(
             msg = f"Sandbox execution exceeded {timeout_sec:.1f}s timeout."
         else:
             msg = last.error or f"PR-08 guest failed on image {image}."
-        if cleanup_failed:
-            msg += f" Failed to confirm removal of container {group_name}."
+        if cleanup_failed and cleanup_target not in msg:
+            msg += f" Failed to confirm removal of container {cleanup_target}."
         return SandboxGradeResult(
             scenario="pr08",
             submission_kind="fix",
             runtime=runtime_name,
             image=image,
-            container_name=group_name,
+            container_name=cleanup_target if cleanup_failed else group_name,
             ok=False,
             passed=False,
             timed_out=last.timed_out,
@@ -2833,13 +3135,13 @@ def _finalize_pr08_fix_result(
         passed=passed,
         report_body=report,
     )
-    err = f"Failed to confirm removal of container {group_name}." if cleanup_failed else None
+    err = f"Failed to confirm removal of container {cleanup_target}." if cleanup_failed else None
     return SandboxGradeResult(
         scenario="pr08",
         submission_kind="fix",
         runtime=runtime_name,
         image=image,
-        container_name=group_name,
+        container_name=cleanup_target if cleanup_failed else group_name,
         ok=ok,
         passed=passed,
         timed_out=False,

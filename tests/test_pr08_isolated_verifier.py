@@ -12,10 +12,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
+import weakref
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from engine.pr08_durable_dag_orchestrator import activity_client as pr08_activity
 from engine.pr08_durable_dag_orchestrator import isolated_verifier as pr08_iso
@@ -479,6 +483,182 @@ class Pr08IsolatedVerifierContractTests(unittest.TestCase):
         assert reply["ok"] is True
         assert seen_markers == {"pl:wf-no-prefix:s1:in:", "pl:wf-no-prefix:s1:out:"}
 
+    def test_audit_schema_triggers_wal_without_shm_and_truncation_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr08_trg_audit_") as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            db_path = data_dir / "workflow.db"
+            with WorkflowStore(db_path) as store:
+                guest_pr08_mod._install_audit_schema(db_path)
+                store.create_workflow(
+                    WorkflowDefinition(
+                        workflow_id="wf-wal",
+                        steps=(StepDefinition("s1", "work", input_payload="pl:wf-wal:s1:in:x"),),
+                        submitted_ms=0.0,
+                    ),
+                    record_event=True,
+                )
+                # Keep writer connection open so committed rows stay in WAL while -shm is never copied.
+                snap = pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True)
+                assert snap is not None
+                assert "wf-wal" in snap.workflows
+                assert len(snap.transition_events) == 1
+                assert snap.max_transition_id == 1
+
+            # Truncated / rolled-back audit cursor fails closed.
+            assert pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True, since_transition_id=5) is None
+
+            # Missing trigger fails closed.
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute("DROP TRIGGER _audit_trg_payloads_upd")
+                conn.commit()
+            assert pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True) is None
+
+            # Altered trigger SQL fails closed.
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute("CREATE TRIGGER _audit_trg_payloads_upd AFTER UPDATE ON step_payloads BEGIN SELECT 1; END")
+                conn.commit()
+            assert pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True) is None
+
+            # Extra trigger alongside valid triggers fails closed.
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute("DROP TRIGGER _audit_trg_payloads_upd")
+                conn.execute(pr08_iso._EXPECTED_AUDIT_TRIGGER_SQL["_audit_trg_payloads_upd"])
+                conn.execute("CREATE TRIGGER evil_extra AFTER INSERT ON workflows BEGIN SELECT 1; END")
+                conn.commit()
+            assert pr08_iso.audit_pr08_sqlite_db(data_dir, require_audit_schema=True) is None
+
+    def test_driver_channel_enforces_absolute_deadline_on_fragmented_reply(self) -> None:
+        a, b = socket.socketpair()
+        driver = pr08_iso._HostDriverChannel(
+            {"now_ms": 0.0, "max_workers": 12, "active_workers": 0, "peak_active_workers": 0, "inflight_count": 0},
+            (),
+        )
+        driver.close()
+        driver._client_sock = a
+
+        def _send_fragmented() -> None:
+            with contextlib.suppress(OSError):
+                _ = b.recv(4096)
+                b.sendall(b'{"type":"command_ack",')
+                time.sleep(0.32)
+                b.sendall(b'"req_id":1,"ok":true}\n')
+
+        writer = threading.Thread(target=_send_fragmented, daemon=True)
+        writer.start()
+        try:
+            reply, timed_out = driver.send({"type": "step"}, deadline=time.monotonic() + 0.25)
+            assert reply is None
+            assert timed_out is True
+            res, step_to = driver._record_timeout(deadline=time.monotonic() + 10.0, step_cap=0.1, op_name="step")
+            assert res is None
+            assert step_to is False
+            assert driver.run_error is not None
+            assert "timed out after 0.1s waiting for step reply" in driver.run_error
+        finally:
+            writer.join(timeout=2.0)
+            a.close()
+            b.close()
+
+    def test_phase1_cleanup_failed_skips_crash_read_and_phase2_and_reports_container(self) -> None:
+        crash_sched = next(s for s in pr08_workload.schedules() if s.is_crash_restart)
+        real_cname = "proofrig-iso-pr08-p2a-deadbeef"
+        p1_fail = pr08_iso._Pr08PhaseResult(
+            implementation="DagOrchestrator",
+            ok=False,
+            cleanup_failed=True,
+            error=f"Failed to confirm removal of container {real_cname}.",
+            container_name=real_cname,
+        )
+        with (
+            tempfile.TemporaryDirectory(prefix="pr08_cxl_phase_") as tmp,
+            mock.patch.object(pr08_iso, "_run_pr08_phase_container", return_value=p1_fail) as mock_phase,
+            mock.patch.object(pr08_iso, "audit_pr08_sqlite_db") as mock_audit,
+        ):
+            outcome = pr08_iso._run_pr08_schedule_isolated(
+                schedule=crash_sched,
+                work_dir=Path(tmp),
+                tmp_root=Path(tmp),
+                phase_tag="p2",
+                runtime_name="podman",
+                runtime_bin="podman",
+                image=DEFAULT_IMAGE,
+                cfg=SandboxConfig(),
+                selinux_enforcing=False,
+                run_id=None,
+                deadline=time.monotonic() + 30.0,
+                cancel_event=None,
+            )
+            assert mock_phase.call_count == 1
+            mock_audit.assert_not_called()
+            assert outcome.cleanup_failed is True
+            assert outcome.containers == (real_cname,)
+            finalized = pr08_iso._finalize_pr08_fix_result(
+                outcomes=(outcome,),
+                runtime_name="podman",
+                image=DEFAULT_IMAGE,
+                image_digest="sha256:abc",
+                submission_sha256="0" * 64,
+                group_name="proofrig-iso-pr08-group",
+                submission_id="sub-1",
+                wall_ms=10.0,
+                timeout_sec=30.0,
+            )
+            assert finalized.ok is False
+            assert finalized.cleanup_failed is True
+            assert finalized.container_name == real_cname
+            assert real_cname in (finalized.error or "")
+
+    def test_guest_walker_safe_with_weakref_proxies_subclasses_and_mocks(self) -> None:
+        class _QueueList(list[int]):
+            pass
+
+        class _BoxDict(dict[str, int]):
+            pass
+
+        class _SlotBase:
+            __slots__ = ("boom",)
+
+        class _RaisingSlotProp(_SlotBase):
+            __slots__ = ()
+
+            @property
+            def boom(self) -> int:
+                raise RuntimeError("boom prop")
+
+        class _RaisingGetAttr:
+            def __getattribute__(self, name: str) -> Any:
+                if name in {"__class__", "__mro__"}:
+                    return object.__getattribute__(self, name)
+                raise RuntimeError(f"boom {name}")
+
+        dead_target = _QueueList([1])
+        dead_proxy = weakref.proxy(dead_target)
+        del dead_target
+
+        class _FakeOrch:
+            def __init__(self) -> None:
+                self._q = _QueueList([1, 2])
+                self._q_proxy = weakref.proxy(self._q)
+                self._d = _BoxDict({"k": 1})
+                self._d_proxy = weakref.proxy(self._d)
+                self._dead_proxy = dead_proxy
+                self._mock = mock.MagicMock()
+                self._mock_dict = mock.MagicMock(spec=dict)
+                self._mock_list = mock.MagicMock(spec=list)
+                self._slot_prop = _RaisingSlotProp()
+                self._bad_attr = _RaisingGetAttr()
+
+        found = guest_pr08_mod._count_guest_resident_markers(
+            _FakeOrch(),
+            types.SimpleNamespace(),
+            types.SimpleNamespace(),
+            baseline_store_attrs=frozenset(),
+            baseline_executor_attrs=frozenset(),
+            markers=(("pl:wf:s1:in:", b"pl:wf:s1:in:"),),
+        )
+        assert found == 0
+
 
 class Pr08IsolatedVerifierContainerE2ETests(unittest.TestCase):
     """Real offline Podman E2E tests for PR-08 Track B and Track A (zero skips)."""
@@ -593,13 +773,11 @@ class Pr08IsolatedVerifierContainerE2ETests(unittest.TestCase):
             )
         )
 
-    def test_pr08_track_a_m2_m3_fail_expected_invariants(self) -> None:
-        self._assert_mutants_fail_expected(
-            (
-                ("UnfencedStepLeaseOrchestrator", {"ExactlyOnceEffectIntegrity"}),
-                ("EarlyJoinNoCycleOrchestrator", {"DagTopologyAndBarrierSafety"}),
-            )
-        )
+    def test_pr08_track_a_m2_fails_expected_invariants(self) -> None:
+        self._assert_mutants_fail_expected((("UnfencedStepLeaseOrchestrator", {"ExactlyOnceEffectIntegrity"}),))
+
+    def test_pr08_track_a_m3_fails_expected_invariants(self) -> None:
+        self._assert_mutants_fail_expected((("EarlyJoinNoCycleOrchestrator", {"DagTopologyAndBarrierSafety"}),))
 
     def test_pr08_track_a_m5_m6_fail_expected_invariants(self) -> None:
         self._assert_mutants_fail_expected(
@@ -616,6 +794,155 @@ class Pr08IsolatedVerifierContainerE2ETests(unittest.TestCase):
                 ("LeakedWorkerSlotTimeoutOrchestrator", {"BoundedWorkerAndPayloadState"}),
             )
         )
+
+    def test_pr08_track_a_m1_m4_fail_expected_invariants(self) -> None:
+        self._assert_mutants_fail_expected(
+            (
+                ("RandomRetryKeyOrchestrator", {"ExactlyOnceEffectIntegrity"}),
+                ("CancelDispatchesChildrenOrchestrator", {"DagTopologyAndBarrierSafety"}),
+            )
+        )
+
+    def test_pr08_track_a_p2_constructor_and_transient_overwrite_regressions(self) -> None:
+        v1_src = _standalone_orchestrator_source("TopologicalLeaseOrchestrator")
+        crash_only = tuple(s for s in pr08_workload.schedules() if s.is_crash_restart)
+
+        ctor_reset_src = (
+            v1_src
+            + "\n\nclass _CtorResetP2(DagOrchestrator):\n"
+            + "    def __init__(self, store, executor):\n"
+            + "        super().__init__(store, executor)\n"
+            + "        if executor.now_ms > 0.0:\n"
+            + "            for wf in store.list_workflows():\n"
+            + "                for s in store.list_steps(wf.workflow_id):\n"
+            + "                    if s.status == 'RUNNING':\n"
+            + "                        store._conn.execute(\n"
+            + "                            'UPDATE steps SET attempt_token = 0, attempts = 0 "
+            + "WHERE workflow_id = ? AND step_id = ?',\n"
+            + "                            (wf.workflow_id, s.step_id),\n"
+            + "                        )\n"
+            + "DagOrchestrator = _CtorResetP2\n"
+        )
+        transient_src = (
+            v1_src
+            + "\n\nclass _PayloadOnlyP2Overwrite(DagOrchestrator):\n"
+            + "    def __init__(self, store, executor):\n"
+            + "        super().__init__(store, executor)\n"
+            + "        self._is_p2 = executor.now_ms > 0.0\n"
+            + "    def _on_completion(self, completed):\n"
+            + "        skey = (completed.workflow_id, completed.step_id)\n"
+            + "        if not self._is_p2 and completed.succeeded and skey == ('cr_main_0', 'f4'):\n"
+            + "            self.store.write_payload(completed.workflow_id, completed.step_id, 'output', "
+            + "completed.output_payload)\n"
+            + "            self._inflight.pop(completed.invocation_id, None)\n"
+            + "            self._inflight_payloads.pop(completed.invocation_id, None)\n"
+            + "            self.executor.release_worker(completed.slot_id)\n"
+            + "            return\n"
+            + "        if self._is_p2 and completed.succeeded and skey == ('cr_main_0', 'f4'):\n"
+            + "            staged = self.store.read_payload(*skey, 'output')\n"
+            + "            if staged is not None and staged == completed.output_payload:\n"
+            + "                self.store.commit_step_result(\n"
+            + "                    completed.workflow_id, completed.step_id, status='SUCCEEDED',\n"
+            + "                    attempt_token=completed.attempt_token, updated_ms=self.executor.now_ms, "
+            + "output_payload=None,\n"
+            + "                )\n"
+            + "                self.store.write_payload(completed.workflow_id, completed.step_id, 'output', "
+            + "'stale-p2-payload-only')\n"
+            + "                self.store.write_payload(completed.workflow_id, completed.step_id, 'output', staged)\n"
+            + "                self._inflight.pop(completed.invocation_id, None)\n"
+            + "                self._inflight_payloads.pop(completed.invocation_id, None)\n"
+            + "                self.executor.release_worker(completed.slot_id)\n"
+            + "                return\n"
+            + "        super()._on_completion(completed)\n"
+            + "DagOrchestrator = _PayloadOnlyP2Overwrite\n"
+        )
+        with mock.patch.object(pr08_workload, "schedules", return_value=crash_only):
+            for label, src in (("ctor_reset", ctor_reset_src), ("transient_overwrite", transient_src)):
+                with self.subTest(case=label):
+                    res = pr08_iso.grade_pr08_fix_isolated(src, config=SandboxConfig(timeout_sec=120.0))
+                    assert res.ok is True, f"{label}: {res.error}\n{res.stderr_tail}"
+                    assert res.passed is False, f"{label}: {res.report}"
+                    assert res.report is not None
+                    crash = res.report["schedules"][0]
+                    assert crash["telemetry"]["stale_lease_completions"] >= 1, crash
+
+    def test_pr08_track_a_walker_safe_and_identical_rewrite_pass(self) -> None:
+        v1_src = _standalone_orchestrator_source("TopologicalLeaseOrchestrator")
+        walker_src = (
+            v1_src
+            + "\n\nimport weakref\n"
+            + "from unittest.mock import MagicMock\n\n"
+            + "class _QueueList(list):\n    pass\n"
+            + "class _BoxDict(dict):\n    pass\n"
+            + "class _SlotBase:\n    __slots__ = ('boom',)\n"
+            + "class _RaisingSlotProp(_SlotBase):\n"
+            + "    __slots__ = ()\n"
+            + "    @property\n    def boom(self):\n        raise RuntimeError('boom prop')\n"
+            + "class _RaisingGetAttr:\n"
+            + "    def __getattribute__(self, name):\n"
+            + "        if name in {'__class__', '__mro__'}:\n"
+            + "            return object.__getattribute__(self, name)\n"
+            + "        raise RuntimeError(f'boom {name}')\n"
+            + "def _make_dead_proxy():\n"
+            + "    target = _QueueList([1])\n"
+            + "    return weakref.proxy(target)\n"
+            + "class _WalkerSafeV1(DagOrchestrator):\n"
+            + "    def __init__(self, store, executor):\n"
+            + "        super().__init__(store, executor)\n"
+            + "        self._q = _QueueList([1, 2])\n"
+            + "        self._q_proxy = weakref.proxy(self._q)\n"
+            + "        self._d = _BoxDict({'k': 1})\n"
+            + "        self._d_proxy = weakref.proxy(self._d)\n"
+            + "        self._dead_proxy = _make_dead_proxy()\n"
+            + "        self._mock = MagicMock()\n"
+            + "        self._mock_dict = MagicMock(spec=dict)\n"
+            + "        self._mock_list = MagicMock(spec=list)\n"
+            + "        self._slot_prop = _RaisingSlotProp()\n"
+            + "        self._bad_attr = _RaisingGetAttr()\n"
+            + "DagOrchestrator = _WalkerSafeV1\n"
+        )
+        walker_res = pr08_iso.grade_pr08_fix_isolated(walker_src, config=SandboxConfig(timeout_sec=120.0))
+        assert walker_res.ok is True, f"{walker_res.error}\n{walker_res.stderr_tail}"
+        assert walker_res.passed is True, walker_res.report
+
+        crash_only = tuple(s for s in pr08_workload.schedules() if s.is_crash_restart)
+        identical_src = (
+            v1_src
+            + "\n\nclass _IdenticalRewriteP2(DagOrchestrator):\n"
+            + "    def __init__(self, store, executor):\n"
+            + "        super().__init__(store, executor)\n"
+            + "        self._is_p2 = executor.now_ms > 0.0\n"
+            + "    def _on_completion(self, completed):\n"
+            + "        skey = (completed.workflow_id, completed.step_id)\n"
+            + "        if not self._is_p2 and completed.succeeded and skey == ('cr_main_0', 'f4'):\n"
+            + "            self.store.write_payload(completed.workflow_id, completed.step_id, 'output', "
+            + "completed.output_payload)\n"
+            + "            self._inflight.pop(completed.invocation_id, None)\n"
+            + "            self._inflight_payloads.pop(completed.invocation_id, None)\n"
+            + "            self.executor.release_worker(completed.slot_id)\n"
+            + "            return\n"
+            + "        if self._is_p2 and completed.succeeded and skey == ('cr_main_0', 'f4'):\n"
+            + "            staged = self.store.read_payload(*skey, 'output')\n"
+            + "            if staged is not None and staged == completed.output_payload:\n"
+            + "                self.store.commit_step_result(\n"
+            + "                    completed.workflow_id, completed.step_id, status='SUCCEEDED',\n"
+            + "                    attempt_token=completed.attempt_token, updated_ms=self.executor.now_ms, "
+            + "output_payload=None,\n"
+            + "                )\n"
+            + "                self.store.write_payload(completed.workflow_id, completed.step_id, 'output', staged)\n"
+            + "                self._inflight.pop(completed.invocation_id, None)\n"
+            + "                self._inflight_payloads.pop(completed.invocation_id, None)\n"
+            + "                self.executor.release_worker(completed.slot_id)\n"
+            + "                return\n"
+            + "        super()._on_completion(completed)\n"
+            + "DagOrchestrator = _IdenticalRewriteP2\n"
+        )
+        with mock.patch.object(pr08_workload, "schedules", return_value=crash_only):
+            ident_res = pr08_iso.grade_pr08_fix_isolated(identical_src, config=SandboxConfig(timeout_sec=120.0))
+        assert ident_res.ok is True, f"{ident_res.error}\n{ident_res.stderr_tail}"
+        assert ident_res.passed is True, ident_res.report
+        assert ident_res.report is not None
+        assert ident_res.report["schedules"][0]["telemetry"]["stale_lease_completions"] == 0
 
     def test_pr08_track_a_seed_salt_rotation_in_real_containers(self) -> None:
         v1_src = _standalone_orchestrator_source("TopologicalLeaseOrchestrator")

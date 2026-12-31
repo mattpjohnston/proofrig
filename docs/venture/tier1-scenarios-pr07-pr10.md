@@ -119,7 +119,7 @@ Counter scopes keep failure modes disjoint. `total_global_limit_overrun` counts 
 
 ## 3. PR-08 durable DAG workflow orchestrator
 
-Core engine, calibration matrix, seed rotation, and zero-leakage starter are implemented in `engine/pr08_durable_dag_orchestrator/`, with `isolated_verifier.py`, `guest_pr08_runner.py`, and `pack_provider.py` pending in the follow-up PR.
+Core engine, calibration matrix, seed rotation, zero-leakage starter, out-of-container verifier (`isolated_verifier.py`), guest runner (`engine/sandbox/guest_pr08_runner.py`), and private pack provider (`pack_provider.py`) are implemented in `engine/pr08_durable_dag_orchestrator/` and `engine/sandbox/`.
 
 **Selection classification.** Independently selected, non-failure-filtered. This specification freezes requirements from standard DAG worker design before any coding-agent run, matching `PR-05`. Once implemented and calibrated, do not alter schedules, thresholds, or mutants based on agent pass rates.
 

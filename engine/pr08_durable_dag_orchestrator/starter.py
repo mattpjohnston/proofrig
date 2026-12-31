@@ -320,10 +320,9 @@ def verify_zero_leakage(dest: Path) -> None:
             for token in FORBIDDEN_LEAKAGE_TOKENS:
                 if token.encode("utf-8") in raw:
                     raise AssertionError(f"Starter leakage guard found {token!r} in {rel}")
-            if entry.suffix == ".py":
-                if _has_forbidden_python_import(raw.decode("utf-8"), rel):
-                    raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
-            elif _FORBIDDEN_IMPORT_RE.search(re.sub(rb"\\\r?\n", b" ", raw)):
+            if entry.suffix == ".py" and _has_forbidden_python_import(raw.decode("utf-8"), rel):
+                raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
+            if _FORBIDDEN_IMPORT_RE.search(re.sub(rb"\\\r?\n", b" ", raw)):
                 raise AssertionError(f"Starter leakage guard found forbidden engine import in {rel}")
     if present != EXPECTED_STARTER_FILES:
         missing = sorted(EXPECTED_STARTER_FILES - present)

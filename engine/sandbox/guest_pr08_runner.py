@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import socket
+import sqlite3
 import sys
 import threading
 import traceback
@@ -274,24 +275,41 @@ def _scan_mod_globals(mod_name: str, seen_types: set[type], seen_mods: set[str])
     return roots
 
 
+_BUILTIN_SEQ_ITERS: tuple[tuple[type[Any], Any], ...] = (
+    (list, list.__iter__),
+    (set, set.__iter__),
+    (frozenset, frozenset.__iter__),
+    (tuple, tuple.__iter__),
+    (deque, deque.__iter__),
+)
+
+
+def _expand_builtin(obj: object, obj_type: type, queue: deque[object]) -> bool:
+    if issubclass(obj_type, dict) and isinstance(obj, dict):
+        queue.extend(dict.keys(obj))
+        queue.extend(dict.values(obj))
+        return True
+    for base, iter_fn in _BUILTIN_SEQ_ITERS:
+        if issubclass(obj_type, base) and isinstance(obj, base):
+            queue.extend(iter_fn(obj))
+            return True
+    return False
+
+
 def _expand_container(obj: object, queue: deque[object]) -> None:
-    if isinstance(obj, functools.partial):
+    obj_type = type(obj)
+    if issubclass(obj_type, functools.partial) and isinstance(obj, functools.partial):
         queue.append(obj.func)
         queue.extend(obj.args)
         if obj.keywords:
             queue.extend(obj.keywords.values())
-    elif isinstance(obj, types.MethodType):
+    elif issubclass(obj_type, types.MethodType) and isinstance(obj, types.MethodType):
         queue.append(obj.__self__)
         queue.append(obj.__func__)
-    elif isinstance(obj, dict):
-        queue.extend(dict.keys(obj))
-        queue.extend(dict.values(obj))
-    elif isinstance(obj, (list, tuple, set, frozenset, deque)):
-        queue.extend(obj)
-    else:
+    elif not _expand_builtin(obj, obj_type, queue):
         mock_mod = sys.modules.get("unittest.mock")
         mock_base = getattr(mock_mod, "NonCallableMock", None) if mock_mod is not None else None
-        if not (isinstance(mock_base, type) and issubclass(type(obj), mock_base)):
+        if not (isinstance(mock_base, type) and issubclass(obj_type, mock_base)):
             with contextlib.suppress(Exception):
                 if isinstance(obj, Mapping):
                     queue.extend(obj.keys())
@@ -675,6 +693,124 @@ def _open_uds_socket(sock_path: Path, *, tag: str) -> socket.socket:
     return sock
 
 
+_AUDIT_SCHEMA_SQL = """
+CREATE TABLE _audit_step_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    old_status TEXT,
+    new_status TEXT NOT NULL,
+    old_token INTEGER,
+    new_token INTEGER NOT NULL,
+    old_expires REAL,
+    new_expires REAL,
+    old_ready REAL,
+    new_ready REAL NOT NULL,
+    old_updated REAL,
+    new_updated REAL NOT NULL
+);
+CREATE TRIGGER _audit_trg_steps_upd
+AFTER UPDATE ON steps
+BEGIN
+    INSERT INTO _audit_step_transitions (
+        op, workflow_id, step_id, old_status, new_status,
+        old_token, new_token, old_expires, new_expires,
+        old_ready, new_ready, old_updated, new_updated
+    ) VALUES (
+        'UPD', NEW.workflow_id, NEW.step_id, OLD.status, NEW.status,
+        OLD.attempt_token, NEW.attempt_token, OLD.lease_expires_ms, NEW.lease_expires_ms,
+        OLD.next_ready_ms, NEW.next_ready_ms, OLD.updated_ms, NEW.updated_ms
+    );
+END;
+CREATE TRIGGER _audit_trg_steps_ins
+AFTER INSERT ON steps
+BEGIN
+    INSERT INTO _audit_step_transitions (
+        op, workflow_id, step_id, old_status, new_status,
+        old_token, new_token, old_expires, new_expires,
+        old_ready, new_ready, old_updated, new_updated
+    ) VALUES (
+        'INS', NEW.workflow_id, NEW.step_id, NULL, NEW.status,
+        NULL, NEW.attempt_token, NULL, NEW.lease_expires_ms,
+        NULL, NEW.next_ready_ms, NULL, NEW.updated_ms
+    );
+END;
+CREATE TABLE _audit_output_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    step_status TEXT,
+    payload_text TEXT
+);
+CREATE TRIGGER _audit_trg_steps_ins_out
+AFTER INSERT ON steps
+WHEN NEW.status = 'SUCCEEDED'
+BEGIN
+    INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+    VALUES (
+        NEW.workflow_id,
+        NEW.step_id,
+        'STEP_SUCCEEDED',
+        NEW.status,
+        (SELECT payload_text FROM step_payloads
+         WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output')
+    );
+END;
+CREATE TRIGGER _audit_trg_steps_upd_out
+AFTER UPDATE ON steps
+WHEN NEW.status = 'SUCCEEDED'
+BEGIN
+    INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+    VALUES (
+        NEW.workflow_id,
+        NEW.step_id,
+        'STEP_SUCCEEDED',
+        NEW.status,
+        (SELECT payload_text FROM step_payloads
+         WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id AND kind = 'output')
+    );
+END;
+CREATE TRIGGER _audit_trg_payloads_ins
+AFTER INSERT ON step_payloads
+WHEN NEW.kind = 'output'
+BEGIN
+    INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+    VALUES (
+        NEW.workflow_id,
+        NEW.step_id,
+        'PAYLOAD',
+        (SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id),
+        NEW.payload_text
+    );
+END;
+CREATE TRIGGER _audit_trg_payloads_upd
+AFTER UPDATE ON step_payloads
+WHEN NEW.kind = 'output'
+BEGIN
+    INSERT INTO _audit_output_events (workflow_id, step_id, event_kind, step_status, payload_text)
+    VALUES (
+        NEW.workflow_id,
+        NEW.step_id,
+        'PAYLOAD',
+        (SELECT status FROM steps WHERE workflow_id = NEW.workflow_id AND step_id = NEW.step_id),
+        NEW.payload_text
+    );
+END;
+"""
+
+
+def _install_audit_schema(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.executescript(_AUDIT_SCHEMA_SQL)
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
+
+
 def _run_orchestrator_session(
     args: argparse.Namespace,
     exec_rpc: _GuestExecutorRpc,
@@ -683,6 +819,7 @@ def _run_orchestrator_session(
     *,
     initial_meta: dict[str, Any],
     initial_markers: list[Any],
+    is_phase2: bool = False,
 ) -> int:
     work_str = str(args.work_dir)
     if work_str not in sys.path:
@@ -693,7 +830,10 @@ def _run_orchestrator_session(
     marker_set: set[str] = {m for m in initial_markers if isinstance(m, str) and m.startswith("pl:")}
     remote_exec_cls = _build_remote_executor_class(activity_mod)
     remote_executor = remote_exec_cls(exec_rpc, initial_meta)
-    store = store_mod.WorkflowStore(args.data_dir / "workflow.db")
+    db_path = args.data_dir / "workflow.db"
+    store = store_mod.WorkflowStore(db_path)
+    if not is_phase2:
+        _install_audit_schema(db_path)
     baseline_store_attrs = frozenset(vars(store))
     baseline_executor_attrs = frozenset(vars(remote_executor))
 
@@ -798,6 +938,9 @@ def main(argv: list[str] | None = None) -> int:
         raw_markers = start_frame.get("prior_payload_markers", [])
         if not isinstance(raw_markers, list):
             raise ValueError("Invalid prior_payload_markers in host start frame.")
+        raw_is_phase2 = start_frame.get("is_phase2", False)
+        if not isinstance(raw_is_phase2, bool):
+            raise ValueError("Invalid is_phase2 in host start frame.")
         return _run_orchestrator_session(
             args,
             exec_rpc,
@@ -805,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             drv_buf,
             initial_meta=start_frame["meta"],
             initial_markers=raw_markers,
+            is_phase2=raw_is_phase2,
         )
     except Exception as exc:
         sys.stderr.write(traceback.format_exc(limit=8) + "\n")

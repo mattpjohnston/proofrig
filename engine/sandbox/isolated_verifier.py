@@ -1602,8 +1602,11 @@ def _read_bounded_line(
 ) -> bytes | None:
     """Read one newline-delimited frame from `sock` without buffering more than `max_bytes` bytes."""
     state = buf if buf is not None else bytearray()
+    read_deadline: float | None = None
     if timeout is not None:
-        sock.settimeout(timeout)
+        if timeout <= 0.0:
+            raise TimeoutError("Read timeout expired before recv.")
+        read_deadline = time.monotonic() + timeout
     while True:
         nl_idx = state.find(b"\n")
         if nl_idx != -1:
@@ -1616,6 +1619,11 @@ def _read_bounded_line(
         if len(state) >= max_bytes:
             state.clear()
             raise _LineTooLongError(f"Line exceeded {max_bytes} byte limit.")
+        if read_deadline is not None:
+            rem = read_deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("Read deadline expired before recv.")
+            sock.settimeout(rem)
         to_read = min(8192, max_bytes - len(state) + 1)
         chunk = sock.recv(to_read)
         if not chunk:

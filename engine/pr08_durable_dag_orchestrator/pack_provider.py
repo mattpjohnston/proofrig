@@ -76,7 +76,8 @@ while keeping `workflow_store.py` and `activity_client.py` contracts intact.
 6. **Immutable starter tests:** Pass `python3 -m unittest discover -s tests -v`.
    Do not modify or add files under `tests/` (place any extra local tests outside
    `tests/`, for example under `extra_tests/`), and do not modify `workflow_store.py`
-   or `activity_client.py`.
+   or `activity_client.py`. Keep only `workflow.db` and its SQLite sidecars inside
+   the database directory, with no custom triggers or views.
 """
 
 _TRACK_B_CONTRACT = """\

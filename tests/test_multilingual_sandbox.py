@@ -321,12 +321,16 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             )
 
             (ws / "escape_link").symlink_to("/etc/passwd")
-            _expect_validation_error(
-                lambda: run_suite_in_offline_oci(
-                    MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",)), ws
-                ),
-                "symlink inside workspace_dir",
-            )
+            with (
+                mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                mock.patch.object(ml, "resolve_image_digest", return_value=None),
+            ):
+                _expect_validation_error(
+                    lambda: run_suite_in_offline_oci(
+                        MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",)), ws
+                    ),
+                    "symlink inside workspace_dir",
+                )
 
     def test_build_container_args_hardening_selinux_writable_and_host_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-ml-args-") as tmp:

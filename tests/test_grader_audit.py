@@ -435,7 +435,10 @@ class GraderAuditContractTests(unittest.TestCase):
             assert seen_seed_configs == [rot_provider.derive_seed_config("forward-salt")]
 
         # 2. Planted zero-leakage failure marks label_free=True and zero_leakage_verified=False.
-        with mock.patch.object(starter_mod, "verify_zero_leakage", side_effect=AssertionError("leaked answer")):
+        with (
+            mock.patch.object(starter_mod, "export_starter_repo", return_value=None),
+            mock.patch.object(starter_mod, "verify_zero_leakage", side_effect=AssertionError("leaked answer")),
+        ):
             leak_receipt = audit_scenarios(["pr02"])
         leak_item = leak_receipt["scenarios"][0]
         assert (leak_receipt["verdict"], leak_receipt["cli_exit_code"]) == ("FAIL", 1)
@@ -454,6 +457,7 @@ class GraderAuditContractTests(unittest.TestCase):
         orig_grade_spec = grader_mod.grade_spec_across_mutants
         with (
             mock.patch.object(grader_mod, "run_matrix", return_value=pr02_matrix),
+            mock.patch.object(grader_mod, "grade", return_value=pr02_reports),
             mock.patch.object(
                 grader_mod,
                 "grade_spec_across_mutants",

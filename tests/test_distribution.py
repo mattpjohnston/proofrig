@@ -73,6 +73,7 @@ def _verify_archive_contents(wheel_path: Path, sdist_path: Path, version: str) -
         assert "engine/cli.py" in wheel_names
         assert "engine/sandbox/runtime.py" in wheel_names
         assert "engine/pr01_checkout/starter.py" in wheel_names
+        assert f"proofrig-{version}.dist-info/licenses/LICENSE" in wheel_names
         for name in wheel_names:
             assert not name.startswith(_FORBIDDEN_ARCHIVE_PREFIXES), f"Unexpected wheel path: {name}"
             assert not _PRIVATE_SCENARIO_ARCHIVE_RE.match(name), f"Private scenario leaked into wheel: {name}"
@@ -84,6 +85,7 @@ def _verify_archive_contents(wheel_path: Path, sdist_path: Path, version: str) -
         sdist_names = tf.getnames()
         assert f"proofrig-{version}/pyproject.toml" in sdist_names
         assert f"proofrig-{version}/README.md" in sdist_names
+        assert f"proofrig-{version}/LICENSE" in sdist_names
         assert f"proofrig-{version}/engine/cli.py" in sdist_names
         for name in sdist_names:
             rel = name.split("/", 1)[1] if "/" in name else ""
@@ -132,6 +134,7 @@ class DistributionContractTests(unittest.TestCase):
             stage_src.mkdir()
             shutil.copyfile(REPO_ROOT / "pyproject.toml", stage_src / "pyproject.toml")
             shutil.copyfile(REPO_ROOT / "README.md", stage_src / "README.md")
+            shutil.copyfile(REPO_ROOT / "LICENSE", stage_src / "LICENSE")
             shutil.copytree(
                 REPO_ROOT / "engine",
                 stage_src / "engine",

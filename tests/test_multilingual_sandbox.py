@@ -1177,6 +1177,80 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 spoofed_catatonit.runner_fault_kind,
             ) == (True, False, "FAIL", 1, None)
 
+    def test_go_parser_handles_testmain_skip_ok_log_lines_and_stderr_no_tests(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-go-edges-") as tmp:
+            ws = Path(tmp)
+            go_cfg = MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v"))
+
+            def _run_case(capture: _ContainerRunCapture) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(go_cfg, ws)
+
+            testmain_skip = (
+                "=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n"
+                "=== RUN   TestTwo\n--- PASS: TestTwo (0.00s)\n"
+                "PASS\nok  \texample.com/pkga\t0.010s\n"
+                "ok  \texample.com/pkgb\t0.001s\n"
+            )
+            assert parse_go_test_output(testmain_skip) == ParsedTestSummary(
+                passed=2, failed=0, skipped=0, total=2, parser="go"
+            )
+            tm_res = _run_case(_capture_from_bytes(testmain_skip.encode("utf-8"), exit_code=0))
+            assert (tm_res.ok, tm_res.passed, tm_res.verdict, tm_res.cli_exit_code) == (True, True, "PASS", 0)
+
+            ok_logs = "=== RUN   TestLogs\nok first\nok second\n--- PASS: TestLogs (0.00s)\nPASS\n"
+            assert parse_go_test_output(ok_logs) == ParsedTestSummary(
+                passed=1, failed=0, skipped=0, total=1, parser="go"
+            )
+            ok_res = _run_case(_capture_from_bytes(ok_logs.encode("utf-8"), exit_code=0))
+            assert (ok_res.ok, ok_res.passed, ok_res.verdict, ok_res.cli_exit_code) == (True, True, "PASS", 0)
+
+            mixed_non_v = "?   \texample.com/empty\t[no test files]\nok  \texample.com/real\t0.012s\n"
+            assert parse_go_test_output(mixed_non_v) is None
+            mixed_res = _run_case(_capture_from_bytes(mixed_non_v.encode("utf-8"), exit_code=0))
+            assert (mixed_res.verdict, mixed_res.cli_exit_code, mixed_res.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "unparseable_output",
+            )
+            assert mixed_res.error is not None
+            assert "-v" in mixed_res.error
+
+            assert parse_go_test_output("PASS\n", "testing: warning: no tests to run\n") == ParsedTestSummary(
+                passed=0, failed=0, skipped=0, total=0, parser="go"
+            )
+            stderr_warn_res = _run_case(
+                _capture_from_bytes(b"PASS\n", b"testing: warning: no tests to run\n", exit_code=0)
+            )
+            assert (
+                stderr_warn_res.ok,
+                stderr_warn_res.passed,
+                stderr_warn_res.verdict,
+                stderr_warn_res.cli_exit_code,
+            ) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+
+            empty_ok_line = "ok  \texample.com/empty\t0.002s [no tests to run]\n"
+            assert parse_go_test_output(empty_ok_line) == ParsedTestSummary(
+                passed=0, failed=0, skipped=0, total=0, parser="go"
+            )
+            empty_ok_res = _run_case(_capture_from_bytes(empty_ok_line.encode("utf-8"), exit_code=0))
+            assert (empty_ok_res.ok, empty_ok_res.passed, empty_ok_res.verdict, empty_ok_res.cli_exit_code) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+
     def test_suite_cli_validation_receipts_and_canary_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-suite-cli-") as tmp:
             root = Path(tmp)

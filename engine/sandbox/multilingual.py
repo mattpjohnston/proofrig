@@ -1021,23 +1021,6 @@ def _tally_go_block(
     return passed, failed, skipped
 
 
-def _update_go_footer_flags(
-    stripped: str,
-    *,
-    has_block_events: bool,
-    saw_no_tests_in_block: bool,
-    prev_footer_was_pass: bool,
-) -> tuple[bool, bool]:
-    if stripped == "PASS":
-        if has_block_events or saw_no_tests_in_block:
-            return True, False
-        return False, True
-    if stripped.startswith(("ok\t", "ok ")):
-        uncounted = not (has_block_events or saw_no_tests_in_block or prev_footer_was_pass)
-        return False, uncounted
-    return False, False
-
-
 def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | None:
     """Parse `go test -v` or compiled `*.test -test.v` output with subtest deduplication."""
     combined = _strip_ansi(f"{stdout}\n{stderr}")
@@ -1047,46 +1030,40 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
     failed = 0
     skipped = 0
     saw_go_marker = False
-    saw_no_tests_in_block = False
-    prev_footer_was_pass = False
-    saw_uncounted_ok_footer = False
+    saw_no_tests_warning = False
+    saw_bare_pass = False
+    saw_unqualified_ok_footer = False
 
     for line in combined.splitlines():
         stripped = line.rstrip()
         run_match = _GO_RUN_RE.match(stripped)
         if run_match:
             saw_go_marker = True
-            prev_footer_was_pass = False
             started.append(run_match.group(1))
             continue
         verdict_match = _GO_VERDICT_RE.match(stripped)
         if verdict_match:
             saw_go_marker = True
-            prev_footer_was_pass = False
             verdicts.append((verdict_match.group(1), verdict_match.group(2)))
             continue
-        if "testing: warning: no tests to run" in stripped or "[no test files]" in stripped:
+        if "testing: warning: no tests to run" in stripped:
             saw_go_marker = True
-            saw_no_tests_in_block = True
-            prev_footer_was_pass = False
+            saw_no_tests_warning = True
+        elif "[no test files]" in stripped or "[no tests to run]" in stripped:
+            saw_go_marker = True
         if _GO_PKG_FOOTER_RE.match(stripped):
             saw_go_marker = True
-            has_block_events = bool(started or verdicts)
+            if stripped == "PASS":
+                saw_bare_pass = True
+            elif stripped.startswith(("ok\t", "ok ")) and "[no tests to run]" not in stripped:
+                saw_unqualified_ok_footer = True
             block_failed = stripped == "FAIL" or stripped.startswith(("FAIL\t", "FAIL "))
             bp, bf, bs = _tally_go_block(started, verdicts, block_failed=block_failed)
             passed += bp
             failed += bf
             skipped += bs
-            prev_footer_was_pass, uncounted = _update_go_footer_flags(
-                stripped,
-                has_block_events=has_block_events,
-                saw_no_tests_in_block=saw_no_tests_in_block,
-                prev_footer_was_pass=prev_footer_was_pass,
-            )
-            saw_uncounted_ok_footer = saw_uncounted_ok_footer or uncounted
             started = []
             verdicts = []
-            saw_no_tests_in_block = False
 
     if started or verdicts:
         bp, bf, bs = _tally_go_block(started, verdicts, block_failed=False)
@@ -1094,13 +1071,16 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
         failed += bf
         skipped += bs
 
-    if not saw_go_marker or (saw_uncounted_ok_footer and failed == 0):
+    if not saw_go_marker:
+        return None
+    total = passed + failed + skipped
+    if total == 0 and (saw_unqualified_ok_footer or (saw_bare_pass and not saw_no_tests_warning)):
         return None
     return ParsedTestSummary(
         passed=passed,
         failed=failed,
         skipped=skipped,
-        total=passed + failed + skipped,
+        total=total,
         parser="go",
     )
 

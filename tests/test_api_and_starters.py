@@ -948,6 +948,10 @@ class StarterArchiveContractTests(unittest.TestCase):
                 ("--agent-timeout", "--verifier-timeout", "--cpus", "--memory-mb", "--storage-mb"),
             ),
             (["harbor", "score", "--help"], ("--runtime", "--agent-name", "--model-id")),
+            (
+                ["suite", "--help"],
+                ("--ecosystem", "--workspace", "--memory-swap", "--canary-crash", "--canary-mode", "--receipt-out"),
+            ),
         )
         for sub_args, required_flags in help_checks:
             help_proc = subprocess.run(
@@ -1020,9 +1024,9 @@ class StarterArchiveContractTests(unittest.TestCase):
             timeout=10.0,
             check=False,
         )
-        assert unreachable.returncode == 2
+        assert unreachable.returncode == 3
         assert unreachable.stdout == ""
-        assert "ERROR | PR01 (fix) | runtime=server | wall=0.0 ms" in unreachable.stderr
+        assert "UNDETERMINED | PR01 (fix) | runtime=server | wall=0.0 ms" in unreachable.stderr
         assert "uv run python -m engine.cli serve" in unreachable.stderr
 
         # 5. Live --server HTTP 400 routes human error to stderr with scenario/kind preserved.
@@ -1221,6 +1225,100 @@ class StarterArchiveContractTests(unittest.TestCase):
         assert err_stdout.getvalue() == ""
         assert "ERROR | PR01 (spec)" in err_stderr.getvalue()
         assert "Stderr tail:" in err_stderr.getvalue()
+
+    def test_cli_exit3_runner_fault_vs_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-exit3-") as tmp:
+            spec_file = Path(tmp) / "spec.py"
+            spec_file.write_text("def check(t): return True\n", encoding="utf-8")
+
+            for fault_kwargs in (
+                {"image_missing": True, "exit_code": 125, "error": "missing image"},
+                {"cleanup_failed": True, "exit_code": 0, "error": "cleanup failed"},
+                {"protocol_error": True, "exit_code": 0, "error": "bad json"},
+            ):
+                fake_fault = SandboxGradeResult(
+                    scenario="pr01",
+                    submission_kind="spec",
+                    runtime="podman",
+                    image=DEFAULT_IMAGE,
+                    container_name="proofrig-iso-spec-deadbeef",
+                    ok=False,
+                    passed=False,
+                    timed_out=False,
+                    exit_code=int(cast(int, fault_kwargs["exit_code"])),
+                    wall_time_ms=1.0,
+                    error=str(fault_kwargs["error"]),
+                    image_missing=bool(fault_kwargs.get("image_missing", False)),
+                    cleanup_failed=bool(fault_kwargs.get("cleanup_failed", False)),
+                    protocol_error=bool(fault_kwargs.get("protocol_error", False)),
+                    submission_id="sub-0000000000000001",
+                )
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod, "grade_submission_in_sandbox", return_value=fake_fault),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)])
+                assert rc == 3, (fault_kwargs, rc)
+                assert "UNDETERMINED | PR01 (spec)" in err_buf.getvalue()
+
+            with (
+                mock.patch.object(
+                    cli_mod,
+                    "grade_submission_in_sandbox",
+                    side_effect=cli_mod.SandboxError("runtime unavailable"),
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)]) == 3
+
+            fake_validation = SandboxGradeResult(
+                scenario="pr01",
+                submission_kind="spec",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                container_name="proofrig-iso-spec-deadbeef",
+                ok=False,
+                passed=False,
+                timed_out=False,
+                exit_code=1,
+                wall_time_ms=1.0,
+                error="SyntaxError: bad syntax",
+                submission_id="sub-0000000000000002",
+            )
+            with (
+                mock.patch.object(cli_mod, "grade_submission_in_sandbox", return_value=fake_validation),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)]) == 2
+
+            h3_summary = {
+                "trials": 1,
+                "n_valid": 0,
+                "passed": 0,
+                "failed": 0,
+                "incomplete": 1,
+                "primary_codes": {"H3": 1},
+            }
+            with (
+                mock.patch.object(cli_mod, "run_eval", return_value=[]),
+                mock.patch.object(cli_mod, "summarize_eval_records", return_value=h3_summary),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_eval = cli_mod.main(
+                    [
+                        "eval",
+                        "--scenario",
+                        "pr01",
+                        "--track",
+                        "spec",
+                        "--agent-cmd",
+                        "true",
+                        "--json",
+                    ]
+                )
+            assert rc_eval == 3, rc_eval
 
     def test_background_close_drains_active_grader_cleanup(self) -> None:
         bg_started = threading.Event()
@@ -1778,6 +1876,168 @@ class CheckoutApp(CheckoutService):
             cleanup_labeled_containers(run_id, timeout_sec=5.0)
 
         assert not leaked_after_sigterm, f"Container leaked after server SIGTERM: {leaked_after_sigterm}"
+
+
+def _drain_http_request(conn: socket.socket) -> None:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        buf += chunk
+    header_bytes, rest = buf.split(b"\r\n\r\n", 1)
+    content_length = 0
+    for line in header_bytes.decode("latin-1").split("\r\n")[1:]:
+        if line.lower().startswith("content-length:"):
+            content_length = int(line.split(":", 1)[1].strip())
+            break
+    remaining = max(0, content_length - len(rest))
+    while remaining > 0:
+        chunk = conn.recv(min(4096, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+
+
+class CliServerTransportFaultTests(unittest.TestCase):
+    """Verify `proofrig grade --server` returns exit 3 on transport, timeout, and bad-JSON faults."""
+
+    def _run_case(
+        self,
+        spec_path: Path,
+        handler: Any,
+        *,
+        timeout_arg: str = "5.0",
+    ) -> tuple[int, dict[str, Any]]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = int(srv.getsockname()[1])
+        release = threading.Event()
+
+        def _serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    handler(conn, release)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = cli_mod.main(
+                    [
+                        "grade",
+                        "--scenario",
+                        "pr01",
+                        "--kind",
+                        "spec",
+                        "--file",
+                        str(spec_path),
+                        "--server",
+                        f"http://127.0.0.1:{port}",
+                        "--timeout",
+                        timeout_arg,
+                        "--json",
+                    ]
+                )
+        finally:
+            release.set()
+            srv.close()
+            thread.join(timeout=2.0)
+        return rc, json.loads(out.getvalue())
+
+    def test_grade_server_transport_faults_and_4xx_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-http-faults-") as tmp:
+            spec_path = Path(tmp) / "spec.py"
+            spec_path.write_text("def check(t): return True\n", encoding="utf-8")
+
+            def _mid_body_drop(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                conn.sendall(
+                    b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{"ok":tr'
+                )
+
+            def _premature_close(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+
+            def _read_timeout(conn: socket.socket, release: threading.Event) -> None:
+                _drain_http_request(conn)
+                release.wait(timeout=2.0)
+
+            def _non_json_200(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b"<html>502</html>"
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+
+            def _non_object_json_200(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b"[1, 2, 3]"
+                conn.sendall(
+                    (
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+
+            def _bad_request_400(conn: socket.socket, _release: threading.Event) -> None:
+                _drain_http_request(conn)
+                body = b'{"ok": false, "passed": false, "error": "invalid submission"}'
+                conn.sendall(
+                    (
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+
+            for name, handler in (
+                ("mid_body_drop", _mid_body_drop),
+                ("premature_close", _premature_close),
+                ("non_json_200", _non_json_200),
+                ("non_object_json_200", _non_object_json_200),
+            ):
+                rc, doc = self._run_case(spec_path, handler)
+                assert rc == 3, (name, rc, doc)
+                assert doc["runner_fault"] is True, (name, doc)
+
+            with mock.patch.object(cli_mod, "_SERVER_HTTP_GRACE_SEC", 0.0):
+                rc_to, doc_to = self._run_case(spec_path, _read_timeout, timeout_arg="0.2")
+            assert rc_to == 3, (rc_to, doc_to)
+            assert doc_to["runner_fault"] is True, doc_to
+
+            rc_400, doc_400 = self._run_case(spec_path, _bad_request_400)
+            assert rc_400 == 2, (rc_400, doc_400)
+            assert doc_400["runner_fault"] is False, doc_400
+
+            for bad_url in (
+                "http://localhost:abc",
+                "localhost:8000",
+                "ftp://127.0.0.1:8000",
+                "http://127.0.0.1:99999",
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_bad = cli_mod.main(
+                        [
+                            "grade",
+                            "--scenario",
+                            "pr01",
+                            "--kind",
+                            "spec",
+                            "--file",
+                            str(spec_path),
+                            "--server",
+                            bad_url,
+                            "--json",
+                        ]
+                    )
+                assert rc_bad == 2, (bad_url, rc_bad)
 
 
 if __name__ == "__main__":

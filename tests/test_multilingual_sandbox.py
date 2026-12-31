@@ -2,21 +2,36 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
+import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
-from engine.sandbox import DEFAULT_IMAGE, SandboxConfig, SandboxValidationError, detect_runtime, resolve_image_digest
+from engine import cli as cli_mod
+from engine.sandbox import (
+    DEFAULT_IMAGE,
+    SandboxConfig,
+    SandboxValidationError,
+    detect_runtime,
+    resolve_image_digest,
+    validate_receipt_output_path,
+    write_json_receipt_atomic,
+)
 from engine.sandbox import multilingual as ml
 from engine.sandbox.multilingual import (
+    CANARY_RECEIPT_SCHEMA_VERSION,
+    SUITE_RECEIPT_SCHEMA_VERSION,
     CacheMount,
+    CanaryCrashCheckResult,
     MultilingualSuiteConfig,
     ParsedTestSummary,
     _ContainerRunCapture,
@@ -32,12 +47,23 @@ from engine.sandbox.multilingual import (
     parse_tap_output,
     parse_test_output,
     parse_unittest_output,
+    run_canary_crash_check,
     run_suite_in_offline_oci,
 )
 from engine.sandbox.runtime import MAX_OUTPUT_BYTES
 
 
-def _capture_from_bytes(stdout: bytes, stderr: bytes = b"", *, exit_code: int = 0) -> _ContainerRunCapture:
+def _capture_from_bytes(
+    stdout: bytes,
+    stderr: bytes = b"",
+    *,
+    exit_code: int = 0,
+    timed_out: bool = False,
+    cleanup_failed: bool = False,
+    oom_killed: bool = False,
+    container_error: str = "",
+    inspect_failed: bool = False,
+) -> _ContainerRunCapture:
     out_sink: list[_StreamCapture] = []
     err_sink: list[_StreamCapture] = []
     _read_bounded_tail_and_tap(io.BytesIO(stdout), MAX_OUTPUT_BYTES, out_sink)
@@ -45,7 +71,7 @@ def _capture_from_bytes(stdout: bytes, stderr: bytes = b"", *, exit_code: int = 
     raw_out, out_trunc, out_tap = _decode_stream_sink(out_sink)
     raw_err, err_trunc, err_tap = _decode_stream_sink(err_sink)
     return _ContainerRunCapture(
-        timed_out=False,
+        timed_out=timed_out,
         cancelled=False,
         exit_code=exit_code,
         raw_stdout=raw_out,
@@ -54,7 +80,10 @@ def _capture_from_bytes(stdout: bytes, stderr: bytes = b"", *, exit_code: int = 
         raw_stderr=raw_err,
         err_truncated=err_trunc,
         stderr_tap_summary=err_tap,
-        cleanup_failed=False,
+        cleanup_failed=cleanup_failed,
+        oom_killed=oom_killed,
+        container_error=container_error,
+        inspect_failed=inspect_failed,
     )
 
 
@@ -162,6 +191,12 @@ class MultilingualSandboxContractTests(unittest.TestCase):
         assert parse_go_test_output("testing: warning: no tests to run\nPASS\n") == ParsedTestSummary(
             passed=0, failed=0, skipped=0, total=0, parser="go"
         )
+        assert parse_go_test_output("?   \texample.com/empty\t[no test files]\n") == ParsedTestSummary(
+            passed=0, failed=0, skipped=0, total=0, parser="go"
+        )
+        assert parse_go_test_output("PASS\n") is None
+        assert parse_go_test_output("ok  \texample.com/x\t0.012s\n") is None
+        assert parse_go_test_output("ok\texample.com/x\t(cached)\n") is None
         assert parse_go_test_output("not go output") is None
 
     def test_node_test_parser_handles_spec_and_tap_reporters_and_cancelled_todo(self) -> None:
@@ -241,6 +276,12 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), timeout_sec=float("nan")),
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), cleanup_timeout_sec=0.0),
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), memory_limit="--bad"),
+                MultilingualSuiteConfig(
+                    ecosystem="posix", command=("/bin/true",), memory_limit="64m", memory_swap="bad"
+                ),
+                MultilingualSuiteConfig(
+                    ecosystem="posix", command=("/bin/true",), memory_limit="64m", memory_swap="32m"
+                ),
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), cpus="0"),
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), pids_limit=0),
                 MultilingualSuiteConfig(ecosystem="posix", command=("/bin/true",), workdir="/etc"),
@@ -304,6 +345,14 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                     "HOME": "/tmp/custom-home",
                     "XDG_CACHE_HOME": "/cache/xdg",
                     "CARGO_TERM_COLOR": "never",
+                    "CONTAINER_HOST": "unix:///tmp/fake.sock",
+                    "DOCKER_HOST": "unix:///tmp/docker.sock",
+                    "LD_PRELOAD": "/tmp/evil.so",
+                    "LD_LIBRARY_PATH": "/tmp/evil-lib",
+                    "PODMAN_USERNS": "keep-id",
+                    "PYTHONPATH": "/tmp/evil-py",
+                    "GODEBUG": "inittrace=1",
+                    "GOMEMLIMIT": "1MiB",
                 },
                 cache_mounts=(CacheMount(host_path=cache, container_path="/cache/cargo"),),
             )
@@ -316,6 +365,7 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 selinux_enforcing=True,
                 run_id="run-123",
             )
+            assert "--rm" in args
             assert "--pull=never" in args
             assert "--read-only" in args
             assert "--network" in args
@@ -326,6 +376,25 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert args[args.index("--security-opt") + 1] == "no-new-privileges:true"
             assert "--user" in args
             assert args[args.index("--user") + 1] == "65534:65534"
+            swap_cfg = MultilingualSuiteConfig(
+                ecosystem="posix",
+                image=cfg.image,
+                command=("/bin/true",),
+                memory_limit="16m",
+                memory_swap="16m",
+                inspect_exit_state=True,
+            )
+            swap_args = build_multilingual_container_args(
+                "/usr/bin/podman",
+                container_name="proofrig-ml-swap",
+                stage_dir=stage,
+                image=swap_cfg.image,
+                config=swap_cfg,
+                selinux_enforcing=False,
+            )
+            mem_idx = swap_args.index("--memory")
+            assert swap_args[mem_idx : mem_idx + 4] == ["--memory", "16m", "--memory-swap", "16m"]
+            assert "--rm" not in swap_args
             assert f"{stage}:/work:ro,Z" in args
             # Shared dependency caches must use `:ro,z` (never `:ro,Z`) under enforcing SELinux.
             assert f"{cache.resolve()}:/cache/cargo:ro,z" in args
@@ -333,6 +402,14 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert args[args.index("-w") + 1] == "/work/crates/core"
             assert "HOME=/tmp/custom-home" in args
             assert "XDG_CACHE_HOME=/cache/xdg" in args
+            assert "CONTAINER_HOST=unix:///tmp/fake.sock" in args
+            assert "DOCKER_HOST=unix:///tmp/docker.sock" in args
+            assert "LD_PRELOAD=/tmp/evil.so" in args
+            assert "LD_LIBRARY_PATH=/tmp/evil-lib" in args
+            assert "PODMAN_USERNS=keep-id" in args
+            assert "PYTHONPATH=/tmp/evil-py" in args
+            assert "GODEBUG=inittrace=1" in args
+            assert "GOMEMLIMIT=1MiB" in args
             assert "CARGO_TERM_COLOR" in args
             assert args[-3:] == [cfg.image, "cargo", "test"]
 
@@ -353,26 +430,51 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             assert f"{stage}:/work:rw" in rw_args
             assert "--read-only" in rw_args
 
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "HOME": "/home/host-user",
-                    "TMPDIR": "/var/tmp/host-tmp",
-                    "XDG_RUNTIME_DIR": "/run/user/1000",
-                    "XDG_DATA_HOME": "/home/host-user/.local/share",
-                    "XDG_CONFIG_HOME": "/home/host-user/.config",
-                    "XDG_CACHE_HOME": "/home/host-user/.cache",
-                },
-                clear=False,
+    def test_host_runtime_env_isolation(self) -> None:
+        container_env = {
+            "HOME": "/tmp/custom-home",
+            "XDG_CACHE_HOME": "/cache/xdg",
+            "CARGO_TERM_COLOR": "never",
+            "CONTAINER_HOST": "unix:///tmp/fake.sock",
+            "DOCKER_HOST": "unix:///tmp/docker.sock",
+            "LD_PRELOAD": "/tmp/evil.so",
+            "LD_LIBRARY_PATH": "/tmp/evil-lib",
+            "PODMAN_USERNS": "keep-id",
+            "PYTHONPATH": "/tmp/evil-py",
+            "GODEBUG": "inittrace=1",
+            "GOMEMLIMIT": "1MiB",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": "/home/host-user",
+                "TMPDIR": "/var/tmp/host-tmp",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "XDG_DATA_HOME": "/home/host-user/.local/share",
+                "XDG_CONFIG_HOME": "/home/host-user/.config",
+                "XDG_CACHE_HOME": "/home/host-user/.cache",
+            },
+            clear=True,
+        ):
+            proc_env = build_runtime_process_env(container_env)
+            assert proc_env["HOME"] == "/home/host-user"
+            assert proc_env["TMPDIR"] == "/var/tmp/host-tmp"
+            assert proc_env["XDG_RUNTIME_DIR"] == "/run/user/1000"
+            assert proc_env["XDG_DATA_HOME"] == "/home/host-user/.local/share"
+            assert proc_env["XDG_CONFIG_HOME"] == "/home/host-user/.config"
+            assert proc_env["XDG_CACHE_HOME"] == "/home/host-user/.cache"
+            assert proc_env["CARGO_TERM_COLOR"] == "never"
+            for blocked in (
+                "CONTAINER_HOST",
+                "DOCKER_HOST",
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "PODMAN_USERNS",
+                "PYTHONPATH",
+                "GODEBUG",
+                "GOMEMLIMIT",
             ):
-                proc_env = build_runtime_process_env(cfg.env)
-                assert proc_env["HOME"] == "/home/host-user"
-                assert proc_env["TMPDIR"] == "/var/tmp/host-tmp"
-                assert proc_env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-                assert proc_env["XDG_DATA_HOME"] == "/home/host-user/.local/share"
-                assert proc_env["XDG_CONFIG_HOME"] == "/home/host-user/.config"
-                assert proc_env["XDG_CACHE_HOME"] == "/home/host-user/.cache"
-                assert proc_env["CARGO_TERM_COLOR"] == "never"
+                assert blocked not in proc_env, blocked
 
     def test_summary_failure_fails_verdict_even_when_exit_code_is_zero(self) -> None:
         with tempfile.TemporaryDirectory(prefix="proofrig-ml-mock-") as tmp:
@@ -683,6 +785,9 @@ class MultilingualSandboxContractTests(unittest.TestCase):
                 assert res_stuck.cleanup_failed is True
                 assert res_stuck.ok is False
                 assert res_stuck.passed is False
+                assert res_stuck.verdict == "UNDETERMINED"
+                assert res_stuck.cli_exit_code == 3
+                assert res_stuck.runner_fault_kind == "cleanup_failed"
             finally:
                 for leftover in captured_dirs:
                     if leftover.exists():
@@ -736,6 +841,720 @@ class MultilingualSandboxContractTests(unittest.TestCase):
             for idx, tok in enumerate(seen_cmds[0]):
                 if tok == "-v":
                     assert len(seen_cmds[0][idx + 1].split(":")) == 3, seen_cmds[0][idx + 1]
+
+    def test_runner_fault_vs_candidate_signal_classification_matrix(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-matrix-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+
+            def _run_case(
+                capture: _ContainerRunCapture, *, suite_cfg: MultilingualSuiteConfig = cfg
+            ) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(suite_cfg, ws)
+
+            oom = _run_case(_capture_from_bytes(b"", exit_code=137, oom_killed=True))
+            assert (oom.ok, oom.passed, oom.verdict, oom.cli_exit_code, oom.runner_fault_kind, oom.oom_killed) == (
+                False,
+                False,
+                "UNDETERMINED",
+                3,
+                "container_oom",
+                True,
+            )
+
+            killed = _run_case(_capture_from_bytes(b"", exit_code=137, oom_killed=False))
+            assert (killed.ok, killed.passed, killed.verdict, killed.cli_exit_code, killed.runner_fault_kind) == (
+                False,
+                False,
+                "UNDETERMINED",
+                3,
+                "runner_abort",
+            )
+
+            for rc in (129, 143, -9, 150, 192):
+                aborted = _run_case(_capture_from_bytes(b"", exit_code=rc))
+                assert (
+                    aborted.ok,
+                    aborted.passed,
+                    aborted.verdict,
+                    aborted.cli_exit_code,
+                    aborted.runner_fault_kind,
+                ) == (False, False, "UNDETERMINED", 3, "runner_abort"), (rc, aborted)
+
+            state_err = _run_case(_capture_from_bytes(b"", exit_code=139, container_error="oci runtime error"))
+            assert (state_err.verdict, state_err.cli_exit_code, state_err.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "runner_abort",
+            )
+
+            inspect_fail = _run_case(_capture_from_bytes(b"", exit_code=139, inspect_failed=True))
+            assert (inspect_fail.verdict, inspect_fail.cli_exit_code, inspect_fail.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "runner_abort",
+            )
+
+            for rc, sig_name in ((139, "SIGSEGV"), (134, "SIGABRT")):
+                crash = _run_case(_capture_from_bytes(b"TAP version 13\n1..2\nok 1\n", exit_code=rc))
+                assert (
+                    crash.ok,
+                    crash.passed,
+                    crash.verdict,
+                    crash.cli_exit_code,
+                    crash.runner_fault_kind,
+                    crash.candidate_signal,
+                ) == (True, False, "FAIL", 1, None, sig_name), (rc, crash)
+                assert crash.summary is not None
+
+            unparseable = _run_case(_capture_from_bytes(b"plain output with no summary\n", exit_code=0))
+            assert (
+                unparseable.ok,
+                unparseable.passed,
+                unparseable.verdict,
+                unparseable.cli_exit_code,
+                unparseable.runner_fault_kind,
+            ) == (False, False, "UNDETERMINED", 3, "unparseable_output")
+
+            truncated_non_tap = _run_case(
+                _capture_from_bytes(b"x" * (MAX_OUTPUT_BYTES + 1024), exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v")),
+            )
+            assert (
+                truncated_non_tap.verdict,
+                truncated_non_tap.cli_exit_code,
+                truncated_non_tap.runner_fault_kind,
+            ) == (
+                "UNDETERMINED",
+                3,
+                "unparseable_output",
+            )
+
+            go_pass_bytes = b"=== RUN   TestOne\n--- PASS: TestOne (0.00s)\nPASS\nok\texample/pkg\t0.01s\n"
+            go_trunc_out = _run_case(
+                _capture_from_bytes(b"noise\n" * 100_000 + go_pass_bytes, exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v")),
+            )
+            assert (go_trunc_out.verdict, go_trunc_out.cli_exit_code, go_trunc_out.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "unparseable_output",
+            )
+
+            go_trunc_err_only = _run_case(
+                _capture_from_bytes(go_pass_bytes, b"debug\n" * 95_000, exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v")),
+            )
+            assert (
+                go_trunc_err_only.ok,
+                go_trunc_err_only.passed,
+                go_trunc_err_only.verdict,
+                go_trunc_err_only.cli_exit_code,
+            ) == (
+                True,
+                True,
+                "PASS",
+                0,
+            )
+
+            cargo_pass_bytes = (
+                b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            )
+            cargo_trunc_out = _run_case(
+                _capture_from_bytes(b"noise\n" * 100_000 + cargo_pass_bytes, exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="rust", command=("cargo", "test")),
+            )
+            assert (cargo_trunc_out.verdict, cargo_trunc_out.cli_exit_code, cargo_trunc_out.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "unparseable_output",
+            )
+
+            timeout_clean = _run_case(_capture_from_bytes(b"", exit_code=-1, timed_out=True, cleanup_failed=False))
+            assert (timeout_clean.ok, timeout_clean.passed, timeout_clean.verdict, timeout_clean.cli_exit_code) == (
+                False,
+                False,
+                "FAIL",
+                1,
+            )
+            assert timeout_clean.runner_fault_kind is None
+
+            timeout_dirty = _run_case(_capture_from_bytes(b"", exit_code=-1, timed_out=True, cleanup_failed=True))
+            assert timeout_dirty.verdict == "UNDETERMINED"
+            assert timeout_dirty.cli_exit_code == 3
+            assert timeout_dirty.runner_fault_kind == "cleanup_failed"
+
+    def test_non_signal_child_oom_zero_test_and_launch_matrix(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-matrix-r2-") as tmp:
+            ws = Path(tmp)
+            cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+
+            def _run_case(
+                capture: _ContainerRunCapture, *, suite_cfg: MultilingualSuiteConfig = cfg
+            ) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(suite_cfg, ws)
+
+            for rc in (128, 193, 255):
+                non_sig_empty = _run_case(_capture_from_bytes(b"", exit_code=rc))
+                assert (
+                    non_sig_empty.ok,
+                    non_sig_empty.passed,
+                    non_sig_empty.verdict,
+                    non_sig_empty.cli_exit_code,
+                    non_sig_empty.runner_fault_kind,
+                ) == (True, False, "FAIL", 1, None), (rc, non_sig_empty)
+                assert non_sig_empty.summary is None
+                non_sig_tap = _run_case(_capture_from_bytes(b"TAP version 13\n1..1\nnot ok 1\n", exit_code=rc))
+                assert (
+                    non_sig_tap.ok,
+                    non_sig_tap.passed,
+                    non_sig_tap.verdict,
+                    non_sig_tap.cli_exit_code,
+                    non_sig_tap.runner_fault_kind,
+                ) == (True, False, "FAIL", 1, None), (rc, non_sig_tap)
+                assert non_sig_tap.summary == ParsedTestSummary(passed=0, failed=1, skipped=0, total=1, parser="tap")
+
+            for rc in (0, 1):
+                child_oom = _run_case(
+                    _capture_from_bytes(b"TAP version 13\n1..1\nok 1\n", exit_code=rc, oom_killed=True)
+                )
+                assert (
+                    child_oom.ok,
+                    child_oom.passed,
+                    child_oom.verdict,
+                    child_oom.cli_exit_code,
+                    child_oom.runner_fault_kind,
+                    child_oom.oom_killed,
+                ) == (False, False, "UNDETERMINED", 3, "container_oom", True), (rc, child_oom)
+                inspect_err = _run_case(
+                    _capture_from_bytes(b"TAP version 13\n1..1\nok 1\n", exit_code=rc, inspect_failed=True)
+                )
+                assert (
+                    inspect_err.ok,
+                    inspect_err.passed,
+                    inspect_err.verdict,
+                    inspect_err.cli_exit_code,
+                    inspect_err.runner_fault_kind,
+                ) == (False, False, "UNDETERMINED", 3, "runner_abort"), (rc, inspect_err)
+
+            zero_tap = _run_case(_capture_from_bytes(b"1..0 # SKIP all disabled\n", exit_code=0))
+            assert (
+                zero_tap.ok,
+                zero_tap.passed,
+                zero_tap.verdict,
+                zero_tap.cli_exit_code,
+                zero_tap.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert zero_tap.summary == ParsedTestSummary(passed=0, failed=0, skipped=0, total=0, parser="tap")
+
+            zero_go = _run_case(
+                _capture_from_bytes(b"testing: warning: no tests to run\nPASS\n", exit_code=0),
+                suite_cfg=MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v")),
+            )
+            assert (
+                zero_go.ok,
+                zero_go.passed,
+                zero_go.verdict,
+                zero_go.cli_exit_code,
+                zero_go.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert zero_go.summary == ParsedTestSummary(passed=0, failed=0, skipped=0, total=0, parser="go")
+
+            spoofed_img_err = _run_case(_capture_from_bytes(b"", b"no such image\n", exit_code=125))
+            assert spoofed_img_err.image_missing is False
+            assert (
+                spoofed_img_err.verdict,
+                spoofed_img_err.cli_exit_code,
+                spoofed_img_err.runner_fault_kind,
+            ) == ("UNDETERMINED", 3, "launch_failed")
+
+            tap_exit_127 = _run_case(_capture_from_bytes(b"TAP version 13\n1..1\nnot ok 1\n", exit_code=127))
+            assert (
+                tap_exit_127.ok,
+                tap_exit_127.passed,
+                tap_exit_127.verdict,
+                tap_exit_127.cli_exit_code,
+                tap_exit_127.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+            assert tap_exit_127.summary == ParsedTestSummary(passed=0, failed=1, skipped=0, total=1, parser="tap")
+
+    def test_go_non_verbose_all_skipped_and_catatonit_launch_classification(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-go-init-") as tmp:
+            ws = Path(tmp)
+            go_cfg = MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test",))
+            posix_cfg = MultilingualSuiteConfig(ecosystem="posix", command=("/bin/sh", "/work/test.sh"))
+
+            def _run_case(
+                capture: _ContainerRunCapture, *, suite_cfg: MultilingualSuiteConfig
+            ) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(suite_cfg, ws)
+
+            for raw in (b"PASS\n", b"ok  \texample.com/x\t0.012s\n"):
+                non_v = _run_case(_capture_from_bytes(raw, exit_code=0), suite_cfg=go_cfg)
+                assert (non_v.ok, non_v.passed, non_v.verdict, non_v.cli_exit_code, non_v.runner_fault_kind) == (
+                    False,
+                    False,
+                    "UNDETERMINED",
+                    3,
+                    "unparseable_output",
+                ), (raw, non_v)
+                assert non_v.error is not None
+                assert "-v" in non_v.error
+
+            go_v_pass = _run_case(
+                _capture_from_bytes(
+                    b"=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok\texample/a\t0.01s\n",
+                    exit_code=0,
+                ),
+                suite_cfg=go_cfg,
+            )
+            assert (go_v_pass.ok, go_v_pass.passed, go_v_pass.verdict, go_v_pass.cli_exit_code) == (
+                True,
+                True,
+                "PASS",
+                0,
+            )
+
+            all_skipped = _run_case(
+                _capture_from_bytes(b"1..2\nok 1 - a # SKIP s\nok 2 - b # SKIP s\n", exit_code=0),
+                suite_cfg=posix_cfg,
+            )
+            assert (all_skipped.ok, all_skipped.passed, all_skipped.verdict, all_skipped.cli_exit_code) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+            assert all_skipped.summary == ParsedTestSummary(passed=0, failed=0, skipped=2, total=2, parser="tap")
+
+            catatonit_fail = _run_case(
+                _capture_from_bytes(
+                    b"",
+                    b"ERROR (catatonit:2): failed to exec pid1: No such file or directory\n",
+                    exit_code=1,
+                ),
+                suite_cfg=posix_cfg,
+            )
+            assert (
+                catatonit_fail.ok,
+                catatonit_fail.passed,
+                catatonit_fail.verdict,
+                catatonit_fail.cli_exit_code,
+                catatonit_fail.runner_fault_kind,
+            ) == (False, False, "UNDETERMINED", 3, "launch_failed")
+
+            spoofed_catatonit = _run_case(
+                _capture_from_bytes(
+                    b"hi\n",
+                    b"ERROR (catatonit:2): failed to exec pid1: x\n",
+                    exit_code=1,
+                ),
+                suite_cfg=posix_cfg,
+            )
+            assert (
+                spoofed_catatonit.ok,
+                spoofed_catatonit.passed,
+                spoofed_catatonit.verdict,
+                spoofed_catatonit.cli_exit_code,
+                spoofed_catatonit.runner_fault_kind,
+            ) == (True, False, "FAIL", 1, None)
+
+    def test_go_parser_handles_testmain_skip_ok_log_lines_and_stderr_no_tests(self) -> None:
+        digest = "docker.io/library/python@sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-go-edges-") as tmp:
+            ws = Path(tmp)
+            go_cfg = MultilingualSuiteConfig(ecosystem="go", command=("/work/suite.test", "-test.v"))
+
+            def _run_case(capture: _ContainerRunCapture) -> ml.MultilingualSuiteResult:
+                with (
+                    mock.patch.object(ml, "detect_runtime", return_value=("podman", "/usr/bin/podman")),
+                    mock.patch.object(ml, "resolve_image_digest", return_value=digest),
+                    mock.patch.object(ml, "_execute_multilingual_container", return_value=capture),
+                ):
+                    return run_suite_in_offline_oci(go_cfg, ws)
+
+            testmain_skip = (
+                "=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n"
+                "=== RUN   TestTwo\n--- PASS: TestTwo (0.00s)\n"
+                "PASS\nok  \texample.com/pkga\t0.010s\n"
+                "ok  \texample.com/pkgb\t0.001s\n"
+            )
+            assert parse_go_test_output(testmain_skip) == ParsedTestSummary(
+                passed=2, failed=0, skipped=0, total=2, parser="go"
+            )
+            tm_res = _run_case(_capture_from_bytes(testmain_skip.encode("utf-8"), exit_code=0))
+            assert (tm_res.ok, tm_res.passed, tm_res.verdict, tm_res.cli_exit_code) == (True, True, "PASS", 0)
+
+            ok_logs = "=== RUN   TestLogs\nok first\nok second\n--- PASS: TestLogs (0.00s)\nPASS\n"
+            assert parse_go_test_output(ok_logs) == ParsedTestSummary(
+                passed=1, failed=0, skipped=0, total=1, parser="go"
+            )
+            ok_res = _run_case(_capture_from_bytes(ok_logs.encode("utf-8"), exit_code=0))
+            assert (ok_res.ok, ok_res.passed, ok_res.verdict, ok_res.cli_exit_code) == (True, True, "PASS", 0)
+
+            mixed_non_v = "?   \texample.com/empty\t[no test files]\nok  \texample.com/real\t0.012s\n"
+            assert parse_go_test_output(mixed_non_v) is None
+            mixed_res = _run_case(_capture_from_bytes(mixed_non_v.encode("utf-8"), exit_code=0))
+            assert (mixed_res.verdict, mixed_res.cli_exit_code, mixed_res.runner_fault_kind) == (
+                "UNDETERMINED",
+                3,
+                "unparseable_output",
+            )
+            assert mixed_res.error is not None
+            assert "-v" in mixed_res.error
+
+            assert parse_go_test_output("PASS\n", "testing: warning: no tests to run\n") == ParsedTestSummary(
+                passed=0, failed=0, skipped=0, total=0, parser="go"
+            )
+            stderr_warn_res = _run_case(
+                _capture_from_bytes(b"PASS\n", b"testing: warning: no tests to run\n", exit_code=0)
+            )
+            assert (
+                stderr_warn_res.ok,
+                stderr_warn_res.passed,
+                stderr_warn_res.verdict,
+                stderr_warn_res.cli_exit_code,
+            ) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+
+            empty_ok_line = "ok  \texample.com/empty\t0.002s [no tests to run]\n"
+            assert parse_go_test_output(empty_ok_line) == ParsedTestSummary(
+                passed=0, failed=0, skipped=0, total=0, parser="go"
+            )
+            empty_ok_res = _run_case(_capture_from_bytes(empty_ok_line.encode("utf-8"), exit_code=0))
+            assert (empty_ok_res.ok, empty_ok_res.passed, empty_ok_res.verdict, empty_ok_res.cli_exit_code) == (
+                True,
+                False,
+                "FAIL",
+                1,
+            )
+
+    def test_suite_cli_validation_receipts_and_canary_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-suite-cli-") as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            receipt_path = root / "receipt.json"
+            canary_receipt_path = root / "canary.json"
+            target_file = root / "existing.txt"
+            target_file.write_text("keep", encoding="utf-8")
+            symlink_receipt = root / "receipt-link.json"
+            symlink_receipt.symlink_to(target_file)
+            bad_parent_receipt = target_file / "nested.json"
+
+            bad_argvs = (
+                ["suite", "--canary-mode", "oom"],
+                ["suite", "--canary-crash", "--ecosystem", "posix"],
+                ["suite", "--canary-crash", "--workspace", str(ws)],
+                ["suite", "--canary-crash", "--", "/bin/true"],
+                ["suite", "--canary-crash", "--workdir", "/work"],
+                ["suite", "--canary-crash", "--memory-limit", "256m"],
+                ["suite", "--canary-crash", "--memory-swap", "256m"],
+                ["suite", "--canary-crash", "--cpus", "1"],
+                ["suite", "--canary-crash", "--pids-limit", "64"],
+                ["suite", "--canary-crash", "--tmpfs-size-mb", "64"],
+                ["suite", "--canary-crash", "--writable-workspace"],
+                ["suite", "--canary-crash", "--env", "FOO=bar"],
+                ["suite", "--canary-crash", "--cache-mount", f"{ws}:/cache/x"],
+                ["suite", "--canary-crash", "--parser", "tap"],
+                ["suite", "--canary-crash", "--inspect-exit-state"],
+                ["suite", "--workspace", str(ws), "--", "/bin/true"],
+                ["suite", "--ecosystem", "posix", "--", "/bin/true"],
+                ["suite", "--ecosystem", "posix", "--workspace", str(ws)],
+                ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--env", "MISSING_EQ", "--", "/bin/true"],
+                ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--cache-mount", str(ws), "--", "/bin/true"],
+                ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--receipt-out", str(ws), "--", "/bin/true"],
+                [
+                    "suite",
+                    "--ecosystem",
+                    "posix",
+                    "--workspace",
+                    str(ws),
+                    "--receipt-out",
+                    str(symlink_receipt),
+                    "--",
+                    "/bin/true",
+                ],
+                [
+                    "suite",
+                    "--ecosystem",
+                    "posix",
+                    "--workspace",
+                    str(ws),
+                    "--receipt-out",
+                    str(bad_parent_receipt),
+                    "--",
+                    "/bin/true",
+                ],
+            )
+            for argv in bad_argvs:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    assert cli_mod.main(argv) == 2, argv
+
+            pass_res = ml.MultilingualSuiteResult(
+                ecosystem="posix",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                oci_image_digest="docker.io/library/python@sha256:" + "a" * 64,
+                container_name="proofrig-ml-posix-1",
+                ok=True,
+                passed=True,
+                exit_code=0,
+                timed_out=False,
+                wall_time_ms=10.0,
+                stdout_tail="TAP version 13\n1..1\nok 1\n",
+                stderr_tail="",
+                summary=ParsedTestSummary(passed=1, failed=0, skipped=0, total=1, parser="tap"),
+                verdict="PASS",
+                cli_exit_code=0,
+            )
+            out_pass = io.StringIO()
+            with (
+                mock.patch.object(cli_mod, "run_suite_in_offline_oci", return_value=pass_res),
+                contextlib.redirect_stdout(out_pass),
+            ):
+                rc = cli_mod.main(
+                    [
+                        "suite",
+                        "--ecosystem",
+                        "posix",
+                        "--workspace",
+                        str(ws),
+                        "--receipt-out",
+                        str(receipt_path),
+                        "--json",
+                        "--",
+                        "/bin/sh",
+                        "/work/test.sh",
+                    ]
+                )
+            assert rc == 0
+            parsed = json.loads(out_pass.getvalue())
+            assert parsed["schema_version"] == SUITE_RECEIPT_SCHEMA_VERSION
+            assert parsed["verdict"] == "PASS"
+            assert json.loads(receipt_path.read_text(encoding="utf-8")) == parsed
+
+            fail_res = ml.MultilingualSuiteResult(
+                ecosystem="posix",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                oci_image_digest="docker.io/library/python@sha256:" + "a" * 64,
+                container_name="proofrig-ml-posix-2",
+                ok=True,
+                passed=False,
+                exit_code=1,
+                timed_out=False,
+                wall_time_ms=10.0,
+                stdout_tail="",
+                stderr_tail="",
+                verdict="FAIL",
+                cli_exit_code=1,
+            )
+            with (
+                mock.patch.object(cli_mod, "run_suite_in_offline_oci", return_value=fail_res),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                assert cli_mod.main(["suite", "--ecosystem", "posix", "--workspace", str(ws), "--", "/bin/false"]) == 1
+
+            out_err = io.StringIO()
+            with (
+                mock.patch.object(
+                    cli_mod,
+                    "run_suite_in_offline_oci",
+                    side_effect=ml.SandboxError("runtime pipe closed"),
+                ),
+                contextlib.redirect_stdout(out_err),
+            ):
+                rc_err = cli_mod.main(
+                    ["suite", "--ecosystem", "posix", "--workspace", str(ws), "--json", "--", "/bin/true"]
+                )
+            assert rc_err == 3
+            err_doc = json.loads(out_err.getvalue())
+            assert err_doc["runner_fault_kind"] == "transport_fault"
+            assert err_doc["verdict"] == "UNDETERMINED"
+
+            abort_res = ml.MultilingualSuiteResult(
+                ecosystem="posix",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                oci_image_digest="docker.io/library/python@sha256:" + "b" * 64,
+                container_name="proofrig-ml-canary-1",
+                ok=False,
+                passed=False,
+                exit_code=137,
+                timed_out=False,
+                wall_time_ms=25.0,
+                stdout_tail="",
+                stderr_tail="PROOFRIG_CANARY_ABORT",
+                verdict="UNDETERMINED",
+                cli_exit_code=3,
+                runner_fault_kind="runner_abort",
+            )
+            canary_ok = CanaryCrashCheckResult(
+                mode="sigkill",
+                expected_fault_kind="runner_abort",
+                expected_cli_exit_code=3,
+                canary_verified=True,
+                suite_result=abort_res,
+            )
+            out_can = io.StringIO()
+            with (
+                mock.patch.object(cli_mod, "run_canary_crash_check", return_value=canary_ok),
+                contextlib.redirect_stdout(out_can),
+            ):
+                rc_can = cli_mod.main(
+                    [
+                        "suite",
+                        "--canary-crash",
+                        "--receipt-out",
+                        str(canary_receipt_path),
+                        "--json",
+                    ]
+                )
+            assert rc_can == 3
+            can_doc = json.loads(out_can.getvalue())
+            assert can_doc["schema_version"] == CANARY_RECEIPT_SCHEMA_VERSION
+            assert can_doc["canary_verified"] is True
+            assert json.loads(canary_receipt_path.read_text(encoding="utf-8")) == can_doc
+
+            canary_bad = CanaryCrashCheckResult(
+                mode="sigkill",
+                expected_fault_kind="runner_abort",
+                expected_cli_exit_code=3,
+                canary_verified=False,
+                suite_result=pass_res,
+                error="did not abort",
+            )
+            with (
+                mock.patch.object(cli_mod, "run_canary_crash_check", return_value=canary_bad),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                assert cli_mod.main(["suite", "--canary-crash", "--json"]) == 1
+
+    def test_suite_cli_receipt_write_failure_prints_verdict_first(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-suite-wf-") as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            receipt_path = root / "receipt.json"
+            pass_res = ml.MultilingualSuiteResult(
+                ecosystem="posix",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                oci_image_digest="docker.io/library/python@sha256:" + "a" * 64,
+                container_name="proofrig-ml-posix-wf",
+                ok=True,
+                passed=True,
+                exit_code=0,
+                timed_out=False,
+                wall_time_ms=10.0,
+                stdout_tail="TAP version 13\n1..1\nok 1\n",
+                stderr_tail="",
+                summary=ParsedTestSummary(passed=1, failed=0, skipped=0, total=1, parser="tap"),
+                verdict="PASS",
+                cli_exit_code=0,
+            )
+            out_write_fail = io.StringIO()
+            err_write_fail = io.StringIO()
+            with (
+                mock.patch.object(cli_mod, "run_suite_in_offline_oci", return_value=pass_res),
+                mock.patch.object(cli_mod, "write_json_receipt_atomic", side_effect=OSError("disk full")),
+                contextlib.redirect_stdout(out_write_fail),
+                contextlib.redirect_stderr(err_write_fail),
+            ):
+                rc_wf = cli_mod.main(
+                    [
+                        "suite",
+                        "--ecosystem",
+                        "posix",
+                        "--workspace",
+                        str(ws),
+                        "--receipt-out",
+                        str(receipt_path),
+                        "--json",
+                        "--",
+                        "/bin/sh",
+                        "/work/test.sh",
+                    ]
+                )
+            assert rc_wf == 2
+            assert json.loads(out_write_fail.getvalue())["verdict"] == "PASS"
+            assert "disk full" in err_write_fail.getvalue()
+
+    def test_inspect_container_state_failure_paths(self) -> None:
+        cases = (
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["podman", "inspect"], timeout=10.0),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="{bad json", stderr=""),
+            ),
+            mock.patch.object(
+                ml.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr=""),
+            ),
+        )
+        for patcher in cases:
+            with patcher:
+                assert ml._inspect_container_state("/usr/bin/podman", "c1", timeout_sec=5.0) == (False, "", False)
+
+    def test_validate_and_write_receipt_atomic_rejections_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-receipt-atomic-") as tmp:
+            root = Path(tmp)
+            target = root / "target.json"
+            target.write_text("original", encoding="utf-8")
+            link = root / "link.json"
+            link.symlink_to(target)
+            bad_parent = target / "child.json"
+            dest = root / "out.json"
+
+            for bad_path in (link, root, bad_parent):
+                _expect_validation_error(lambda p=bad_path: validate_receipt_output_path(p), str(bad_path))
+                _expect_validation_error(lambda p=bad_path: write_json_receipt_atomic(p, {"ok": True}), str(bad_path))
+            assert target.read_text(encoding="utf-8") == "original"
+
+            seen_error: OSError | None = None
+            with mock.patch.object(Path, "replace", side_effect=OSError("rename failed")):
+                try:
+                    write_json_receipt_atomic(dest, {"ok": True})
+                except OSError as exc:
+                    seen_error = exc
+            assert seen_error is not None
+            assert "rename failed" in str(seen_error)
+            assert not dest.exists()
+            assert list(root.glob("*.tmp")) == []
 
 
 class MultilingualSandboxContainerE2ETests(unittest.TestCase):
@@ -1083,6 +1902,9 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
             assert res.ok is False
             assert res.passed is False
             assert res.image_missing is True, res
+            assert res.verdict == "UNDETERMINED"
+            assert res.cli_exit_code == 3
+            assert res.runner_fault_kind == "image_missing"
             assert res.oci_image_digest is None
             assert res.cleanup_failed is False
             assert res.error is not None
@@ -1102,13 +1924,16 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
                     image=DEFAULT_IMAGE,
                     command=("/bin/sh", "/work/hang.sh"),
                     timeout_sec=2.0,
-                    cleanup_timeout_sec=4.0,
+                    cleanup_timeout_sec=15.0,
                 ),
                 ws,
             )
             assert res.ok is False
             assert res.passed is False
             assert res.timed_out is True
+            assert res.verdict == "FAIL"
+            assert res.cli_exit_code == 1
+            assert res.runner_fault_kind is None
             assert res.cleanup_failed is False
             assert "ML_HANG_STARTED" in res.stderr_tail
 
@@ -1157,6 +1982,219 @@ class MultilingualSandboxContainerE2ETests(unittest.TestCase):
     def test_sandbox_config_type_exported_for_runtime_compatibility(self) -> None:
         # Sanity check that runtime SandboxConfig defaults remain aligned with multilingual runner.
         assert SandboxConfig().image == DEFAULT_IMAGE
+
+    def test_live_candidate_sigsegv_vs_runner_abort_oom_and_cli_exit3(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-sig-") as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+
+            segv_res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/bin/sh", "-c", "printf 'TAP version 13\\n1..2\\nok 1\\n'; kill -SEGV $$"),
+                    timeout_sec=20.0,
+                ),
+                ws,
+            )
+            assert segv_res.verdict == "FAIL", segv_res
+            assert segv_res.cli_exit_code == 1, segv_res
+            assert segv_res.ok is True, segv_res
+            assert segv_res.passed is False, segv_res
+            assert segv_res.oom_killed is False, segv_res
+            assert segv_res.candidate_signal == "SIGSEGV", segv_res
+            assert segv_res.runner_fault_kind is None, segv_res
+
+            oom_canary = run_canary_crash_check(image=DEFAULT_IMAGE, mode="oom", timeout_sec=25.0)
+            assert oom_canary.canary_verified is True, oom_canary
+            assert oom_canary.suite_result.oom_killed is True, oom_canary
+            assert oom_canary.suite_result.runner_fault_kind == "container_oom", oom_canary
+            assert oom_canary.suite_result.cli_exit_code == 3, oom_canary
+
+            sig_receipt = root / "canary-sigkill.json"
+            sig_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "suite",
+                    "--canary-crash",
+                    "--image",
+                    DEFAULT_IMAGE,
+                    "--receipt-out",
+                    str(sig_receipt),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert sig_proc.returncode == 3, sig_proc.stdout + sig_proc.stderr
+            sig_doc = json.loads(sig_proc.stdout)
+            assert sig_doc["canary_verified"] is True, sig_doc
+            assert sig_doc["observed_fault_kind"] == "runner_abort", sig_doc
+            assert json.loads(sig_receipt.read_text(encoding="utf-8")) == sig_doc
+
+            miss_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "suite",
+                    "--canary-crash",
+                    "--image",
+                    "docker.io/library/proofrig-unpulled-canary:0.0.0",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert miss_proc.returncode == 1, miss_proc.stdout + miss_proc.stderr
+            miss_doc = json.loads(miss_proc.stdout)
+            assert miss_doc["canary_verified"] is False, miss_doc
+            assert miss_doc["image_missing"] is True, miss_doc
+
+            unparse_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "suite",
+                    "--ecosystem",
+                    "posix",
+                    "--workspace",
+                    str(ws),
+                    "--image",
+                    DEFAULT_IMAGE,
+                    "--json",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "printf 'hello without summary\\n'",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert unparse_proc.returncode == 3, unparse_proc.stdout + unparse_proc.stderr
+            unparse_doc = json.loads(unparse_proc.stdout)
+            assert unparse_doc["runner_fault_kind"] == "unparseable_output", unparse_doc
+
+            grade_miss = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "engine.cli",
+                    "grade",
+                    "--scenario",
+                    "pr01",
+                    "--kind",
+                    "spec",
+                    "--image",
+                    "docker.io/library/proofrig-unpulled-grade:0.0.0",
+                ],
+                input="def check(t): return True\n",
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert grade_miss.returncode == 3, grade_miss.stdout + grade_miss.stderr
+            assert "UNDETERMINED" in grade_miss.stderr, grade_miss.stderr
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            names = set(ps.stdout.splitlines())
+            for cname in (
+                segv_res.container_name,
+                oom_canary.suite_result.container_name,
+                sig_doc["container_name"],
+                unparse_doc["container_name"],
+            ):
+                assert cname not in names, f"Container leaked: {cname}"
+
+    def test_live_child_oom_detected_on_exit_zero_and_one_with_inspect_exit_state(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-child-oom-") as tmp:
+            ws = Path(tmp)
+            container_names: list[str] = []
+            for label, tail in (
+                ("exit1", "exit 1\n"),
+                ("exit0_tap", "printf 'TAP version 13\\n1..1\\nok 1\\n'\nexit 0\n"),
+            ):
+                script = ws / f"child_oom_{label}.sh"
+                script.write_text(
+                    '#!/bin/sh\n(x=0123456789abcdef; while :; do x="$x$x"; done) >/dev/null 2>&1 || true\n' + tail,
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                res = run_suite_in_offline_oci(
+                    MultilingualSuiteConfig(
+                        ecosystem="posix",
+                        image=DEFAULT_IMAGE,
+                        command=("/bin/sh", f"/work/{script.name}"),
+                        timeout_sec=25.0,
+                        cleanup_timeout_sec=30.0,
+                        memory_limit="16m",
+                        memory_swap="16m",
+                        inspect_exit_state=True,
+                    ),
+                    ws,
+                )
+                container_names.append(res.container_name)
+                assert res.verdict == "UNDETERMINED", (label, res)
+                assert res.cli_exit_code == 3, (label, res)
+                assert res.runner_fault_kind == "container_oom", (label, res)
+                assert res.oom_killed is True, (label, res)
+                assert res.cleanup_failed is False, (label, res)
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            names = set(ps.stdout.splitlines())
+            for cname in container_names:
+                assert cname not in names, f"Container leaked: {cname}"
+
+    def test_live_missing_command_returns_launch_failed_exit_3(self) -> None:
+        _, runtime_bin = detect_runtime()
+        with tempfile.TemporaryDirectory(prefix="proofrig-ml-missing-cmd-") as tmp:
+            res = run_suite_in_offline_oci(
+                MultilingualSuiteConfig(
+                    ecosystem="posix",
+                    image=DEFAULT_IMAGE,
+                    command=("/nonexistent-proofrig-binary",),
+                    timeout_sec=20.0,
+                ),
+                Path(tmp),
+            )
+            assert res.verdict == "UNDETERMINED", res
+            assert res.cli_exit_code == 3, res
+            assert res.runner_fault_kind == "launch_failed", res
+            assert res.cleanup_failed is False, res
+
+            ps = subprocess.run(
+                [runtime_bin, "ps", "-a", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            assert res.container_name not in set(ps.stdout.splitlines())
 
 
 if __name__ == "__main__":

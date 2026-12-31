@@ -1,8 +1,9 @@
-"""ProofRig command-line interface (`init`, `grade`, `eval`, `pack`, `oap-score`, `harbor`, `inspect`, `serve`)."""
+"""ProofRig CLI (`init`, `grade`, `eval`, `pack`, `suite`, `oap-score`, `harbor`, `inspect`, `serve`)."""
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.metadata
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict
 from pathlib import Path
@@ -44,9 +46,27 @@ from engine.pack import (
     validate_open_pack,
 )
 from engine.public_release import export_public_release_repo
+from engine.sandbox.multilingual import (
+    CacheMount,
+    CanaryCrashCheckResult,
+    CanaryCrashMode,
+    EcosystemKind,
+    MultilingualSuiteConfig,
+    MultilingualSuiteResult,
+    ParserKind,
+    canary_result_to_receipt,
+    run_canary_crash_check,
+    run_suite_in_offline_oci,
+    suite_result_to_receipt,
+)
 from engine.sandbox.runtime import (
+    DEFAULT_CLEANUP_TIMEOUT_SEC,
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    EXIT_FAIL,
+    EXIT_PASS,
+    EXIT_UNDETERMINED,
+    EXIT_USAGE_ERROR,
     IsolatedScenarioId,
     IsolationMode,
     RuntimeKind,
@@ -55,11 +75,15 @@ from engine.sandbox.runtime import (
     SandboxValidationError,
     SubmissionKind,
     grade_submission_in_sandbox,
+    is_sandbox_runner_fault,
+    validate_receipt_output_path,
     validate_seed_salt,
+    write_json_receipt_atomic,
 )
 
 _HUMAN_STDERR_TAIL_MAX_CHARS = 800
 _HUMAN_STDERR_TAIL_MAX_LINES = 15
+_SERVER_HTTP_GRACE_SEC = 15.0
 
 
 def _proofrig_version() -> str:
@@ -98,6 +122,29 @@ def _cmd_init(scenario_raw: str, dest: Path, *, force: bool) -> int:
     return 0
 
 
+def _http_error_payload(
+    fallback_meta: dict[str, Any],
+    url: str,
+    exc: urllib.error.HTTPError,
+) -> dict[str, Any]:
+    try:
+        body = exc.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError) as read_exc:
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} failed while sending HTTP {exc.code} response body: {read_exc}",
+        }
+    runner_fault = exc.code >= 500
+    try:
+        err_parsed = json.loads(body)
+        if isinstance(err_parsed, dict):
+            return {**fallback_meta, "runner_fault": runner_fault, **err_parsed}
+    except json.JSONDecodeError:
+        pass
+    return {**fallback_meta, "runner_fault": runner_fault, "error": f"HTTP {exc.code}: {body}"}
+
+
 def _submit_over_http(
     server_url: str,
     *,
@@ -127,25 +174,33 @@ def _submit_over_http(
         "wall_time_ms": 0.0,
     }
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec + 15.0) as resp:
-            return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
+        with urllib.request.urlopen(req, timeout=timeout_sec + _SERVER_HTTP_GRACE_SEC) as resp:
+            raw_body = resp.read()
+        parsed = json.loads(raw_body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(body)
-            if isinstance(parsed, dict):
-                return {**fallback_meta, **parsed}
-        except json.JSONDecodeError:
-            pass
-        return {**fallback_meta, "error": f"HTTP {exc.code}: {body}"}
+        return _http_error_payload(fallback_meta, url, exc)
     except urllib.error.URLError as exc:
         return {
             **fallback_meta,
+            "runner_fault": True,
             "error": (
                 f"Could not reach grader server at {url} ({exc.reason}). "
                 "Start the local server with `uv run python -m engine.cli serve`."
             ),
         }
+    except (http.client.HTTPException, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} returned an invalid or truncated response: {exc}",
+        }
+    if not isinstance(parsed, dict):
+        return {
+            **fallback_meta,
+            "runner_fault": True,
+            "error": f"Grader server at {url} returned non-object JSON payload ({type(parsed).__name__}).",
+        }
+    return cast(dict[str, Any], parsed)
 
 
 def _format_schedule_telemetry(scenario: str, telemetry: dict[str, Any]) -> str:
@@ -245,7 +300,9 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
     passed = bool(payload.get("passed"))
     ok = bool(payload.get("ok"))
     out = stream if stream is not None else (sys.stdout if ok else sys.stderr)
-    verdict = "PASS" if passed else ("FAIL" if ok else "ERROR")
+    verdict = (
+        "PASS" if passed else ("FAIL" if ok else ("UNDETERMINED" if is_sandbox_runner_fault(payload) else "ERROR"))
+    )
     runtime = payload.get("runtime", "unknown")
     wall = payload.get("wall_time_ms", 0.0)
     raw_scenario = str(payload.get("scenario", "")).strip()
@@ -286,6 +343,22 @@ def _print_human_report(payload: dict[str, Any], *, stream: TextIO | None = None
             out.write(f"  {line}\n")
 
 
+def _validate_server_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url:
+        raise SandboxValidationError("--server must be a non-empty URL.")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        raise SandboxValidationError("--server must be a valid http or https URL.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SandboxValidationError(f"--server must be an http or https URL with a host, got {raw_url!r}.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SandboxValidationError(f"--server URL has an invalid port: {raw_url!r}.") from exc
+    return url
+
+
 def _cmd_grade(args: argparse.Namespace) -> int:
     scenario = normalize_scenario_id(args.scenario, allow_private=True)
     isolation_mode = cast(IsolationMode, getattr(args, "isolation_mode", "out-of-container"))
@@ -297,17 +370,16 @@ def _cmd_grade(args: argparse.Namespace) -> int:
         raise SandboxValidationError(
             "--seed-salt cannot be combined with --server. Remove --server to run local rotated grading."
         )
-    if args.server is not None and not args.server.strip():
-        raise SandboxValidationError("--server must be a non-empty URL.")
+    validated_server = _validate_server_url(args.server) if args.server is not None else None
     validated_seed_salt = validate_seed_salt(args.seed_salt)
     source = (
         args.file.read_bytes().decode("utf-8") if args.file is not None else sys.stdin.buffer.read().decode("utf-8")
     )
     label = args.file.name if args.file is not None else "stdin"
 
-    if args.server is not None:
+    if validated_server is not None:
         payload = _submit_over_http(
-            args.server,
+            validated_server,
             scenario=scenario,
             kind=cast(SubmissionKind, args.kind),
             source=source,
@@ -337,8 +409,8 @@ def _cmd_grade(args: argparse.Namespace) -> int:
         _print_human_report(payload)
 
     if not payload.get("ok"):
-        return 2
-    return 0 if payload.get("passed") else 1
+        return EXIT_UNDETERMINED if is_sandbox_runner_fault(payload) else EXIT_USAGE_ERROR
+    return EXIT_PASS if payload.get("passed") else EXIT_FAIL
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
@@ -437,9 +509,337 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             f"failed={summary['failed']} | incomplete={summary['incomplete']} | "
             f"cost_usd={cost_label} | codes={summary['primary_codes']} | output={args.output}\n"
         )
+    if summary["primary_codes"].get("H3", 0) > 0:
+        return EXIT_UNDETERMINED
     if summary["incomplete"] > 0:
-        return 2
-    return 0 if summary["failed"] == 0 else 1
+        return EXIT_USAGE_ERROR
+    return EXIT_PASS if summary["failed"] == 0 else EXIT_FAIL
+
+
+def _parse_suite_env_entries(raw_entries: list[str]) -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    for entry in raw_entries:
+        if "=" not in entry:
+            raise SandboxValidationError(f"Invalid --env value (expected KEY=VALUE): {entry!r}")
+        key, value = entry.split("=", 1)
+        if not key:
+            raise SandboxValidationError(f"Invalid --env key (expected KEY=VALUE): {entry!r}")
+        env_map[key] = value
+    return env_map
+
+
+def _parse_suite_cache_mounts(raw_entries: list[str]) -> tuple[CacheMount, ...]:
+    mounts: list[CacheMount] = []
+    for entry in raw_entries:
+        parts = entry.split(":")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise SandboxValidationError(f"Invalid --cache-mount value (expected HOST:CONTAINER): {entry!r}")
+        mounts.append(CacheMount(host_path=Path(parts[0]), container_path=parts[1]))
+    return tuple(mounts)
+
+
+def _transport_fault_suite_result(
+    *,
+    ecosystem: EcosystemKind,
+    runtime: str | None,
+    image: str,
+    error: str,
+) -> MultilingualSuiteResult:
+    return MultilingualSuiteResult(
+        ecosystem=ecosystem,
+        runtime=runtime or "auto",
+        image=image,
+        oci_image_digest=None,
+        container_name="",
+        ok=False,
+        passed=False,
+        exit_code=-1,
+        timed_out=False,
+        wall_time_ms=0.0,
+        stdout_tail="",
+        stderr_tail="",
+        error=error,
+        verdict="UNDETERMINED",
+        cli_exit_code=EXIT_UNDETERMINED,
+        runner_fault_kind="transport_fault",
+    )
+
+
+def _run_suite_canary_cli(
+    args: argparse.Namespace,
+    command: list[str],
+    *,
+    resolved_image: str,
+    allow_env_override: bool,
+) -> int:
+    conflict_flags = (
+        ("--ecosystem", args.ecosystem is not None),
+        ("--workspace", args.workspace is not None),
+        ("command", bool(command)),
+        ("--workdir", getattr(args, "_workdir_explicit", False)),
+        ("--memory-limit", getattr(args, "_memory_limit_explicit", False)),
+        ("--memory-swap", args.memory_swap is not None),
+        ("--cpus", getattr(args, "_cpus_explicit", False)),
+        ("--pids-limit", getattr(args, "_pids_limit_explicit", False)),
+        ("--tmpfs-size-mb", getattr(args, "_tmpfs_size_mb_explicit", False)),
+        ("--writable-workspace", bool(args.writable_workspace)),
+        ("--env", bool(args.env)),
+        ("--cache-mount", bool(args.cache_mount)),
+        ("--parser", args.parser is not None),
+        ("--inspect-exit-state", bool(args.inspect_exit_state)),
+    )
+    conflicts = [flag for flag, present in conflict_flags if present]
+    if conflicts:
+        raise SandboxValidationError(f"--canary-crash cannot be combined with {', '.join(conflicts)}.")
+
+    mode = cast(CanaryCrashMode, args.canary_mode or "sigkill")
+    try:
+        canary = run_canary_crash_check(
+            image=resolved_image,
+            runtime=cast(RuntimeKind | None, args.runtime),
+            mode=mode,
+            timeout_sec=args.timeout,
+            cleanup_timeout_sec=args.cleanup_timeout,
+            allow_env_image_override=allow_env_override,
+        )
+    except SandboxError as exc:
+        canary = CanaryCrashCheckResult(
+            mode=mode,
+            expected_fault_kind="container_oom" if mode == "oom" else "runner_abort",
+            expected_cli_exit_code=EXIT_UNDETERMINED,
+            canary_verified=False,
+            suite_result=_transport_fault_suite_result(
+                ecosystem="posix",
+                runtime=args.runtime,
+                image=resolved_image,
+                error=str(exc),
+            ),
+            error=str(exc),
+        )
+    receipt = canary_result_to_receipt(canary)
+
+    if args.json:
+        sys.stdout.write(json.dumps(receipt, indent=2) + "\n")
+    else:
+        status = "VERIFIED" if receipt["canary_verified"] else "FAILED"
+        sys.stderr.write(
+            f"CANARY {status} | mode={receipt['mode']} | "
+            f"observed={receipt['observed_verdict']} ({receipt['observed_cli_exit_code']}) | "
+            f"fault={receipt['observed_fault_kind']}\n"
+        )
+        if receipt.get("error"):
+            sys.stderr.write(f"Error: {receipt['error']}\n")
+    if args.receipt_out is not None:
+        write_json_receipt_atomic(args.receipt_out, receipt)
+    return EXIT_UNDETERMINED if receipt["canary_verified"] else EXIT_FAIL
+
+
+def _print_suite_receipt(receipt: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        sys.stdout.write(json.dumps(receipt, indent=2) + "\n")
+        return
+    out = sys.stdout if receipt["verdict"] in {"PASS", "FAIL"} else sys.stderr
+    out.write(
+        f"{receipt['verdict']} | {receipt['ecosystem'].upper()} | "
+        f"runtime={receipt['runtime']} | wall={receipt['wall_time_ms']} ms\n"
+    )
+    if receipt.get("summary") is not None:
+        s = receipt["summary"]
+        out.write(
+            f"  Summary ({s['parser']}): passed={s['passed']} failed={s['failed']} "
+            f"skipped={s['skipped']} total={s['total']}\n"
+        )
+    if receipt.get("runner_fault_kind"):
+        out.write(f"  Runner fault: {receipt['runner_fault_kind']}\n")
+    if receipt.get("candidate_signal"):
+        out.write(f"  Candidate signal: {receipt['candidate_signal']}\n")
+    if receipt.get("error"):
+        out.write(f"Error: {receipt['error']}\n")
+
+
+def _cmd_suite(args: argparse.Namespace) -> int:
+    command = list(args.suite_command)
+    if command and command[0] == "--":
+        command = command[1:]
+
+    if args.receipt_out is not None:
+        validate_receipt_output_path(args.receipt_out)
+    if args.canary_mode is not None and not args.canary_crash:
+        raise SandboxValidationError("--canary-mode requires --canary-crash.")
+
+    resolved_image = args.image if args.image is not None else DEFAULT_IMAGE
+    allow_env_override = args.image is None
+    if args.canary_crash:
+        return _run_suite_canary_cli(
+            args,
+            command,
+            resolved_image=resolved_image,
+            allow_env_override=allow_env_override,
+        )
+
+    if args.ecosystem is None:
+        raise SandboxValidationError("--ecosystem is required unless --canary-crash is passed.")
+    if args.workspace is None:
+        raise SandboxValidationError("--workspace is required unless --canary-crash is passed.")
+    if not command:
+        raise SandboxValidationError("A test command is required after '--' unless --canary-crash is passed.")
+
+    config = MultilingualSuiteConfig(
+        ecosystem=cast(EcosystemKind, args.ecosystem),
+        command=tuple(command),
+        image=resolved_image,
+        runtime=cast(RuntimeKind | None, args.runtime),
+        timeout_sec=args.timeout,
+        cleanup_timeout_sec=args.cleanup_timeout,
+        memory_limit=args.memory_limit,
+        memory_swap=args.memory_swap,
+        cpus=args.cpus,
+        pids_limit=args.pids_limit,
+        tmpfs_size_mb=args.tmpfs_size_mb,
+        writable_workspace=bool(args.writable_workspace),
+        workdir=args.workdir,
+        env=_parse_suite_env_entries(args.env),
+        cache_mounts=_parse_suite_cache_mounts(args.cache_mount),
+        parser_hint=cast(ParserKind | None, args.parser),
+        allow_env_image_override=allow_env_override,
+        inspect_exit_state=bool(args.inspect_exit_state),
+    )
+    try:
+        result = run_suite_in_offline_oci(config, args.workspace)
+    except SandboxError as exc:
+        result = _transport_fault_suite_result(
+            ecosystem=config.ecosystem,
+            runtime=args.runtime,
+            image=resolved_image,
+            error=str(exc),
+        )
+    receipt = suite_result_to_receipt(result, command=command, workspace_dir=args.workspace)
+
+    _print_suite_receipt(receipt, as_json=bool(args.json))
+    if args.receipt_out is not None:
+        write_json_receipt_atomic(args.receipt_out, receipt)
+    return int(receipt["cli_exit_code"])
+
+
+def _add_suite_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_suite = sub.add_parser(
+        "suite",
+        help="Run a multilingual offline OCI test suite or a canary crash check.",
+    )
+    p_suite.add_argument(
+        "--ecosystem",
+        choices=("python", "rust", "go", "node", "posix"),
+        default=None,
+        help="Repository language ecosystem for structured output parsing.",
+    )
+    p_suite.add_argument("--workspace", type=Path, default=None, help="Directory copied into the offline container.")
+    p_suite.add_argument(
+        "--image",
+        default=None,
+        help=f"Preloaded OCI image reference (overrides PROOFRIG_SANDBOX_IMAGE; default: {DEFAULT_IMAGE}).",
+    )
+    p_suite.add_argument(
+        "--runtime",
+        choices=("auto", "podman", "docker"),
+        default=None,
+        help="OCI container runtime binary ('auto', 'podman', or 'docker').",
+    )
+    p_suite.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"Container execution timeout in seconds (default: {DEFAULT_TIMEOUT_SEC:g}).",
+    )
+    p_suite.add_argument(
+        "--cleanup-timeout",
+        type=float,
+        default=DEFAULT_CLEANUP_TIMEOUT_SEC,
+        help=f"Container teardown timeout in seconds (default: {DEFAULT_CLEANUP_TIMEOUT_SEC:g}).",
+    )
+    p_suite.add_argument(
+        "--memory-limit",
+        default="512m",
+        action=_StoreExplicitAction,
+        help="Container memory limit (default: 512m).",
+    )
+    p_suite.add_argument(
+        "--memory-swap",
+        default=None,
+        help="Container memory plus swap limit (must be at least --memory-limit).",
+    )
+    p_suite.add_argument(
+        "--cpus",
+        default="2",
+        action=_StoreExplicitAction,
+        help="Container CPU limit (default: 2).",
+    )
+    p_suite.add_argument(
+        "--pids-limit",
+        type=int,
+        default=256,
+        action=_StoreExplicitAction,
+        help="Maximum container PID count (default: 256).",
+    )
+    p_suite.add_argument(
+        "--tmpfs-size-mb",
+        type=int,
+        default=128,
+        action=_StoreExplicitAction,
+        help="Container /tmp tmpfs size in MiB.",
+    )
+    p_suite.add_argument(
+        "--writable-workspace",
+        action="store_true",
+        help="Mount the copied staging directory writable inside the container.",
+    )
+    p_suite.add_argument(
+        "--workdir",
+        default="/work",
+        action=_StoreExplicitAction,
+        help="Container working directory inside /work.",
+    )
+    p_suite.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Container environment entry in KEY=VALUE form (repeatable).",
+    )
+    p_suite.add_argument(
+        "--cache-mount",
+        action="append",
+        default=[],
+        help="Read-only dependency cache mount in HOST:CONTAINER form (repeatable).",
+    )
+    p_suite.add_argument(
+        "--parser",
+        choices=("pytest", "unittest", "cargo", "go", "node", "tap"),
+        default=None,
+        help="Explicit test output parser override.",
+    )
+    p_suite.add_argument(
+        "--inspect-exit-state",
+        action="store_true",
+        help="Omit --rm to inspect container OOMKilled and runtime state on exit.",
+    )
+    p_suite.add_argument(
+        "--canary-crash",
+        action="store_true",
+        help="Trigger a deliberate runner abort and confirm exit code 3.",
+    )
+    p_suite.add_argument(
+        "--canary-mode",
+        choices=("sigkill", "oom"),
+        default=None,
+        help="Canary abort mode used with --canary-crash ('sigkill' or 'oom').",
+    )
+    p_suite.add_argument("--receipt-out", type=Path, default=None, help="Atomic JSON receipt output path.")
+    p_suite.add_argument("--json", action="store_true", help="Emit JSON receipt to stdout.")
+    p_suite.add_argument(
+        "suite_command",
+        metavar="command",
+        nargs=argparse.REMAINDER,
+        help="Test command to run inside the container (after '--').",
+    )
 
 
 def _add_eval_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -603,6 +1003,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pack_validate.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     _add_eval_subparser(sub)
+    _add_suite_subparser(sub)
     add_oap_score_subparser(sub)
     add_harbor_subparser(sub)
     add_inspect_subparser(sub)
@@ -674,6 +1075,7 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         "grade": _cmd_grade,
         "pack": _cmd_pack,
         "eval": _cmd_eval,
+        "suite": _cmd_suite,
         "oap-score": run_oap_score_cli,
         "harbor": run_harbor_cli,
         "inspect": run_inspect_cli,
@@ -702,9 +1104,12 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(exc.signum, signal.SIG_DFL)
             os.kill(os.getpid(), exc.signum)
         return 128 + exc.signum
-    except (SandboxValidationError, SandboxError, OSError, UnicodeDecodeError, ValueError, NotImplementedError) as exc:
+    except SandboxError as exc:
         sys.stderr.write(f"Error: {exc}\n")
-        return 2
+        return EXIT_UNDETERMINED
+    except (SandboxValidationError, OSError, UnicodeDecodeError, ValueError, NotImplementedError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return EXIT_USAGE_ERROR
     finally:
         if install_sigterm and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)

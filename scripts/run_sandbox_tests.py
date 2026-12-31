@@ -67,6 +67,7 @@ FAST_CONTRACT_TARGETS: tuple[str, ...] = (
     "tests.test_stage_b_adapters",
     "tests.test_sandbox_runner.SandboxValidationAndCliTests",
     "tests.test_api_and_starters.StarterArchiveContractTests",
+    "tests.test_api_and_starters.CliServerTransportFaultTests",
     "tests.test_eval_and_packs.PackAndEvalFastContractTests",
     "tests.test_private_pack_eval",
     "tests.test_seed_salt",

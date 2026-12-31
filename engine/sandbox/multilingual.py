@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
 import posixpath
@@ -11,19 +12,26 @@ import secrets
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from engine.sandbox.runtime import (
     _OCI_LAUNCH_FAILURE_EXIT_CODES,
+    CANDIDATE_CRASH_SIGNALS,
     DEFAULT_CLEANUP_TIMEOUT_SEC,
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    EXIT_FAIL,
+    EXIT_PASS,
+    EXIT_UNDETERMINED,
     MAX_OUTPUT_BYTES,
+    RUNNER_ABORT_SIGNAL_EXIT_CODES,
     STDERR_TAIL_CHARS,
     RuntimeKind,
     SandboxConfig,
@@ -47,15 +55,34 @@ from engine.sandbox.runtime import (
 
 EcosystemKind = Literal["python", "rust", "go", "node", "posix"]
 ParserKind = Literal["pytest", "unittest", "cargo", "go", "node", "tap"]
+SuiteVerdict = Literal["PASS", "FAIL", "UNDETERMINED"]
+RunnerFaultKind = Literal[
+    "image_missing",
+    "launch_failed",
+    "transport_fault",
+    "cleanup_failed",
+    "container_oom",
+    "runner_abort",
+    "unparseable_output",
+    "cancelled",
+]
+CanaryCrashMode = Literal["sigkill", "oom"]
+
+SUITE_RECEIPT_SCHEMA_VERSION = "proofrig-suite-receipt/v1"
+CANARY_RECEIPT_SCHEMA_VERSION = "proofrig-canary-crash-receipt/v1"
 
 _VALID_ECOSYSTEMS: frozenset[str] = frozenset({"python", "rust", "go", "node", "posix"})
 _VALID_PARSERS: frozenset[str] = frozenset({"pytest", "unittest", "cargo", "go", "node", "tap"})
+_VALID_CANARY_MODES: frozenset[str] = frozenset({"sigkill", "oom"})
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_MEMORY_LIMIT_RE = re.compile(r"^[1-9][0-9]*[kKmMgG]?$")
+_MEMORY_LIMIT_RE = re.compile(r"^([1-9][0-9]*)([kKmMgG]?)$")
+_MEMORY_UNIT_MULTIPLIERS: dict[str, int] = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _SKIPPED_STAGE_NAMES: frozenset[str] = frozenset({"__pycache__", ".git", ".venv", ".mypy_cache", ".ruff_cache"})
 _RESERVED_MOUNT_TARGETS: frozenset[str] = frozenset({"/", "/work", "/tmp", "/etc", "/proc", "/sys", "/dev"})
 _MAX_TAP_LINE_BYTES = 65_536
+_MIN_SIGNAL_EXIT_CODE = 129
+_MAX_SIGNAL_EXIT_CODE = 192
 
 # Never clobber host Podman/Docker session environment variables when running the OCI CLI.
 _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
@@ -71,8 +98,43 @@ _HOST_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
         "XDG_RUNTIME_DIR",
+        "SHELL",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "CDPATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GCONV_PATH",
+        "LOCPATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
     }
 )
+_HOST_RUNTIME_ENV_PREFIXES: tuple[str, ...] = (
+    "PODMAN_",
+    "DOCKER_",
+    "CONTAINER_",
+    "CONTAINERS_",
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "XDG_",
+    "GO",
+)
+_INIT_EXEC_FAILURE_RE = re.compile(r"(?:^|\n)\s*ERROR\s*\(catatonit(?::\d+)?\):\s*failed to exec pid1:", re.IGNORECASE)
+
+
+def _is_host_runtime_env_key(key: str) -> bool:
+    return key in _HOST_RUNTIME_ENV_KEYS or key.startswith(_HOST_RUNTIME_ENV_PREFIXES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +159,7 @@ class MultilingualSuiteConfig:
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
     cleanup_timeout_sec: float = DEFAULT_CLEANUP_TIMEOUT_SEC
     memory_limit: str = "512m"
+    memory_swap: str | None = None
     cpus: str = "2"
     pids_limit: int = 256
     tmpfs_size_mb: int = 128
@@ -107,6 +170,7 @@ class MultilingualSuiteConfig:
     cache_mounts: tuple[CacheMount, ...] = ()
     parser_hint: ParserKind | None = None
     allow_env_image_override: bool = False
+    inspect_exit_state: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +206,24 @@ class MultilingualSuiteResult:
     cleanup_failed: bool = False
     image_missing: bool = False
     summary: ParsedTestSummary | None = None
+    error: str | None = None
+    verdict: SuiteVerdict = "FAIL"
+    cli_exit_code: int = EXIT_FAIL
+    runner_fault_kind: RunnerFaultKind | None = None
+    oom_killed: bool = False
+    container_error: str = ""
+    candidate_signal: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CanaryCrashCheckResult:
+    """Result from running a deliberate runner-abort canary against a local OCI image."""
+
+    mode: CanaryCrashMode
+    expected_fault_kind: RunnerFaultKind
+    expected_cli_exit_code: int
+    canary_verified: bool
+    suite_result: MultilingualSuiteResult
     error: str | None = None
 
 
@@ -187,6 +269,33 @@ def _validate_env_map(env: Mapping[str, str]) -> dict[str, str]:
     return validated
 
 
+def _parse_memory_limit_bytes(raw: str, *, field_name: str) -> int:
+    match = _MEMORY_LIMIT_RE.fullmatch(raw)
+    if match is None:
+        raise SandboxValidationError(f"Invalid {field_name}: {raw!r}")
+    return int(match.group(1)) * _MEMORY_UNIT_MULTIPLIERS[match.group(2).lower()]
+
+
+def _validate_memory_swap_limit(memory_limit: str, memory_swap: str | None) -> None:
+    mem_bytes = _parse_memory_limit_bytes(memory_limit, field_name="memory_limit")
+    if memory_swap is not None:
+        swap_bytes = _parse_memory_limit_bytes(memory_swap, field_name="memory_swap")
+        if swap_bytes < mem_bytes:
+            raise SandboxValidationError(
+                f"memory_swap ({memory_swap!r}) must be greater than or equal to memory_limit ({memory_limit!r})."
+            )
+
+
+def _apply_memory_swap_flag(prefix: list[str], config: MultilingualSuiteConfig) -> None:
+    if config.memory_swap is None:
+        return
+    _validate_memory_swap_limit(config.memory_limit, config.memory_swap)
+    for idx, token in enumerate(prefix):
+        if token == "--memory" and idx + 1 < len(prefix):
+            prefix[idx + 2 : idx + 2] = ["--memory-swap", config.memory_swap]
+            return
+
+
 def _validate_resource_limits(config: MultilingualSuiteConfig) -> None:
     if (
         not math.isfinite(config.timeout_sec)
@@ -195,8 +304,7 @@ def _validate_resource_limits(config: MultilingualSuiteConfig) -> None:
         or config.cleanup_timeout_sec <= 0.0
     ):
         raise SandboxValidationError("timeout_sec and cleanup_timeout_sec must be finite and positive.")
-    if not _MEMORY_LIMIT_RE.fullmatch(config.memory_limit):
-        raise SandboxValidationError(f"Invalid memory_limit: {config.memory_limit!r}")
+    _validate_memory_swap_limit(config.memory_limit, config.memory_swap)
     try:
         cpus_val = float(config.cpus)
     except ValueError as exc:
@@ -268,7 +376,7 @@ def build_runtime_process_env(container_env: Mapping[str, str]) -> dict[str, str
     """Build host OCI CLI env while preserving host Podman/Docker HOME, TMPDIR, and XDG_*."""
     runtime_env = dict(os.environ)
     for key, val in container_env.items():
-        if key not in _HOST_RUNTIME_ENV_KEYS:
+        if not _is_host_runtime_env_key(key):
             runtime_env[key] = val
     return runtime_env
 
@@ -313,6 +421,10 @@ def build_multilingual_container_args(
         raise SandboxError("Unexpected container argument layout from _build_base_container_args.")
 
     prefix = list(base_args[:-1])
+    # Drop --rm only when callers opt in to inspecting .State.OOMKilled/.State.Error before removal.
+    if config.inspect_exit_state and "--rm" in prefix:
+        prefix.remove("--rm")
+    _apply_memory_swap_flag(prefix, config)
     ro_opts = "ro,Z" if selinux_enforcing else "ro"
     rw_opts = "rw,Z" if selinux_enforcing else "rw"
     # Shared dependency caches must use `:ro,z` under SELinux Enforcing so concurrent containers can read them.
@@ -337,7 +449,7 @@ def build_multilingual_container_args(
         prefix.extend(["-v", f"{mount.host_path.resolve()}:{target}:{cache_ro_opts}"])
 
     for key, val in sorted(env_map.items()):
-        if key in _HOST_RUNTIME_ENV_KEYS:
+        if _is_host_runtime_env_key(key):
             prefix.extend(["-e", f"{key}={val}"])
         else:
             prefix.extend(["-e", key])
@@ -364,6 +476,9 @@ class _ContainerRunCapture:
     err_truncated: bool
     stderr_tap_summary: ParsedTestSummary | None
     cleanup_failed: bool
+    oom_killed: bool = False
+    container_error: str = ""
+    inspect_failed: bool = False
 
 
 class _StreamingTapCounter:
@@ -538,6 +653,38 @@ def _decode_stream_sink(sink: list[_StreamCapture]) -> tuple[str, bool, ParsedTe
     return raw_bytes.decode("utf-8", errors="replace"), capture.truncated, capture.tap_summary
 
 
+def _inspect_container_state(
+    runtime_bin: str,
+    container_name: str,
+    *,
+    timeout_sec: float,
+) -> tuple[bool, str, bool]:
+    """Read `.State.OOMKilled` and `.State.Error` before removing a stopped container."""
+    try:
+        proc = subprocess.run(
+            [runtime_bin, "inspect", "--format", "{{json .State}}", container_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=min(timeout_sec, 10.0),
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return False, "", False
+    if proc.returncode != 0:
+        return False, "", False
+    try:
+        state = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False, "", False
+    if not isinstance(state, dict):
+        return False, "", False
+    oom_killed = bool(state.get("OOMKilled", False))
+    container_error = str(state.get("Error") or "").strip()
+    return oom_killed, container_error, True
+
+
 def _execute_multilingual_container(
     cmd: list[str],
     *,
@@ -548,6 +695,7 @@ def _execute_multilingual_container(
     max_output_bytes: int,
     cancel_event: threading.Event | None,
     env: Mapping[str, str],
+    inspect_exit_state: bool = False,
 ) -> _ContainerRunCapture:
     """Run container with bounded rolling-tail capture and live TAP counting on stdout and stderr."""
     if cancel_event is not None and cancel_event.is_set():
@@ -556,11 +704,8 @@ def _execute_multilingual_container(
     stdout_sink: list[_StreamCapture] = []
     stderr_sink: list[_StreamCapture] = []
     reader_errors: list[Exception] = []
-    timed_out = False
-    cancelled = False
-    removed = False
-    cleanup_failed = False
-    exit_code = -1
+    timed_out, cancelled, removed, cleanup_failed, exit_code = False, False, False, False, -1
+    inspected = (False, "", True)
 
     try:
         proc = subprocess.Popen(
@@ -600,6 +745,8 @@ def _execute_multilingual_container(
             )
             cleanup_failed = not removed
         _join_stream_readers(started_threads, reader_errors, container_name=container_name)
+        if inspect_exit_state and not timed_out and not cancelled:
+            inspected = _inspect_container_state(runtime_bin, container_name, timeout_sec=cleanup_timeout_sec)
     except Exception as exc:
         _, removed = _teardown_container_and_proc(
             proc,
@@ -622,7 +769,8 @@ def _execute_multilingual_container(
         cleanup_failed = not removed
         raise
     finally:
-        if (timed_out or cancelled or exit_code != 0) and not removed and not cleanup_failed:
+        # Remove unconditionally when --rm was omitted for post-exit state inspection.
+        if (inspect_exit_state or timed_out or cancelled or exit_code != 0) and not removed and not cleanup_failed:
             removed = _force_remove_container(runtime_bin, container_name, cleanup_timeout_sec)
             cleanup_failed = not removed
         for thread in started_threads:
@@ -641,6 +789,9 @@ def _execute_multilingual_container(
         err_truncated=err_truncated,
         stderr_tap_summary=stderr_tap_summary,
         cleanup_failed=cleanup_failed,
+        oom_killed=inspected[0],
+        container_error=inspected[1],
+        inspect_failed=not inspected[2],
     )
 
 
@@ -879,6 +1030,9 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
     failed = 0
     skipped = 0
     saw_go_marker = False
+    saw_no_tests_warning = False
+    saw_bare_pass = False
+    saw_unqualified_ok_footer = False
 
     for line in combined.splitlines():
         stripped = line.rstrip()
@@ -892,10 +1046,17 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
             saw_go_marker = True
             verdicts.append((verdict_match.group(1), verdict_match.group(2)))
             continue
-        if "testing: warning: no tests to run" in stripped or "[no test files]" in stripped:
+        if "testing: warning: no tests to run" in stripped:
+            saw_go_marker = True
+            saw_no_tests_warning = True
+        elif "[no test files]" in stripped or "[no tests to run]" in stripped:
             saw_go_marker = True
         if _GO_PKG_FOOTER_RE.match(stripped):
             saw_go_marker = True
+            if stripped == "PASS":
+                saw_bare_pass = True
+            elif stripped.startswith(("ok\t", "ok ")) and "[no tests to run]" not in stripped:
+                saw_unqualified_ok_footer = True
             block_failed = stripped == "FAIL" or stripped.startswith(("FAIL\t", "FAIL "))
             bp, bf, bs = _tally_go_block(started, verdicts, block_failed=block_failed)
             passed += bp
@@ -912,11 +1073,14 @@ def parse_go_test_output(stdout: str, stderr: str = "") -> ParsedTestSummary | N
 
     if not saw_go_marker:
         return None
+    total = passed + failed + skipped
+    if total == 0 and (saw_unqualified_ok_footer or (saw_bare_pass and not saw_no_tests_warning)):
+        return None
     return ParsedTestSummary(
         passed=passed,
         failed=failed,
         skipped=skipped,
-        total=passed + failed + skipped,
+        total=total,
         parser="go",
     )
 
@@ -1090,6 +1254,211 @@ def _clip_tail(raw: str, already_truncated: bool) -> tuple[str, bool]:
     return trimmed, already_truncated
 
 
+def _with_cleanup_note(msg: str, *, cleanup_failed: bool, container_name: str) -> str:
+    if not cleanup_failed:
+        return msg
+    suffix = f"Failed to confirm removal of container {container_name}."
+    return f"{msg} {suffix}".strip() if msg else suffix
+
+
+@dataclass(frozen=True, slots=True)
+class _SuiteClassification:
+    ok: bool
+    passed: bool
+    verdict: SuiteVerdict
+    cli_exit_code: int
+    timed_out: bool = False
+    digest: str | None = None
+    image_missing: bool = False
+    summary: ParsedTestSummary | None = None
+    error: str | None = None
+    runner_fault_kind: RunnerFaultKind | None = None
+    candidate_signal: str | None = None
+
+
+def _classify_exit_signal(
+    *,
+    exit_code: int,
+    oom_killed: bool,
+    container_error: str,
+    inspect_failed: bool,
+    summary: ParsedTestSummary | None,
+) -> _SuiteClassification | None:
+    if oom_killed:
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            runner_fault_kind="container_oom",
+            error=f"Container aborted due to out-of-memory kill (exit code {exit_code}).",
+        )
+    abort_error: str | None = None
+    abort_summary: ParsedTestSummary | None = None
+    if container_error:
+        abort_error = f"Container runtime reported error (exit code {exit_code}): {container_error}"
+    elif inspect_failed:
+        abort_error = (
+            f"Container exited with code {exit_code} and runtime state inspection failed, "
+            "so runner abort or OOM kill could not be ruled out."
+        )
+    elif exit_code < 0 or exit_code in RUNNER_ABORT_SIGNAL_EXIT_CODES:
+        abort_error = f"Container runner aborted with exit code {exit_code}."
+    elif exit_code in CANDIDATE_CRASH_SIGNALS:
+        sig_name = CANDIDATE_CRASH_SIGNALS[exit_code]
+        return _SuiteClassification(
+            ok=True,
+            passed=False,
+            verdict="FAIL",
+            cli_exit_code=EXIT_FAIL,
+            summary=summary,
+            candidate_signal=sig_name,
+            error=f"Candidate test process terminated by signal {sig_name} (exit code {exit_code}).",
+        )
+    elif _MIN_SIGNAL_EXIT_CODE <= exit_code <= _MAX_SIGNAL_EXIT_CODE:
+        abort_error = f"Container exited with unclassified signal code {exit_code}."
+        abort_summary = summary
+    if abort_error is None:
+        return None
+    return _SuiteClassification(
+        ok=False,
+        passed=False,
+        verdict="UNDETERMINED",
+        cli_exit_code=EXIT_UNDETERMINED,
+        runner_fault_kind="runner_abort",
+        summary=abort_summary,
+        error=abort_error,
+    )
+
+
+def _classify_normal_exit(
+    *,
+    exit_code: int,
+    summary: ParsedTestSummary | None,
+    out_truncated: bool,
+    err_truncated: bool,
+    ecosystem: EcosystemKind | None = None,
+) -> _SuiteClassification:
+    if exit_code != 0:
+        return _SuiteClassification(ok=True, passed=False, verdict="FAIL", cli_exit_code=EXIT_FAIL, summary=summary)
+    if summary is None:
+        trunc_note = " after output truncation" if (out_truncated or err_truncated) else ""
+        go_hint = (
+            " (for Go suites, pass -v or -test.v so individual test verdicts are emitted)"
+            if ecosystem == "go" and not (out_truncated or err_truncated)
+            else ""
+        )
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            runner_fault_kind="unparseable_output",
+            error=f"Suite exited 0 without a parseable test summary{trunc_note}{go_hint}.",
+        )
+    if summary.parser in {"cargo", "go"} and out_truncated:
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            runner_fault_kind="unparseable_output",
+            summary=summary,
+            error=f"Suite stdout truncation prevented verifying a complete {summary.parser!r} test summary.",
+        )
+    if summary.failed > 0:
+        return _SuiteClassification(
+            ok=True,
+            passed=False,
+            verdict="FAIL",
+            cli_exit_code=EXIT_FAIL,
+            summary=summary,
+            error=f"Suite exited 0 but parser {summary.parser!r} reported {summary.failed} failing test(s).",
+        )
+    if summary.passed + summary.failed == 0:
+        detail = (
+            f"0 executed tests ({summary.skipped} skipped, expected >= 1 executed)"
+            if summary.skipped > 0
+            else "0 tests executed (expected >= 1)"
+        )
+        return _SuiteClassification(
+            ok=True,
+            passed=False,
+            verdict="FAIL",
+            cli_exit_code=EXIT_FAIL,
+            summary=summary,
+            error=f"Suite exited 0 but parser {summary.parser!r} reported {detail}.",
+        )
+    return _SuiteClassification(ok=True, passed=True, verdict="PASS", cli_exit_code=EXIT_PASS, summary=summary)
+
+
+def _classify_preflight_or_infra(
+    *,
+    config: MultilingualSuiteConfig,
+    runtime_name: str,
+    image: str,
+    oci_image_digest: str | None,
+    container_name: str,
+    stderr_tail: str,
+    exit_code: int,
+    cancelled: bool,
+    timed_out: bool,
+    cleanup_failed: bool,
+) -> _SuiteClassification | None:
+    if cancelled:
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            runner_fault_kind="cancelled",
+            error=_with_cleanup_note(
+                "Multilingual sandbox suite cancelled.",
+                cleanup_failed=cleanup_failed,
+                container_name=container_name,
+            ),
+        )
+    if oci_image_digest is None and _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            image_missing=True,
+            runner_fault_kind="image_missing",
+            error=_with_cleanup_note(
+                _missing_image_message(image, runtime_name=runtime_name),
+                cleanup_failed=cleanup_failed,
+                container_name=container_name,
+            ),
+        )
+    if timed_out:
+        timeout_msg = _with_cleanup_note(
+            f"Multilingual sandbox suite exceeded {config.timeout_sec:.1f}s timeout.",
+            cleanup_failed=cleanup_failed,
+            container_name=container_name,
+        )
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED" if cleanup_failed else "FAIL",
+            cli_exit_code=EXIT_UNDETERMINED if cleanup_failed else EXIT_FAIL,
+            timed_out=True,
+            runner_fault_kind="cleanup_failed" if cleanup_failed else None,
+            error=timeout_msg,
+        )
+    if cleanup_failed:
+        return _SuiteClassification(
+            ok=False,
+            passed=False,
+            verdict="UNDETERMINED",
+            cli_exit_code=EXIT_UNDETERMINED,
+            runner_fault_kind="cleanup_failed",
+            error=f"Failed to confirm removal of container {container_name}.",
+        )
+    return None
+
+
 def _build_suite_result(
     *,
     config: MultilingualSuiteConfig,
@@ -1109,93 +1478,27 @@ def _build_suite_result(
     tap_streamed: bool = False,
     stdout_tap_summary: ParsedTestSummary | None = None,
     stderr_tap_summary: ParsedTestSummary | None = None,
+    oom_killed: bool = False,
+    container_error: str = "",
+    inspect_failed: bool = False,
 ) -> MultilingualSuiteResult:
     stdout_tail, stdout_trunc = _clip_tail(raw_stdout, out_truncated)
     stderr_tail, stderr_trunc = _clip_tail(raw_stderr, err_truncated)
 
-    if cancelled:
-        msg = "Multilingual sandbox suite cancelled."
-        if cleanup_failed:
-            msg += f" Failed to confirm removal of container {container_name}."
-        return MultilingualSuiteResult(
-            ecosystem=config.ecosystem,
-            runtime=runtime_name,
-            image=image,
-            oci_image_digest=oci_image_digest,
-            container_name=container_name,
-            ok=False,
-            passed=False,
-            exit_code=exit_code,
-            timed_out=False,
-            wall_time_ms=wall_ms,
-            stdout_tail=stdout_tail,
-            stderr_tail=stderr_tail,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            cleanup_failed=cleanup_failed,
-            error=msg,
-        )
-
-    if timed_out:
-        msg = f"Multilingual sandbox suite exceeded {config.timeout_sec:.1f}s timeout."
-        if cleanup_failed:
-            msg += f" Failed to confirm removal of container {container_name}."
-        return MultilingualSuiteResult(
-            ecosystem=config.ecosystem,
-            runtime=runtime_name,
-            image=image,
-            oci_image_digest=oci_image_digest,
-            container_name=container_name,
-            ok=False,
-            passed=False,
-            exit_code=exit_code,
-            timed_out=True,
-            wall_time_ms=wall_ms,
-            stdout_tail=stdout_tail,
-            stderr_tail=stderr_tail,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            cleanup_failed=cleanup_failed,
-            error=msg,
-        )
-
-    if _is_missing_local_image_error(stderr_tail, exit_code=exit_code):
-        msg = _missing_image_message(image)
-        if cleanup_failed:
-            msg += f" Failed to confirm removal of container {container_name}."
-        return MultilingualSuiteResult(
-            ecosystem=config.ecosystem,
-            runtime=runtime_name,
-            image=image,
-            oci_image_digest=None,
-            container_name=container_name,
-            ok=False,
-            passed=False,
-            exit_code=exit_code,
-            timed_out=False,
-            wall_time_ms=wall_ms,
-            stdout_tail=stdout_tail,
-            stderr_tail=stderr_tail,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
-            cleanup_failed=cleanup_failed,
-            image_missing=True,
-            error=msg,
-        )
-
-    launch_failed = exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES
-    infra_error = launch_failed or cleanup_failed
-    error_msg: str | None = None
-    if launch_failed:
-        error_msg = f"Container runtime or suite launch failed with exit code {exit_code}."
-    if cleanup_failed:
-        suffix = f"Failed to confirm removal of container {container_name}."
-        error_msg = f"{error_msg} {suffix}".strip() if error_msg else suffix
-
-    summary = (
-        None
-        if launch_failed
-        else parse_test_output(
+    cls = _classify_preflight_or_infra(
+        config=config,
+        runtime_name=runtime_name,
+        image=image,
+        oci_image_digest=oci_image_digest,
+        container_name=container_name,
+        stderr_tail=stderr_tail,
+        exit_code=exit_code,
+        cancelled=cancelled,
+        timed_out=timed_out,
+        cleanup_failed=cleanup_failed,
+    )
+    if cls is None:
+        summary = parse_test_output(
             config.ecosystem,
             raw_stdout,
             raw_stderr,
@@ -1206,30 +1509,60 @@ def _build_suite_result(
             stdout_tap_summary=stdout_tap_summary,
             stderr_tap_summary=stderr_tap_summary,
         )
-    )
-    passed = (not infra_error) and exit_code == 0 and (summary is None or summary.failed == 0)
-    if not infra_error and exit_code == 0 and summary is not None and summary.failed > 0:
-        error_msg = f"Suite exited 0 but parser {summary.parser!r} reported {summary.failed} failing test(s)."
+        cls = _classify_exit_signal(
+            exit_code=exit_code,
+            oom_killed=oom_killed,
+            container_error=container_error,
+            inspect_failed=inspect_failed,
+            summary=summary,
+        )
+        is_launch_failure = summary is None and (
+            exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES
+            or (exit_code != 0 and not raw_stdout.strip() and _INIT_EXEC_FAILURE_RE.search(stderr_tail) is not None)
+        )
+        if cls is None and is_launch_failure:
+            cls = _SuiteClassification(
+                ok=False,
+                passed=False,
+                verdict="UNDETERMINED",
+                cli_exit_code=EXIT_UNDETERMINED,
+                runner_fault_kind="launch_failed",
+                error=f"Container runtime or suite launch failed with exit code {exit_code}.",
+            )
+        elif cls is None:
+            cls = _classify_normal_exit(
+                exit_code=exit_code,
+                summary=summary,
+                out_truncated=out_truncated,
+                err_truncated=err_truncated,
+                ecosystem=config.ecosystem,
+            )
 
     return MultilingualSuiteResult(
         ecosystem=config.ecosystem,
         runtime=runtime_name,
         image=image,
-        oci_image_digest=oci_image_digest,
+        oci_image_digest=None if cls.image_missing else oci_image_digest,
         container_name=container_name,
-        ok=not infra_error,
-        passed=passed,
+        ok=cls.ok,
+        passed=cls.passed,
         exit_code=exit_code,
-        timed_out=False,
+        timed_out=cls.timed_out,
         wall_time_ms=wall_ms,
         stdout_tail=stdout_tail,
         stderr_tail=stderr_tail,
         stdout_truncated=stdout_trunc,
         stderr_truncated=stderr_trunc,
         cleanup_failed=cleanup_failed,
-        image_missing=False,
-        summary=summary,
-        error=error_msg,
+        image_missing=cls.image_missing,
+        summary=cls.summary,
+        error=cls.error,
+        verdict=cls.verdict,
+        cli_exit_code=cls.cli_exit_code,
+        runner_fault_kind=cls.runner_fault_kind,
+        oom_killed=oom_killed,
+        container_error=container_error,
+        candidate_signal=cls.candidate_signal,
     )
 
 
@@ -1289,6 +1622,7 @@ def run_suite_in_offline_oci(
                 max_output_bytes=config.max_output_bytes,
                 cancel_event=cancel_event,
                 env=build_runtime_process_env(validated_env),
+                inspect_exit_state=config.inspect_exit_state,
             )
         finally:
             stage_cleaned = _cleanup_stage_dir(
@@ -1321,18 +1655,201 @@ def run_suite_in_offline_oci(
         tap_streamed=True,
         stdout_tap_summary=capture.stdout_tap_summary,
         stderr_tap_summary=capture.stderr_tap_summary,
+        oom_killed=capture.oom_killed,
+        container_error=capture.container_error,
+        inspect_failed=capture.inspect_failed,
+    )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def suite_result_to_receipt(
+    result: MultilingualSuiteResult,
+    *,
+    command: Sequence[str] = (),
+    workspace_dir: Path | None = None,
+    created_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Serialize a `MultilingualSuiteResult` as a plain inspectable `proofrig-suite-receipt/v1` dict."""
+    summary_dict: dict[str, Any] | None = None
+    if result.summary is not None:
+        summary_dict = {
+            "parser": result.summary.parser,
+            "passed": result.summary.passed,
+            "failed": result.summary.failed,
+            "skipped": result.summary.skipped,
+            "total": result.summary.total,
+            "truncated": result.summary.truncated,
+        }
+    return {
+        "schema_version": SUITE_RECEIPT_SCHEMA_VERSION,
+        "created_at_utc": created_at_utc or _utc_now_iso(),
+        "verdict": result.verdict,
+        "cli_exit_code": result.cli_exit_code,
+        "ok": result.ok,
+        "passed": result.passed,
+        "runner_fault_kind": result.runner_fault_kind,
+        "candidate_signal": result.candidate_signal,
+        "oom_killed": result.oom_killed,
+        "container_error": result.container_error,
+        "ecosystem": result.ecosystem,
+        "runtime": result.runtime,
+        "image": result.image,
+        "oci_image_digest": result.oci_image_digest,
+        "container_name": result.container_name,
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "cleanup_failed": result.cleanup_failed,
+        "image_missing": result.image_missing,
+        "wall_time_ms": result.wall_time_ms,
+        "command": list(command),
+        "workspace_dir": str(workspace_dir) if workspace_dir is not None else None,
+        "summary": summary_dict,
+        "stdout_truncated": result.stdout_truncated,
+        "stderr_truncated": result.stderr_truncated,
+        "stdout_tail": result.stdout_tail,
+        "stderr_tail": result.stderr_tail,
+        "error": result.error,
+    }
+
+
+def canary_result_to_receipt(
+    result: CanaryCrashCheckResult,
+    *,
+    created_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Serialize a `CanaryCrashCheckResult` as a plain inspectable canary receipt."""
+    sr = result.suite_result
+    return {
+        "schema_version": CANARY_RECEIPT_SCHEMA_VERSION,
+        "created_at_utc": created_at_utc or _utc_now_iso(),
+        "mode": result.mode,
+        "canary_verified": result.canary_verified,
+        "expected_cli_exit_code": result.expected_cli_exit_code,
+        "expected_fault_kind": result.expected_fault_kind,
+        "observed_cli_exit_code": sr.cli_exit_code,
+        "observed_verdict": sr.verdict,
+        "observed_fault_kind": sr.runner_fault_kind,
+        "oom_killed": sr.oom_killed,
+        "container_error": sr.container_error,
+        "image": sr.image,
+        "oci_image_digest": sr.oci_image_digest,
+        "runtime": sr.runtime,
+        "container_name": sr.container_name,
+        "exit_code": sr.exit_code,
+        "image_missing": sr.image_missing,
+        "cleanup_failed": sr.cleanup_failed,
+        "timed_out": sr.timed_out,
+        "wall_time_ms": sr.wall_time_ms,
+        "stdout_tail": sr.stdout_tail,
+        "stderr_tail": sr.stderr_tail,
+        "error": result.error,
+    }
+
+
+def run_canary_crash_check(
+    *,
+    image: str = DEFAULT_IMAGE,
+    runtime: RuntimeKind | None = None,
+    mode: CanaryCrashMode = "sigkill",
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    cleanup_timeout_sec: float = DEFAULT_CLEANUP_TIMEOUT_SEC,
+    allow_env_image_override: bool = False,
+) -> CanaryCrashCheckResult:
+    """Trigger a deliberate runner abort on a local OCI image and verify exit 3 (`UNDETERMINED`)."""
+    if mode not in _VALID_CANARY_MODES:
+        raise SandboxValidationError(f"Unsupported canary crash mode: {mode!r}")
+    if mode == "sigkill":
+        cmd: tuple[str, ...] = ("/bin/sh", "-c", "printf 'PROOFRIG_CANARY_ABORT\\n' >&2; kill -KILL $$")
+        expected_fault_kind: RunnerFaultKind = "runner_abort"
+        memory_limit = "512m"
+        memory_swap: str | None = None
+        inspect_exit_state = False
+        effective_cleanup_timeout = cleanup_timeout_sec
+    else:
+        cmd = (
+            "/bin/sh",
+            "-c",
+            "printf 'PROOFRIG_CANARY_OOM\\n' >&2; x=0123456789abcdef; while :; do x=\"$x$x\"; done",
+        )
+        expected_fault_kind = "container_oom"
+        memory_limit = "16m"
+        memory_swap = "16m"
+        inspect_exit_state = True
+        effective_cleanup_timeout = max(cleanup_timeout_sec, 30.0)
+
+    cfg = MultilingualSuiteConfig(
+        ecosystem="posix",
+        command=cmd,
+        image=image,
+        runtime=runtime,
+        timeout_sec=timeout_sec,
+        cleanup_timeout_sec=effective_cleanup_timeout,
+        memory_limit=memory_limit,
+        memory_swap=memory_swap,
+        allow_env_image_override=allow_env_image_override,
+        inspect_exit_state=inspect_exit_state,
+    )
+    with tempfile.TemporaryDirectory(prefix="proofrig-canary-ws-") as tmp_ws:
+        res = run_suite_in_offline_oci(cfg, Path(tmp_ws))
+
+    digest_ok = bool(res.oci_image_digest and "sha256:" in res.oci_image_digest)
+    canary_verified = (
+        not res.image_missing
+        and not res.cleanup_failed
+        and not res.timed_out
+        and res.verdict == "UNDETERMINED"
+        and res.cli_exit_code == EXIT_UNDETERMINED
+        and res.runner_fault_kind == expected_fault_kind
+        and digest_ok
+    )
+    error: str | None = None
+    if not canary_verified:
+        reasons: list[str] = []
+        if res.image_missing:
+            reasons.append("local image is missing")
+        if res.cleanup_failed:
+            reasons.append("container cleanup failed")
+        if res.timed_out:
+            reasons.append("canary timed out")
+        if not digest_ok:
+            reasons.append("missing resolved sha256 image digest")
+        if res.verdict != "UNDETERMINED" or res.cli_exit_code != EXIT_UNDETERMINED:
+            reasons.append(f"got verdict={res.verdict} cli_exit_code={res.cli_exit_code} (expected UNDETERMINED / 3)")
+        if res.runner_fault_kind != expected_fault_kind:
+            reasons.append(f"got runner_fault_kind={res.runner_fault_kind!r} (expected {expected_fault_kind!r})")
+        if res.error:
+            reasons.append(res.error)
+        error = f"Canary crash check ({mode}) failed: " + "; ".join(reasons)
+
+    return CanaryCrashCheckResult(
+        mode=mode,
+        expected_fault_kind=expected_fault_kind,
+        expected_cli_exit_code=EXIT_UNDETERMINED,
+        canary_verified=canary_verified,
+        suite_result=res,
+        error=error,
     )
 
 
 __all__ = [
+    "CANARY_RECEIPT_SCHEMA_VERSION",
+    "SUITE_RECEIPT_SCHEMA_VERSION",
     "CacheMount",
+    "CanaryCrashCheckResult",
+    "CanaryCrashMode",
     "EcosystemKind",
     "MultilingualSuiteConfig",
     "MultilingualSuiteResult",
     "ParsedTestSummary",
     "ParserKind",
+    "RunnerFaultKind",
+    "SuiteVerdict",
     "build_multilingual_container_args",
     "build_runtime_process_env",
+    "canary_result_to_receipt",
     "parse_cargo_test_output",
     "parse_go_test_output",
     "parse_node_test_output",
@@ -1340,5 +1857,7 @@ __all__ = [
     "parse_tap_output",
     "parse_test_output",
     "parse_unittest_output",
+    "run_canary_crash_check",
     "run_suite_in_offline_oci",
+    "suite_result_to_receipt",
 ]

@@ -32,7 +32,7 @@ MAX_SUBMISSION_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024
 MAX_SEED_SALT_BYTES = 256
 DEFAULT_TIMEOUT_SEC = 45.0
-DEFAULT_CLEANUP_TIMEOUT_SEC = 5.0
+DEFAULT_CLEANUP_TIMEOUT_SEC = 15.0
 RUNTIME_PROBE_TIMEOUT_SEC = 10.0
 STDERR_TAIL_CHARS = 2000
 
@@ -174,8 +174,87 @@ class SandboxStarterTestResult:
     tests_ran: int | None = None
 
 
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_USAGE_ERROR = 2
+EXIT_UNDETERMINED = 3
 _OCI_LAUNCH_FAILURE_EXIT_CODES: frozenset[int] = frozenset({125, 126, 127})
+RUNNER_ABORT_SIGNAL_EXIT_CODES: frozenset[int] = frozenset({129, 130, 131, 137, 143})
+CANDIDATE_CRASH_SIGNALS: Mapping[int, str] = {
+    132: "SIGILL",
+    133: "SIGTRAP",
+    134: "SIGABRT",
+    135: "SIGBUS",
+    136: "SIGFPE",
+    139: "SIGSEGV",
+    141: "SIGPIPE",
+    142: "SIGALRM",
+    159: "SIGSYS",
+}
 _UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+
+
+def is_sandbox_runner_fault(payload: Mapping[str, Any]) -> bool:
+    """Return True when a non-ok sandbox payload represents a runner fault (exit 3)."""
+    if payload.get("ok"):
+        return False
+    if any(
+        bool(payload.get(key))
+        for key in (
+            "image_missing",
+            "cleanup_failed",
+            "protocol_error",
+            "runner_fault",
+            "runner_fault_kind",
+            "oom_killed",
+        )
+    ):
+        return True
+    if not bool(payload.get("timed_out")):
+        exit_code = payload.get("exit_code")
+        if (
+            isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and (
+                exit_code in _OCI_LAUNCH_FAILURE_EXIT_CODES
+                or exit_code < 0
+                or exit_code in RUNNER_ABORT_SIGNAL_EXIT_CODES
+            )
+        ):
+            return True
+    return False
+
+
+def write_json_receipt_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write a pretty UTF-8 JSON receipt atomically without following target symlinks."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise SandboxValidationError(
+            f"Receipt output path must be a regular file path, not a directory or symlink: {path}"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+    return path
+
+
 _MISSING_IMAGE_MARKERS: tuple[str, ...] = (
     "image not known",
     "unable to find image",
@@ -866,9 +945,14 @@ def _force_remove_container(runtime_bin: str, container_name: str, timeout_sec: 
 
     Returns True when the container is confirmed removed or already absent.
     """
+    rm_cmd = (
+        [runtime_bin, "rm", "-f", "--time", "0", container_name]
+        if Path(runtime_bin).name == "podman"
+        else [runtime_bin, "rm", "-f", container_name]
+    )
     try:
         proc = subprocess.run(
-            [runtime_bin, "rm", "-f", container_name],
+            rm_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,

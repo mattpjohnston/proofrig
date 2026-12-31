@@ -311,6 +311,94 @@ class SandboxValidationAndCliTests(unittest.TestCase):
             assert resolve_effective_image(seen_cfgs[1]) == "localhost/env-override:1"
             assert seen_modes[1] == "in-container"
 
+    def test_sandbox_cli_exit3_runner_fault_vs_usage_error(self) -> None:
+        out_exc = io.StringIO()
+        with (
+            mock.patch.object(
+                sandbox_cli,
+                "grade_submission_in_sandbox",
+                side_effect=sandbox_cli.SandboxError("podman crashed"),
+            ),
+            mock.patch.object(sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t): return True\n"))),
+            contextlib.redirect_stdout(out_exc),
+        ):
+            rc_err = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec"])
+        assert rc_err == 3
+        err_payload = json.loads(out_exc.getvalue())
+        assert err_payload["verdict"] == "UNDETERMINED"
+        assert err_payload["runner_fault"] is True
+
+        for fault_fields in (
+            {"image_missing": True, "exit_code": 125},
+            {"cleanup_failed": True, "exit_code": 0},
+            {"protocol_error": True, "exit_code": 0},
+        ):
+            fake_fault = SandboxGradeResult(
+                scenario="pr01",
+                submission_kind="spec",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                container_name="proofrig-iso-spec-0123456789abcdef",
+                ok=False,
+                passed=False,
+                timed_out=False,
+                exit_code=int(fault_fields["exit_code"]),
+                wall_time_ms=1.0,
+                error="runner fault",
+                image_missing=bool(fault_fields.get("image_missing", False)),
+                cleanup_failed=bool(fault_fields.get("cleanup_failed", False)),
+                protocol_error=bool(fault_fields.get("protocol_error", False)),
+                submission_id="sub-0123456789abcdef",
+            )
+            out_fault = io.StringIO()
+            with (
+                mock.patch.object(sandbox_cli, "grade_submission_in_sandbox", return_value=fake_fault),
+                mock.patch.object(
+                    sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t): return True\n"))
+                ),
+                contextlib.redirect_stdout(out_fault),
+            ):
+                rc_fault = sandbox_cli.main(["--scenario", "pr01", "--kind", "spec"])
+            assert rc_fault == 3, (fault_fields, rc_fault)
+
+        fake_syntax = SandboxGradeResult(
+            scenario="pr01",
+            submission_kind="spec",
+            runtime="podman",
+            image=DEFAULT_IMAGE,
+            container_name="proofrig-iso-spec-0123456789abcdef",
+            ok=False,
+            passed=False,
+            timed_out=False,
+            exit_code=1,
+            wall_time_ms=1.0,
+            error="SyntaxError: invalid syntax",
+            submission_id="sub-0123456789abcdef",
+        )
+        with (
+            mock.patch.object(sandbox_cli, "grade_submission_in_sandbox", return_value=fake_syntax),
+            mock.patch.object(sandbox_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"def check(t:\n"))),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            assert sandbox_cli.main(["--scenario", "pr01", "--kind", "spec"]) == 2
+
+    def test_force_remove_container_passes_time_zero_for_podman_only(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(sandbox_runtime.subprocess, "run", side_effect=_fake_run):
+            assert sandbox_runtime._force_remove_container("/usr/bin/podman", "c-pod", 15.0) is True
+            assert sandbox_runtime._force_remove_container("/usr/bin/docker", "c-doc", 15.0) is True
+
+        assert seen_cmds == [
+            ["/usr/bin/podman", "rm", "-f", "--time", "0", "c-pod"],
+            ["/usr/bin/docker", "rm", "-f", "c-doc"],
+        ]
+
+    def test_pr01_and_pr03_invariants_match_complete_spec(self) -> None:
         # Verify PR-01 and PR-03 invariants() maps stay strictly consistent with spec_complete_*.
         pr01_pass_t = pr01_grader.ObservableTelemetry(
             schedule_name="visible_dev",

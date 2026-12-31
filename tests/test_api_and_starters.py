@@ -948,6 +948,10 @@ class StarterArchiveContractTests(unittest.TestCase):
                 ("--agent-timeout", "--verifier-timeout", "--cpus", "--memory-mb", "--storage-mb"),
             ),
             (["harbor", "score", "--help"], ("--runtime", "--agent-name", "--model-id")),
+            (
+                ["suite", "--help"],
+                ("--ecosystem", "--workspace", "--memory-swap", "--canary-crash", "--canary-mode", "--receipt-out"),
+            ),
         )
         for sub_args, required_flags in help_checks:
             help_proc = subprocess.run(
@@ -1020,9 +1024,9 @@ class StarterArchiveContractTests(unittest.TestCase):
             timeout=10.0,
             check=False,
         )
-        assert unreachable.returncode == 2
+        assert unreachable.returncode == 3
         assert unreachable.stdout == ""
-        assert "ERROR | PR01 (fix) | runtime=server | wall=0.0 ms" in unreachable.stderr
+        assert "UNDETERMINED | PR01 (fix) | runtime=server | wall=0.0 ms" in unreachable.stderr
         assert "uv run python -m engine.cli serve" in unreachable.stderr
 
         # 5. Live --server HTTP 400 routes human error to stderr with scenario/kind preserved.
@@ -1221,6 +1225,100 @@ class StarterArchiveContractTests(unittest.TestCase):
         assert err_stdout.getvalue() == ""
         assert "ERROR | PR01 (spec)" in err_stderr.getvalue()
         assert "Stderr tail:" in err_stderr.getvalue()
+
+    def test_cli_exit3_runner_fault_vs_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofrig-cli-exit3-") as tmp:
+            spec_file = Path(tmp) / "spec.py"
+            spec_file.write_text("def check(t): return True\n", encoding="utf-8")
+
+            for fault_kwargs in (
+                {"image_missing": True, "exit_code": 125, "error": "missing image"},
+                {"cleanup_failed": True, "exit_code": 0, "error": "cleanup failed"},
+                {"protocol_error": True, "exit_code": 0, "error": "bad json"},
+            ):
+                fake_fault = SandboxGradeResult(
+                    scenario="pr01",
+                    submission_kind="spec",
+                    runtime="podman",
+                    image=DEFAULT_IMAGE,
+                    container_name="proofrig-iso-spec-deadbeef",
+                    ok=False,
+                    passed=False,
+                    timed_out=False,
+                    exit_code=int(cast(int, fault_kwargs["exit_code"])),
+                    wall_time_ms=1.0,
+                    error=str(fault_kwargs["error"]),
+                    image_missing=bool(fault_kwargs.get("image_missing", False)),
+                    cleanup_failed=bool(fault_kwargs.get("cleanup_failed", False)),
+                    protocol_error=bool(fault_kwargs.get("protocol_error", False)),
+                    submission_id="sub-0000000000000001",
+                )
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod, "grade_submission_in_sandbox", return_value=fake_fault),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)])
+                assert rc == 3, (fault_kwargs, rc)
+                assert "UNDETERMINED | PR01 (spec)" in err_buf.getvalue()
+
+            with (
+                mock.patch.object(
+                    cli_mod,
+                    "grade_submission_in_sandbox",
+                    side_effect=cli_mod.SandboxError("runtime unavailable"),
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)]) == 3
+
+            fake_validation = SandboxGradeResult(
+                scenario="pr01",
+                submission_kind="spec",
+                runtime="podman",
+                image=DEFAULT_IMAGE,
+                container_name="proofrig-iso-spec-deadbeef",
+                ok=False,
+                passed=False,
+                timed_out=False,
+                exit_code=1,
+                wall_time_ms=1.0,
+                error="SyntaxError: bad syntax",
+                submission_id="sub-0000000000000002",
+            )
+            with (
+                mock.patch.object(cli_mod, "grade_submission_in_sandbox", return_value=fake_validation),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                assert cli_mod.main(["grade", "--scenario", "pr01", "--kind", "spec", "--file", str(spec_file)]) == 2
+
+            h3_summary = {
+                "trials": 1,
+                "n_valid": 0,
+                "passed": 0,
+                "failed": 0,
+                "incomplete": 1,
+                "primary_codes": {"H3": 1},
+            }
+            with (
+                mock.patch.object(cli_mod, "run_eval", return_value=[]),
+                mock.patch.object(cli_mod, "summarize_eval_records", return_value=h3_summary),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_eval = cli_mod.main(
+                    [
+                        "eval",
+                        "--scenario",
+                        "pr01",
+                        "--track",
+                        "spec",
+                        "--agent-cmd",
+                        "true",
+                        "--json",
+                    ]
+                )
+            assert rc_eval == 3, rc_eval
 
     def test_background_close_drains_active_grader_cleanup(self) -> None:
         bg_started = threading.Event()

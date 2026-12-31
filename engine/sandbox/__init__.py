@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from .runtime import (
+    CANDIDATE_CRASH_SIGNALS,
     DEFAULT_IMAGE,
+    EXIT_FAIL,
+    EXIT_PASS,
+    EXIT_UNDETERMINED,
+    EXIT_USAGE_ERROR,
+    RUNNER_ABORT_SIGNAL_EXIT_CODES,
     SANDBOX_RUN_LABEL_KEY,
     RuntimeKind,
     SandboxConfig,
@@ -15,12 +21,20 @@ from .runtime import (
     detect_runtime,
     grade_submission_in_sandbox,
     inspect_image_digest,
+    is_sandbox_runner_fault,
     resolve_image_digest,
     run_starter_tests_in_sandbox,
+    write_json_receipt_atomic,
 )
 
 __all__ = [
+    "CANDIDATE_CRASH_SIGNALS",
     "DEFAULT_IMAGE",
+    "EXIT_FAIL",
+    "EXIT_PASS",
+    "EXIT_UNDETERMINED",
+    "EXIT_USAGE_ERROR",
+    "RUNNER_ABORT_SIGNAL_EXIT_CODES",
     "SANDBOX_RUN_LABEL_KEY",
     "RuntimeKind",
     "SandboxConfig",
@@ -32,6 +46,8 @@ __all__ = [
     "detect_runtime",
     "grade_submission_in_sandbox",
     "inspect_image_digest",
+    "is_sandbox_runner_fault",
     "resolve_image_digest",
     "run_starter_tests_in_sandbox",
+    "write_json_receipt_atomic",
 ]

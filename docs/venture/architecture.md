@@ -73,7 +73,7 @@ The development monorepo stores starter exporters (`starter.py`), withheld fault
 
 | Open-source (Apache-2.0 or MIT) | Strictly withheld / private registry |
 |---|---|
-| `proofrig` CLI and Python SDK (`init`, `grade`, `eval`, `pack`, `oap-score`, `harbor`, `inspect`, `serve`). | Held-out evaluation splits (`PR-04+` and all future certified benchmarks). |
+| `proofrig` CLI and Python SDK (`init`, `grade`, `eval`, `pack`, `suite`, `oap-score`, `harbor`, `inspect`, `serve`). | Held-out evaluation splits (`PR-04+` and all future certified benchmarks). |
 | `engine/sandbox/` hardened OCI container runner, `isolated_verifier.py` boundary protocol, `multilingual.py` offline suite runner, `packaging/grader.Containerfile`, and worker protocol. | Withheld fault schedules, crash injection sequences, and rotating parametric seeds and salts. |
 | `proofrig-pack/v1` and `run-record/v1` JSON schemas, validation tooling, `engine/release1_analysis.py`, and `engine/factory_scoring.py`. | Hidden mutant suites used for certified `kind=spec` grading. |
 | Shipped adapters for OAP (`engine/oap_scorer.py`), Harbor (`engine/harbor_adapter.py`), and UK AISI Inspect AI (`engine/inspect_adapter.py`), plus Prime Intellect `verifiers` if pulled (Month 4+). | Commercial frontier-lab packs and exclusive contracted environments. |

@@ -153,6 +153,10 @@ for label, res, expected_parser, expected_counts in (
             f"FAIL [{label}] ok={res.ok} passed={res.passed} rc={res.exit_code} "
             f"error={res.error!r} stderr={res.stderr_tail!r}"
         )
+    if res.verdict != "PASS" or res.cli_exit_code != 0:
+        raise SystemExit(
+            f"FAIL [{label}] unexpected verdict={res.verdict!r} cli_exit_code={res.cli_exit_code}"
+        )
     if not res.oci_image_digest or "sha256:" not in res.oci_image_digest:
         raise SystemExit(f"FAIL [{label}] missing resolved oci_image_digest: {res.oci_image_digest!r}")
     if res.summary is None:

@@ -12,6 +12,10 @@ from typing import NoReturn, cast
 from .runtime import (
     DEFAULT_IMAGE,
     DEFAULT_TIMEOUT_SEC,
+    EXIT_FAIL,
+    EXIT_PASS,
+    EXIT_UNDETERMINED,
+    EXIT_USAGE_ERROR,
     IsolatedScenarioId,
     IsolationMode,
     RuntimeKind,
@@ -21,6 +25,7 @@ from .runtime import (
     SubmissionKind,
     available_isolated_scenarios,
     grade_submission_in_sandbox,
+    is_sandbox_runner_fault,
 )
 
 
@@ -89,21 +94,36 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             isolation_mode=cast(IsolationMode, args.isolation_mode),
         )
+    except SandboxError as exc:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "passed": False,
+                    "verdict": "UNDETERMINED",
+                    "runner_fault": True,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return EXIT_UNDETERMINED
     except (
         SandboxValidationError,
-        SandboxError,
         OSError,
         UnicodeDecodeError,
         UnicodeEncodeError,
         argparse.ArgumentError,
     ) as exc:
         sys.stdout.write(json.dumps({"ok": False, "passed": False, "error": str(exc)}, indent=2) + "\n")
-        return 2
+        return EXIT_USAGE_ERROR
 
-    sys.stdout.write(json.dumps(asdict(result), indent=2) + "\n")
+    payload = asdict(result)
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     if not result.ok:
-        return 2
-    return 0 if result.passed else 1
+        return EXIT_UNDETERMINED if is_sandbox_runner_fault(payload) else EXIT_USAGE_ERROR
+    return EXIT_PASS if result.passed else EXIT_FAIL
 
 
 if __name__ == "__main__":

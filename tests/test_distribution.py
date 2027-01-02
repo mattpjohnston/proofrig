@@ -246,7 +246,7 @@ class DistributionContractTests(unittest.TestCase):
         assert wrangler["observability"]["enabled"] == worker["observability"]["enabled"]
 
         fonts_dir = web_dir / "public" / "fonts"
-        for font_name in ("sans.woff2", "paper.woff2", "OFL-instrument-sans.txt", "OFL-paper-mono.txt"):
+        for font_name in ("sans.woff2", "paper.woff2", "OFL-geist.txt", "OFL-paper-mono.txt"):
             font_path = fonts_dir / font_name
             assert font_path.is_file(), f"Missing self-hosted font asset: {font_path}"
             assert font_path.stat().st_size > 0, f"Empty self-hosted font asset: {font_path}"

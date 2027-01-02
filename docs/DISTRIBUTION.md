@@ -85,7 +85,7 @@ Pass `--skip-build` to validate an existing Build Output v1 tree without rebuild
 
 1. Verifies parity between `apps/web/wrangler.jsonc` and `apps/web/cloudflare.config.ts` for worker name, compatibility date, compatibility flags, entrypoint, and observability setting.
 2. Runs `pnpm --dir apps/web run build` unless `--skip-build` is set.
-3. Confirms that Build Output v1 contains `config.json`, matching `worker.config.json`, the compiled server worker bundle, non-empty client `.js` and `.css` bundles, and byte-identical copies of `sans.woff2`, `paper.woff2`, `OFL-instrument-sans.txt`, and `OFL-paper-mono.txt`.
+3. Confirms that Build Output v1 contains `config.json`, matching `worker.config.json`, the compiled server worker bundle, non-empty client `.js` and `.css` bundles, and byte-identical copies of `sans.woff2`, `paper.woff2`, `OFL-geist.txt`, and `OFL-paper-mono.txt`.
 4. Runs `pnpm --dir apps/web exec cf deploy --dry-run --prebuilt` inside a temporary `HOME` with Cloudflare credential variables unset so no live account can be modified.
 
 Live deployment remains an explicit manual step once checks pass:

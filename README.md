@@ -17,7 +17,7 @@ Engineers, AI agents, and engineering organisations use ProofRig to demonstrate 
 - `docs/DISTRIBUTION.md` covers `uv tool install` packaging, `SHA256SUMS.txt` release builds, offline OCI grader image digests, and Cloudflare Workers deployment checks.
 - `engine/release1_analysis.py` and `scripts/analyze_release1.py` generate deterministic Research Release 1 Markdown and JSON reports from validated `run-record/v1` JSONL logs (`tests/test_release1_analysis.py`).
 - `scenarios/` contains the v1 launch trio specifications (`PR-01`, `PR-02`, `PR-03`).
-- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, incident-first replay UI, self-hosted Instrument Sans and Paper Mono fonts, progressive starter repo download (`/api/starter/<slug>`), and live offline container grading via `src/server/grade-submission.ts` against the local Grader API (`PROOFRIG_GRADER_URL`, default `http://127.0.0.1:8787`).
+- `apps/web/` contains the TanStack Start (React 19) + Cloudflare Workers browser arena, incident-first replay UI, self-hosted Geist Sans and Paper Mono fonts, progressive starter repo download (`/api/starter/<slug>`), and live offline container grading via `src/server/grade-submission.ts` against the local Grader API (`PROOFRIG_GRADER_URL`, default `http://127.0.0.1:8787`).
 - `docs/venture/` contains the canonical strategy docs (`brief.md`, `evidence.md`, `architecture.md`, `roadmap.md`, `research-release-1.md`, `environment-factory-validation.md`), Gate 0 audit (`audits/`), append-only `experiments/ledger.tsv`, and deterministic UK founder economics models (`model/`).
 
 ## Local workflow

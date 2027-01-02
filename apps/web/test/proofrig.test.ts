@@ -1028,7 +1028,7 @@ describe("Progressive GET starter proxy handler", () => {
 });
 
 describe("Self-hosted typography and neutral surface direction", () => {
-  it("ships valid WOFF2 Instrument Sans and Paper Mono binaries with SIL OFL licenses", () => {
+  it("ships valid WOFF2 Geist and Paper Mono binaries with SIL OFL licenses", () => {
     const fontsDir = join(process.cwd(), "public/fonts");
     const sansBytes = readFileSync(join(fontsDir, "sans.woff2"));
     const paperBytes = readFileSync(join(fontsDir, "paper.woff2"));
@@ -1036,14 +1036,14 @@ describe("Self-hosted typography and neutral surface direction", () => {
     expect(existsSync(join(fontsDir, "paper.woff2"))).toBe(true);
     expect(sansBytes.subarray(0, 4).toString("ascii")).toBe("wOF2");
     expect(paperBytes.subarray(0, 4).toString("ascii")).toBe("wOF2");
-    expect(readFileSync(join(fontsDir, "OFL-instrument-sans.txt"), "utf8")).toContain("SIL OPEN FONT LICENSE");
+    expect(readFileSync(join(fontsDir, "OFL-geist.txt"), "utf8")).toContain("SIL OPEN FONT LICENSE");
     expect(readFileSync(join(fontsDir, "OFL-paper-mono.txt"), "utf8")).toContain("SIL OPEN FONT LICENSE");
   });
 
   it("uses crisp neutral light and dark tokens without warm cream hexes or fontsource dependencies", () => {
     const css = readFileSync(join(process.cwd(), "src/styles/app.css"), "utf8");
     const pkg = readFileSync(join(process.cwd(), "package.json"), "utf8");
-    expect(css).toContain('font-family: "Instrument Sans"');
+    expect(css).toContain('font-family: "Geist"');
     expect(css).toContain('url("/fonts/sans.woff2")');
     expect(css).toContain('font-family: "Paper Mono"');
     expect(css).toContain('url("/fonts/paper.woff2")');

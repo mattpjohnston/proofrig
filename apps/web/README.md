@@ -42,6 +42,6 @@ Set `PROOFRIG_GRADER_URL` in the server environment to override the default `htt
 - `PR-01`, `PR-02`, and `PR-03` arena replay values are recorded engine captures from `engine/pr01_checkout/grader.py`, `engine/pr02_llm_batcher/grader.py`, and `engine/pr03_checkpoint_fanout/grader.py`.
 - Starter downloads (`GET /api/starter/pr01`, `pr02`, `pr03`) proxy deterministic `.tar.gz` archives generated from each scenario's `starter.py` with zero hidden mutant leakage.
 - BYOP submissions execute real Python (`spec.py` or service fixes) inside a network-disabled OCI container (`podman` or `docker`, `python:3.14-slim`) via `engine/api.py` and `engine/sandbox/`.
-- Self-hosted `Instrument Sans` (`/fonts/sans.woff2`) and `Paper Mono` (`/fonts/paper.woff2`) ship under `public/fonts/` alongside their SIL Open Font License 1.1 files (`OFL-instrument-sans.txt`, `OFL-paper-mono.txt`). No external font CDNs are used.
+- Self-hosted `Geist Sans` (`/fonts/sans.woff2`) and `Paper Mono` (`/fonts/paper.woff2`) ship under `public/fonts/` alongside their SIL Open Font License 1.1 files (`OFL-geist.txt`, `OFL-paper-mono.txt`). No external font CDNs are used.
 - `cloudflare.config.ts` configures `@cloudflare/vite-plugin` 2.x for local dev and build; `wrangler.jsonc` is kept alongside it with matching compatibility settings.
 - Do not deploy (`wrangler deploy` / `cf deploy`) without explicit approval.

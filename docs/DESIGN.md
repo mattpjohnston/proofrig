@@ -5,7 +5,7 @@ ProofRig serves engineers reading incident replays in the browser (`apps/web/`),
 ## Visual and layout rules
 
 - Lead with the incident replay and failing invariant rather than marketing chrome.
-- Ship self-hosted Instrument Sans and Paper Mono fonts with their licence files inside `apps/web/` rather than relying on external CDNs or system fonts.
+- Ship self-hosted Geist Sans and Paper Mono fonts with their licence files inside `apps/web/` rather than relying on external CDNs or system fonts.
 - Use amber and crimson color cues for failures, stalled schedules, missing preconditions, and selected patch lines (amber); keep passing baselines neutral. Pair every color cue with text.
 - Align measurements, timings, and chunk counts in monospace columns with explicit units.
 

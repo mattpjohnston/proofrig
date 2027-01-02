@@ -1,7 +1,7 @@
 @font-face {
-  font-family: "Instrument Sans";
+  font-family: "Geist";
   src: url("/fonts/sans.woff2") format("woff2");
-  font-weight: 400 700;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -76,7 +76,7 @@
   --amber: var(--amber-light);
   --crimson: var(--crimson-light);
 
-  --font-sans: "Instrument Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Geist", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius-control: 5px;
   --mark: #e64025;
